@@ -32,7 +32,7 @@ use pe_net_crypto::identity::{Identity, Invite, Pin};
 use pe_net_crypto::status::{StatusCard, Tag, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
 use pe_seams::{HostTime, LineId, MemberKey};
-use pe_world::components::{Reach, Visibility, Who};
+use pe_world::components::{Reach, SimRange, Visibility, Who};
 use serde_json::json;
 
 use crate::leave::player;
@@ -930,6 +930,44 @@ pub struct AccessNow {
     pub browsable: bool,
     /// (The Private item) Who may join or browse it.
     pub who: Who,
+    /// (Regions) How far things are there, in cells (pe-world's `SimRange`); `None` where nothing says so, which is all of it.
+    pub range: Option<u32>,
+}
+
+/// (Regions) How far things are there, as the menu offers it. Another number of cells is an agent's or the console's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Distance {
+    Near,
+    Far,
+    Everything,
+}
+
+impl Distance {
+    pub const ALL: [Distance; 3] = [Distance::Near, Distance::Far, Distance::Everything];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Distance::Near => "Near",
+            Distance::Far => "Far",
+            Distance::Everything => "Everything",
+        }
+    }
+
+    /// Which of them `cells` is. All of it is 0, or the widest range where that was chosen while the domain ran.
+    pub fn of(cells: u32) -> Option<Distance> {
+        Distance::ALL.into_iter().find(|d| d.cells() == cells).or((cells == 0).then_some(Distance::Everything))
+    }
+
+    /// What choosing it writes: never 0, which no domain that runs can go back to.
+    fn cells(self) -> u32 {
+        use pe_seams::presence::Reach::{self, Cells};
+        let n = |r: Reach| if let Cells(n) = r { u32::from(n) } else { 0 };
+        match self {
+            Distance::Near => n(Reach::NEAR),
+            Distance::Far => n(Reach::FAR),
+            Distance::Everything => SimRange::WIDEST,
+        }
+    }
 }
 
 impl AccessNow {
@@ -946,6 +984,8 @@ pub enum AccessField {
     Reach,
     Browsable,
     Who,
+    /// (Regions) Not of the `Access` row, but beside it.
+    Range,
 }
 
 impl AccessField {
@@ -956,16 +996,18 @@ impl AccessField {
             AccessField::Reach => now.reach.code(),
             AccessField::Browsable => now.browsable.into(),
             AccessField::Who => now.who.code(),
+            AccessField::Range => now.range.unwrap_or(0),
         }
     }
 
-    /// Its name in the world's `Access` row.
+    /// Its name in the world's `Access` row, or in its `SimRange`.
     fn name(self) -> &'static str {
         match self {
             AccessField::Joinable => "joinable",
             AccessField::Reach => "reach",
             AccessField::Browsable => "browsable",
             AccessField::Who => "private",
+            AccessField::Range => "cells",
         }
     }
 }
@@ -977,6 +1019,8 @@ pub struct AccessStatus {
     pub reach: Option<String>,
     pub browsable: Option<String>,
     pub who: Option<String>,
+    /// While it is asked for, and why it wasn't taken: what was says itself.
+    pub range: Option<String>,
 }
 
 impl AccessStatus {
@@ -986,6 +1030,7 @@ impl AccessStatus {
             AccessField::Reach => &mut self.reach,
             AccessField::Browsable => &mut self.browsable,
             AccessField::Who => &mut self.who,
+            AccessField::Range => &mut self.range,
         }
     }
 }
@@ -1008,6 +1053,8 @@ pub struct AccessEdit {
     ended: Arc<AtomicBool>,
     /// This machine opened the domain ([`carry_over`]), rather than joining it.
     opened: AtomicBool,
+    /// (Regions) Whether this game has domains that aren't there whole for everybody: else nobody asks how far things are there.
+    ranges: bool,
     turns: Arc<Mutex<Turns>>,
     /// Held while a change is asked for, so that a newer one of the same setting is taken after an older one.
     asking: Arc<Mutex<()>>,
@@ -1015,7 +1062,7 @@ pub struct AccessEdit {
 
 /// Each setting's newest change, by its number, and whether it still waits to be taken.
 #[derive(Default)]
-struct Turns([(u64, bool); 4]);
+struct Turns([(u64, bool); 5]);
 
 /// One change's place among the changes of the settings it is to. While a machine is behind, changes wait side by side,
 /// and a newer one of a setting takes the older one's place there.
@@ -1371,6 +1418,7 @@ pub fn make_access(api: Arc<dyn WorldApi>, member: MemberKey, home: Option<HomeR
         invited: Mutex::new(None),
         home,
         opened: AtomicBool::new(false),
+        ranges: crate::genesis::states_parts(),
         ended: Arc::default(),
         turns: Arc::default(),
         asking: Arc::default(),
@@ -1395,11 +1443,17 @@ pub fn access() -> Option<Arc<AccessEdit>> {
     ACCESS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The settings' change: `/World settings`' `Access.<field>` to each value, labelled `label`.
-fn access_tx(label: &str, values: &[(AccessField, u32)]) -> Transaction {
-    let set = |(f, v): &(AccessField, u32)| {
-        let field = format!("Access.{}", f.name());
-        json!({"op": "set", "id": crate::spawn::SETTINGS, "field": field, "value": v})
+/// The settings' change: `/World settings`' `Access.<field>` to each value, labelled `label`. `ranged`: whether it has a
+/// `SimRange` already.
+fn access_tx(label: &str, values: &[(AccessField, u32)], ranged: bool) -> Transaction {
+    let set = |(f, v): &(AccessField, u32)| match f {
+        AccessField::Range if !ranged => {
+            json!({"op": "add", "id": crate::spawn::SETTINGS, "component": "SimRange", "fields": {"cells": v}})
+        }
+        _ => {
+            let row = if *f == AccessField::Range { "SimRange" } else { "Access" };
+            json!({"op": "set", "id": crate::spawn::SETTINGS, "field": format!("{row}.{}", f.name()), "value": v})
+        }
     };
     let ops: Vec<_> = values.iter().map(set).collect();
     serde_json::from_value(json!({"label": label, "ops": ops})).expect("an access change is a transaction")
@@ -1415,6 +1469,9 @@ fn visibility_change(v: Visibility) -> Change {
 
 /// What a player reads for the network level, a switch (the user, 2026-12-22: "LAN toggle"): on is [`Reach::Lan`].
 pub const LAN_ONLY_ROW: &str = "LAN and VPN only";
+
+/// What a player reads for how far things are there ([`Distance`]).
+pub const RANGE_ROW: &str = "How far things are there";
 
 /// On or off, as the page and the console say it.
 fn on_off(on: bool) -> &'static str {
@@ -1434,17 +1491,21 @@ fn invited_of(row: Option<&serde_json::Value>) -> Vec<MemberKey> {
         .collect()
 }
 
-/// The world's access settings now; an error when it has no Access row, `None` while pe-api answers no query.
-fn access_row(api: &dyn WorldApi, caller: &Caller) -> Option<Result<AccessNow, String>> {
-    let q: Query = serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": ["Access"]}))
-        .expect("a query");
+/// The world's access settings now, with `ranges` also how far things are there; an error when it has no Access row, `None`
+/// while pe-api answers no query.
+fn access_row(api: &dyn WorldApi, caller: &Caller, ranges: bool) -> Option<Result<AccessNow, String>> {
+    let fields = if ranges { &["Access", "SimRange"][..] } else { &["Access"] };
+    let q: Query =
+        serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": fields})).expect("a query");
     let found = api.query(caller, &q).ok()?;
-    let row = serde_json::to_value(&found).ok().map(|v| v["objects"][0]["components"]["Access"].clone());
+    let rows = serde_json::to_value(&found).ok().map(|v| v["objects"][0]["components"].clone());
+    let range = rows.as_ref().and_then(|r| r["SimRange"]["cells"].as_u64()).and_then(|n| u32::try_from(n).ok());
+    let row = rows.map(|r| r["Access"].clone());
     let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
     let (reach, who) = (field("reach").and_then(Reach::of_code), field("private").and_then(Who::of_code));
     Some(match (reach, field("joinable"), field("browsable"), who) {
         (Some(reach), Some(j @ 0..=1), Some(b @ 0..=1), Some(who)) => {
-            Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1, who })
+            Ok(AccessNow { reach, joinable: j == 1, browsable: b == 1, who, range })
         }
         _ => Err("this world has no Access row: nobody can join it".into()),
     })
@@ -1458,7 +1519,7 @@ impl AccessEdit {
 
     /// [`access_row`] for this session.
     fn read_row(&self) -> Option<Result<AccessNow, String>> {
-        access_row(&*self.api, &self.caller)
+        access_row(&*self.api, &self.caller, self.ranges)
     }
 
     /// (The Private item) The domain's invited keys, from pe-api's `Invited` row on the settings object (empty without
@@ -1593,6 +1654,26 @@ impl AccessEdit {
         });
     }
 
+    /// (Regions) Change how far things are there, for everybody in the domain (an admin's edit). In a domain that is all there
+    /// "everything" changes nothing.
+    pub fn set_range(&self, to: Distance) {
+        let now = self.cached().map(|a| a.range.unwrap_or(0));
+        if !self.ranges || (now, to) == (Some(0), Distance::Everything) {
+            return;
+        }
+        let what = to.label();
+        let change = Change { label: format!("{RANGE_ROW}: {what}"), values: vec![(AccessField::Range, to.cells())] };
+        self.apply(change, AccessField::Range, format!("Setting {what}…"), move |r| match r {
+            Ok(_) => format!("{RANGE_ROW}: {what} (every member takes it at this change's frame)"),
+            Err(e) => refused(RANGE_ROW, e),
+        });
+    }
+
+    /// Whether this game has domains that aren't there whole for everybody, so that the menu asks how far.
+    pub fn has_ranges(&self) -> bool {
+        self.ranges
+    }
+
     /// The session ended: a change that still waits to be taken is given up, and its thread ends. An ended session answers
     /// "not ready" for good.
     pub fn end(&self) {
@@ -1644,6 +1725,7 @@ impl AccessEdit {
     ) {
         let (api, caller, status, ended, asking) =
             (self.api.clone(), self.caller.clone(), self.status.clone(), self.ended.clone(), self.asking.clone());
+        let ranges = self.ranges;
         {
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
             if turn.holds(field) {
@@ -1661,13 +1743,16 @@ impl AccessEdit {
                 let took = || left.iter().map(|(f, _)| *f).collect::<Vec<_>>();
                 let shown = || {
                     let all = |now: AccessNow| left.iter().all(|(f, v)| f.code(&now) == *v);
-                    matches!(access_row(&*api, &caller), Some(Ok(now)) if all(now))
+                    matches!(access_row(&*api, &caller, ranges), Some(Ok(now)) if all(now))
                 };
+                let ranged = ranges
+                    && left.iter().any(|(f, _)| *f == AccessField::Range)
+                    && matches!(access_row(&*api, &caller, ranges), Some(Ok(now)) if now.range.is_some());
                 // Sent before, and shown late: sent again, it could undo what another admin changes next.
                 if sent && shown() {
                     break (Ok(()), took());
                 }
-                let r = api.apply(&caller, access_tx(&change.label, &left), &ApplyOpts::default());
+                let r = api.apply(&caller, access_tx(&change.label, &left, ranged), &ApplyOpts::default());
                 drop(one);
                 match &r {
                     Ok(o)
@@ -1705,11 +1790,13 @@ impl AccessEdit {
             let took: Vec<_> = took.into_iter().filter(|f| turn.holds(*f)).collect();
             let Some(&first) = took.first() else { return };
             let at = if took.contains(&field) { field } else { first };
+            // How far things are there says itself what it is, and how it goes.
+            let says_itself = at == AccessField::Range && outcome.is_ok();
             let line = said(outcome.map(|()| took));
             crate::out!("address: {line}");
             let mut s = status.lock().unwrap_or_else(|e| e.into_inner());
             if turn.holds(at) {
-                *s.slot(at) = Some(line);
+                *s.slot(at) = (!says_itself).then_some(line);
             }
         });
         *self.read.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1838,7 +1925,8 @@ mod tests {
         crate::api::Ports::new(w.snapshot(pe_seams::Frame(4)), facts, || {}).api()
     }
 
-    const NEW: AccessNow = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone };
+    const NEW: AccessNow =
+        AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone, range: None };
 
     /// A session: it refuses changes as not ready until it is `ready`; then it answers each with `status`, and its world
     /// shows it if it `takes` it.
@@ -2160,7 +2248,7 @@ mod tests {
         assert_eq!(read_carried(&path).who, Who::Invited, "a word it doesn't know opens nothing");
         let _ = std::fs::remove_dir_all(dir);
         // The session's first edit: only the settings where the world's differ.
-        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone };
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone, range: None };
         let ops = |reach, joinable, who, w| carry_change(Taken { reach, joinable, who }, w).map(|c| c.values.len());
         assert_eq!(ops(Some(Reach::Anyone), Some(true), None, world), Some(1));
         assert_eq!(ops(Some(Reach::Anyone), Some(false), None, world), Some(2));
@@ -2202,10 +2290,10 @@ mod tests {
         assert_eq!(taken(Some(c(None, true)), None), t(NEW_REACH, true, Some(Who::Friends)));
         assert_eq!(taken(None, None), Taken::default());
         // A new domain is open to anyone until its player chooses otherwise, and a choice of LAN and VPN holds.
-        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone };
+        let world = AccessNow { reach: Reach::Lan, joinable: true, browsable: false, who: Who::Anyone, range: None };
         let reach = |chosen| {
             let change = carry_change(taken(Some(chosen), None), world)?;
-            let v = serde_json::to_value(access_tx(&change.label, &change.values)).expect("json");
+            let v = serde_json::to_value(access_tx(&change.label, &change.values, false)).expect("json");
             let op = v["ops"].as_array()?.iter().find(|o| o["field"] == "Access.reach")?.clone();
             Reach::of_code(u32::try_from(op["value"].as_u64()?).ok()?)
         };

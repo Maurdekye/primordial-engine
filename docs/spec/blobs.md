@@ -76,6 +76,25 @@ own file decides, and nothing in the simulation reads either. Everything below h
   since they couldn't fetch its chunks.
 - **The limit** is 16 MiB a file for now, since the store is in memory and a save holds every byte.
 
+## 2b. Where a machine has only a part of the world
+
+(Regions; world-model.md 3.5a.) What physics needs of a place comes along with it, and so do its small blobs. What is only drawn or heard
+is fetched like any other blob, and three things differ from a world that everybody has whole:
+
+- **A place that comes in names files that no edit told of.** So the present state is compared with the last one looked at every quarter of
+  a second, whatever way something came in: walked to, from the domain's file, after a return, or in the world beside this one that
+  the player is in. It costs the rows that differ, and nothing where nothing came. Each new name is asked first of whoever gave the place
+  (`Fetcher::note_given`): they may be the only one who has it. Nothing is charged to them as an author.
+- **What goes with its place isn't deleted.** Others who come there may have nobody else to ask. So a machine goes on serving what an
+  object named that went with its place, if it has all bytes of it, and no longer fetches what it hasn't. An object is told from a deleted one
+  by its mark (`World::find`).
+- **It ends once the place is here again without the object:** then it was deleted or taken elsewhere meanwhile. What went out of a place that
+  stayed, as when somebody threw it, is kept. 64 of those away are looked
+  at each time. One that is known for longer is only given to somebody who names its hash.
+- **The machine with the domain's file fetches what others' places name** (`47-storing-far-places.md`), though its own world never has
+  them: as soon as such a place is written, first from whoever gave it. They wait with leaving until the place counts as stored, and
+  that it does only with all its files. What comes after they are gone goes in with the next save. From then on this machine serves it too.
+
 ## 3. Messages (Bulk lane)
 
 Each message is the format byte `1`, a kind byte and a body. It has one encoding: a list's count is implied by its
@@ -104,6 +123,9 @@ length, and a byte left over is a fault. A reference is 40 bytes: its hash, then
   asked of that member and unanswered at `ask_rate`, at most `ask_max` (answers share the link, so a batch arrives near
   its end; a full batch at `ask_rate` fits; asks made later put it off, to at most twice `ask_max` in all). If it runs
   out, the next member is asked; an answer arriving later is still taken.
+  An author serves what an edit of its own names from when it signs it, not only once its own machine has stepped that frame
+  (pe-app's `BlobLoop::note_own`): the others may step it a moment sooner and ask at once, as over a home network, and a lack from
+  everybody costs a `retry`.
   A lack moves the ask to the next member. While the author, or anyone else who hasn't lacked it, is full, a member
   whose lack is `retry` old is asked again: it may hold the blob by now. (One that sent wrong bytes, or let an ask run
   out, isn't asked again before the next round.) Members also ask from different places in the order of the hashes
