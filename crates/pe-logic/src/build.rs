@@ -60,8 +60,8 @@ pub enum BuildError {
     /// The script's source uses something scripts may not ([`crate::own_files`]): what, and where. Decided from the
     /// source before a compiler starts, the same on every machine.
     NotAllowed(crate::own_files::NotAllowed),
-    /// The module it compiled to is over a limit of logic.md 4.4 ([`check_module`]): what, and what to do. Decided from
-    /// the module's bytes, the same on every machine.
+    /// The module it compiled to is over a limit of logic.md 4.4, or keeps something in the size of its memory
+    /// ([`check_module`]): what, and what to do. Decided from the module's bytes, the same on every machine.
     TooBig(String),
     /// The source archive is not canonical, or a crate holds a file under `src` it cannot carry (4.1a).
     Source(pe_world::script::SourceError),
@@ -621,9 +621,10 @@ fn remove_tree(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// What a module must pass before anything loads it (logic.md 4.4): at most [`MAX_MODULE_BYTES`] long, and at most
-/// [`MAX_SCRIPT_MEMORY`] set aside at its start. Both are read from its bytes, which one build identity makes the same on
-/// every machine, so all of them refuse alike. A module that doesn't parse passes: loading it says what is wrong.
+/// What a module must pass before anything loads it (logic.md 4.4): at most [`MAX_MODULE_BYTES`] long, at most
+/// [`MAX_SCRIPT_MEMORY`] set aside at its start, and nothing that changes or asks for the size of its memory, in which a
+/// script could keep something from one object to the next (4.1b). All are read from its bytes, which one build identity
+/// makes the same on every machine, so all of them refuse alike. A module that doesn't parse passes: loading it says what is wrong.
 ///
 /// [`MAX_MODULE_BYTES`]: pe_world::script::MAX_MODULE_BYTES
 /// [`MAX_SCRIPT_MEMORY`]: pe_world::script::MAX_SCRIPT_MEMORY
@@ -645,7 +646,21 @@ pub fn check_module(wasm: &[u8]) -> Result<(), BuildError> {
             size(most)
         )));
     }
+    if sizes_memory(wasm) {
+        return Err(BuildError::TooBig("The script asks for more memory while it runs, which none may.".into()));
+    }
     Ok(())
+}
+
+/// Whether `wasm` changes or asks for the size of its memory; false if it doesn't parse.
+fn sizes_memory(wasm: &[u8]) -> bool {
+    use wasmparser::{Operator, Payload};
+    let bodies = wasmparser::Parser::new(0).parse_all(wasm).filter_map(|p| match p {
+        Ok(Payload::CodeSectionEntry(body)) => body.get_operators_reader().ok(),
+        _ => None,
+    });
+    let mut ops = bodies.flatten().flatten();
+    ops.any(|op| matches!(op, Operator::MemoryGrow { .. } | Operator::MemorySize { .. }))
 }
 
 /// `bytes` in MiB if they are whole ones, else in KiB, rounded up, so a size just over a limit never reads as the limit.
@@ -1596,7 +1611,7 @@ pub fn build_for_commit(
 /// (the dep-info check, the archive rules it applies before building, [`BuildError::reason`]). Its data, the template,
 /// the flags, [`KEEP_ENV`] and the limit names, is hashed into B as it is, so a change to
 /// it moves B by itself (@shader-reviewer on v10-r1).
-pub const BUILD_SERVICE_VERSION: u32 = 5;
+pub const BUILD_SERVICE_VERSION: u32 = 6;
 
 /// The toolchain's release, as [`build_identity`] takes it: rustc's `release`, `commit-hash` and `LLVM version`
 /// lines from `rustc -vV`, in that order, and not its `host`, since machines on different OSes run different rustc

@@ -158,7 +158,31 @@ pe_sdk::system! {
     }
 }
 
+pe_sdk::component! {
+    /// Emits `n` events each step too, and counts those that didn't fit instead of failing.
+    pub struct Murmur { n: u32, missed: u32 }
+}
+
+pe_sdk::system! {
+    fn murmur(stage: PrePhysics, read: [], write: [m: Murmur { n, mut missed }], emits: ["murmured"]) |ctx, me| {
+        for k in 0..me.m.n {
+            me.m.missed += ctx.emit(0, &k.to_le_bytes()).is_err() as u32;
+        }
+    }
+}
+
+pe_sdk::component! {
+    /// The place of its row in the script's memory.
+    pub struct Place { at: u32 }
+}
+
+pe_sdk::system! {
+    fn place(stage: PrePhysics, read: [], write: [p: Place]) |_ctx, me| {
+        me.p.at = core::ptr::from_ref(&*me.p) as usize as u32;
+    }
+}
+
 pe_sdk::script!(
-    components: [Busy, Wide, Idle, Maker, Made, Seek, Dial, Lamp, Deep, Watch, Crier, Stamp, Pose],
-    systems: [early, late, widen, idle, make, sweep, seek, turn, glow, deep, watch, cry, stamp],
+    components: [Busy, Wide, Idle, Maker, Made, Seek, Dial, Lamp, Deep, Watch, Crier, Stamp, Murmur, Place, Pose],
+    systems: [early, late, widen, idle, make, sweep, seek, turn, glow, deep, watch, cry, stamp, murmur, place],
 );
