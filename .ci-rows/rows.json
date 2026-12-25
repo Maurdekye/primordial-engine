@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "7ab874a101e5741883a854f7696f8433a267f4cf",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::whoever_is_back_at_once_has_the_arrival_spot_where_it_is_by_now"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
