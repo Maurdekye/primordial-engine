@@ -171,6 +171,9 @@ pub fn refused(r: Refused, domain: &str, name: &str) -> String {
         Refused::TooLarge => format!("The {name} is too large to take out"),
         Refused::Busy => format!("{domain} is too busy: try again"),
         Refused::Files => JOIN_FOR_FILES.into(),
+        Refused::NotHere => {
+            format!("Not all of the {name} is loaded in {domain} now. Join it and go there to take it out")
+        }
     }
 }
 

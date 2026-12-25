@@ -1,0 +1,88 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f97d145db1114bdc39f68bd0a59c456b6febe407",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_script_counts_in_every_step"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f72311c8f957b3d7a79ba335a07fbf15bdf1b5e0",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--test",
+    "joined",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3bbebddd6f8120940e7d9391cbdfbd812b864435",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "fails": [
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "91672880f97a4eb0dfbc264dcce6f282afb9f95a",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "fails": [
+    "what_went_long_ago_doesn_t_come_back"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

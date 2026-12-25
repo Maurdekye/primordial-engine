@@ -41,6 +41,12 @@ pub mod sim_phase {
     pub const PUBLISH: u8 = 6;
     pub const AFTER: u8 = 7;
     pub const WAIT: u8 = 8;
+    // The parts of step 5b beside pe-diverge itself: with one name for all of them no log said which one it was.
+    pub const WALK: u8 = 9;
+    pub const RETURN: u8 = 10;
+    pub const LEAP: u8 = 11;
+    pub const THEIR_WORLD: u8 = 12;
+    pub const IMAGES: u8 = 13;
 }
 const SIM_PHASES: &[&str] = &[
     "step 1, messages in",
@@ -52,6 +58,11 @@ const SIM_PHASES: &[&str] = &[
     "step 6, the view and the publish",
     "the loop's work after the tick",
     "step 7, the wait for the next frame",
+    "step 5b, the places around the player",
+    "step 5b, one world out of two after a time apart",
+    "step 5b, going over to the others' part",
+    "step 5b, the others' world as whoever comes back sees it",
+    "step 5b, worlds given and taken as a whole",
 ];
 
 /// The frame loop's phases, in [`FRAME`]'s order.
@@ -245,6 +256,25 @@ mod tests {
         assert_eq!(b.stuck_at(18 * S + S / 2), None, "moved on");
         b.off();
         assert_eq!(b.stuck_at(90 * S), None, "off again");
+    }
+
+    /// Whatever step 5b is stuck in, the log names that part. Red with a name missing or in another place of the list.
+    #[test]
+    fn each_part_of_step_5b_is_named() {
+        let parts = [
+            (sim_phase::DIVERGE, "pe-diverge"),
+            (sim_phase::WALK, "the places around the player"),
+            (sim_phase::RETURN, "one world out of two"),
+            (sim_phase::LEAP, "going over to the others' part"),
+            (sim_phase::THEIR_WORLD, "the others' world"),
+            (sim_phase::IMAGES, "worlds given and taken as a whole"),
+        ];
+        for (phase, name) in parts {
+            let (b, mut seen) = (beat(), [Seen::default()]);
+            b.enter_at(phase, 10 * S);
+            let lines = check(&[b], &mut seen, 13 * S);
+            assert!(lines.len() == 1 && lines[0].contains("step 5b, ") && lines[0].contains(name), "{lines:?}");
+        }
     }
 
     /// The pure reading: nothing while a phase is short or the loop is off; one line at the threshold naming the
