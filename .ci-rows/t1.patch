@@ -1,0 +1,372 @@
+diff --git a/crates/pe-app/src/exchange.rs b/crates/pe-app/src/exchange.rs
+index 63e273515800e371e5ff68442e7fb8eb1d7be058..e56afcd7e1020afb8907991c721d0e0484ed8573 100644
+--- a/crates/pe-app/src/exchange.rs
++++ b/crates/pe-app/src/exchange.rs
+@@ -36,8 +36,6 @@ const COMES: Duration = Duration::from_secs(20);
+ const AGAIN: Duration = Duration::from_secs(2);
+ /// And how rarely one that is wanted at once, if nothing changes in it.
+ const RARELY: Duration = Duration::from_secs(8);
+-/// How long a place that nobody is in is asked for in vain before it goes on without anybody's word ([`Exchanging::nobody_gives`]).
+-pub const IN_VAIN: Duration = Duration::from_secs(60);
+ /// So many places are asked for at once, and a quarter of that for each time that they didn't come: one that never comes is soon asked for alone.
+ const AT_ONCE: usize = 64;
+ /// How long somebody who leaves the game waits until somebody else has all that only they had.
+@@ -166,8 +164,6 @@ struct Wanted {
+     last: Option<(Hash, u32)>,
+     /// Up to where it is to be right, since when.
+     stood: Option<(Frame, HostTime)>,
+-    /// Since when it is wanted without anybody having given it, whether or not there was anybody to ask.
+-    first: Option<HostTime>,
+ }
+ 
+ /// A place of somebody silent in which another player stands beside this one: both work it out, each from the copy that they had. They ask each other once, and the copy counts for
+@@ -377,14 +373,6 @@ impl Exchanging {
+         }
+     }
+ 
+-    /// The places wanted that nobody is in and that nobody has given for [`IN_VAIN`], however often they were asked, if there was anybody: also if somebody only ever says "not yet", since they wait
+-    /// for it themselves.
+-    pub fn nobody_gives(&self, all: &Presences, now: HostTime) -> Vec<CellKey> {
+-        let in_vain = |w: &Wanted| w.first.is_some_and(|first| now >= first.plus(IN_VAIN));
+-        let cells = self.wanted.iter().filter(|(_, w)| in_vain(w)).map(|(c, _)| *c);
+-        cells.filter(|c| all.in_cell(c).next().is_none()).collect()
+-    }
+-
+     /// What became of a question. Places that are the same here are right as of then, which goes to the replica like any answer.
+     /// `here`: what this player states of these places, of those that are still like that here ([`pe_seams::Walks::as_stated`]).
+     pub fn hear(&mut self, n: &Now<'_>, e: ExchangeEvent, here: Stated<'_>) -> Option<Answer> {
+@@ -521,7 +509,6 @@ impl Exchanging {
+             w.pause = after;
+             w.came = Some((after * w.comes_as(is)).min(RARELY));
+             w.had.insert(answer.from, answer.at);
+-            w.first = None;
+             if !is_enough {
+                 // Whoever couldn't say before may know by now, and may be the only one. Whoever could only guess comes after all the others.
+                 w.not.clear();
+@@ -742,10 +729,6 @@ impl Exchanging {
+             }
+             w.stands(n.now);
+         }
+-        // Also of those for which nobody can be asked, or nobody has room: else they would stay on their way for good (@chunks-reviewer).
+-        for (_, w) in self.wanted.iter_mut().filter(|(c, _)| !n.is_mine(c)) {
+-            w.first.get_or_insert(n.now);
+-        }
+         for (c, w) in self.wanted.iter_mut().filter(|(c, w)| w.of.is_none() && !n.is_mine(c)) {
+             if w.not_before.is_some_and(|t| n.now < t) {
+                 continue;
+@@ -1310,55 +1293,6 @@ mod tests {
+         assert_eq!(fetches(&g.next(9.1), BEN), [cell(200)]);
+     }
+ 
+-    /// (Case 43, @engine-architect) A place that nobody is in is asked for, and nobody ever gives it: one hasn't got it, the other one waits for it too and says "not yet" each time. After a minute it is
+-    /// known that nobody will. Not one that somebody is in: they have it. And if it comes once, the minute begins anew. Red with "not yet" taken for a promise.
+-    #[test]
+-    fn a_place_that_nobody_gives_is_known_after_a_minute() {
+-        let mut g = Game::new();
+-        g.next(2.0);
+-        g.x.want(&[(cell(150), Frame(300)), (cell(200), Frame(300))].into());
+-        let ask = |g: &mut Game, from: u32, to: u32| {
+-            (4 * from..4 * to).map(|n| 0.25 * f64::from(n)).find(|t| {
+-                for (m, says) in [(ANA, Says::NotWhole), (BEN, Says::NotYet)] {
+-                    let cells: Vec<_> = fetches(&g.next(*t), m).into_iter().map(|c| (c, says)).collect();
+-                    if !cells.is_empty() {
+-                        assert!(g.came(*t, m, 0, &cells).is_none());
+-                    }
+-                }
+-                !g.x.nobody_gives(&g.all, s(*t)).is_empty()
+-            })
+-        };
+-        let known = ask(&mut g, 3, 90).expect("some time");
+-        assert!((62.0..=64.0).contains(&known), "{known}");
+-        assert_eq!(g.x.nobody_gives(&g.all, s(known)), [cell(150)], "Ben is in the other one");
+-        let old = g.came(known, ANA, 240, &[(cell(150), Says::Here(Hash([3; 32])))]).expect("an older state");
+-        g.goes_in(&old);
+-        assert!(g.x.nobody_gives(&g.all, s(known + 1.0)).is_empty());
+-    }
+-
+-    /// (@chunks-reviewer) The same with nobody there to ask, and with far more places than are asked for at once, whose only giver goes after the first question. Red with the minute counted from when
+-    /// each was asked for: the rest stay on their way for good.
+-    #[test]
+-    fn places_that_nobody_can_even_be_asked_for_are_known_after_a_minute() {
+-        let all: BTreeMap<CellKey, Frame> = (1_000..1_300).map(|x| (cell(x), Frame(300))).collect();
+-        for asked in [false, true] {
+-            let mut g = Game::new();
+-            if !asked {
+-                g.linked.clear();
+-            }
+-            g.x.want(&all);
+-            let first = g.next(3.0);
+-            let of_them: usize = [ANA, BEN].iter().map(|m| fetches(&first, *m).len()).sum();
+-            assert_eq!(of_them, if asked { AT_ONCE } else { 0 });
+-            g.linked.clear();
+-            for t in 4..62 {
+-                assert!(g.next(f64::from(t)).iter().all(|d| !matches!(d, Do::Fetch { .. })));
+-            }
+-            assert!(g.x.nobody_gives(&g.all, s(62.0)).is_empty(), "asked: {asked}");
+-            assert!(g.x.nobody_gives(&g.all, s(63.5)).iter().eq(all.keys()), "asked: {asked}");
+-        }
+-    }
+-
+     /// (@chunks-reviewer) Something leans against an old copy, so that its place is wanted as of a later frame with every step. It is asked for once, and again
+     /// only a while after an answer, or none. Red with each new frame taken for a new wish: sixty questions a second.
+     #[test]
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index e6cf041e8537bf88e54a43bc9eadb6cee1bc188e..1e7cccfcee61b8508ed0d984a452d8c671b70f5c 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3432,8 +3432,6 @@ impl Sim {
+                 );
+             }
+             self.exchange.step(&n, far, telling, &mut d.d, &mut *self.replica);
+-            let in_vain = self.exchange.nobody_gives(&all, now);
+-            self.walking.go_without(&step, &in_vain, &mut *self.replica);
+         }
+         // A body in a place that is still waking doesn't move: to the player that is a wall that isn't there.
+         // Where things lie is only asked while anything is on its way at all.
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 5fa9b389bad027d73262d0788e505c252ec3905e..a5c3e0bf6e1b9a8d0b027eaa9e7355104e254652 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -679,9 +679,6 @@ pub struct Walking {
+     lack: BTreeMap<(CellKey, MemberKey), HostTime>,
+     /// Places in doubt here that somebody asks for: since when, when somebody did last, and whether it was said that this player hasn't got it whole either ([`Walking::owes`]).
+     owed: BTreeMap<CellKey, (HostTime, HostTime, bool)>,
+-    /// Places that were to go on without anybody's word, whether or not they did, each with when it is tried again if it is still on its way ([`Walking::go_without`]), and whether that was said.
+-    no_place: BTreeMap<CellKey, HostTime>,
+-    said_no_place: bool,
+     /// This player answers nobody.
+     #[cfg(test)]
+     pub(crate) mute: bool,
+@@ -690,31 +687,6 @@ pub struct Walking {
+     pub(crate) promises: bool,
+ }
+ 
+-/// After so long a place that couldn't go on without anybody's word is tried again, and so often some of them are tried in one step ([`Walking::go_without`]).
+-const NO_PLACE: Duration = Duration::from_secs(10);
+-const TRIES_AT_ONCE: usize = 32;
+-
+-/// Puts in `all` of these together, or as many as go: halved again and again wherever `goes` says no, so that one that doesn't keeps no other one out and costs no try for each of them. At most `tries`
+-/// times: what isn't tried by then is left for the next time. How many went in, and those that don't go in even by themselves.
+-fn in_halves(all: Vec<CellKey>, tries: usize, goes: &mut dyn FnMut(&[CellKey]) -> bool) -> (usize, Vec<CellKey>) {
+-    let (mut left, mut is_in, mut not) = (vec![&all[..]], 0, Vec::new());
+-    for _ in 0..tries {
+-        let Some(of) = left.pop() else { break };
+-        if of.is_empty() {
+-            continue;
+-        }
+-        if goes(of) {
+-            is_in += of.len();
+-        } else if let [c] = of {
+-            not.push(*c);
+-        } else {
+-            let (a, b) = of.split_at(of.len() / 2);
+-            left.extend([b, a]);
+-        }
+-    }
+-    (is_in, not)
+-}
+-
+ /// Whether a cube may go from this machine, with every cell in it: all of that is kept elsewhere.
+ pub type LetsGo = Box<dyn Fn(&CellKey) -> bool + Send>;
+ 
+@@ -2124,6 +2096,7 @@ impl Walking {
+         };
+         let brought = self.handed.bring(replica, s.steps_before, s.now, &is_own);
+         let handed::Brought { starts, woke, stand, stay, own } = brought;
++        self.own_goes_on(s, &own, replica);
+         for (w, kept) in own {
+             let why = match kept {
+                 handed::Kept::AsNew => "is no newer".to_string(),
+@@ -3098,6 +3071,39 @@ impl Walking {
+         out
+     }
+ 
++    /// These stay as this player has worked them out since they came ([`handed::Brought::own`]): from here on they count as right. Else they would stay as old as the copy they came from, would be looked
++    /// for again every ten seconds and given to nobody, and nothing would settle any more (case 43, @provenance-eng). Whoever was there after that copy was made took what they did with them, so everybody
++    /// is told what it goes on from ([`handed::Kept::goes_on_from`]), as of any place that begins from an older copy.
++    fn own_goes_on(&mut self, s: &Step<'_>, own: &[(handed::Woke, handed::Kept)], replica: &mut dyn Replica) {
++        if own.is_empty() {
++            return;
++        }
++        // While frames are stepped again there is no state to say it of: the next time, then.
++        let Some(at) = replica.walks().and_then(|w| w.asks_as_of()) else { return };
++        let (Some(world), Some((_, part))) = (crate::api::snapshot_of(&*replica), replica.part_at(at)) else { return };
++        let Some(zone) = wanted_zone(s, s.all) else { return };
++        let is_old = |c: &CellKey| {
++            let time = world.cell_since(c).map(|since| (since, world.frame()));
++            self.trail.as_ref().zip(time).is_some_and(|(t, time)| t.is_old(c, &s.me, s.all, time))
++        };
++        let from = |(w, kept): &(handed::Woke, handed::Kept)| {
++            let hash = part.asked(&CellAsk { cell: w.cell, within: false, have: None }, &zone);
++            let own = (world.right_up_to(&w.cell), w.came.unwrap_or(at));
++            (w.cell, kept.goes_on_from(hash, own, w.as_of, s.steps_before))
++        };
++        let old: BTreeMap<CellKey, Copied> = own.iter().filter(|(w, _)| is_old(&w.cell)).map(from).collect();
++        let Some(walks) = replica.walks().filter(|_| !old.is_empty()) else { return };
++        // One that is a guess is left out.
++        walks
++            .renew(at, &zone, &Newly::Any(&|c, _| old.contains_key(c)), &|c, _, within| !within && old.contains_key(c));
++        let Some(world) = crate::api::snapshot_of(&*replica) else { return };
++        let counts = |c: &CellKey| world.cell_since(c).is_some_and(|since| since >= at);
++        let starts: Vec<Start> =
++            old.into_iter().filter(|(c, _)| counts(c)).map(|(cell, copy)| Start::Copy { cell, copy }).collect();
++        self.began(&starts);
++        self.starts.extend(starts);
++    }
++
+     /// Asks for what nobody has as it is now, and begins what nobody has any copy of.
+     fn look_for_handed(&mut self, s: &Step<'_>, replica: &mut dyn Replica, cells: &mut Cells) {
+         self.brings.retain(|_, until| s.now < *until);
+@@ -3269,65 +3275,6 @@ impl Walking {
+         self.starts.extend(starts);
+     }
+ 
+-    /// Nobody gives these, far from here, and nobody is in them ([`crate::exchange::Exchanging::nobody_gives`]). As long as they are on their way nothing settles, so they go on without anybody's word: as
+-    /// this machine's own world had them before it was joined with another one, or empty if it had nothing there. Either way they only stand here as an old copy: whoever comes there looks for
+-    /// the newest one, and what somebody has of it after all goes in like any answer (case 43, @engine-architect).
+-    ///
+-    /// Not what lies in or beside this player's own range: [`Self::look_for_handed`] does that. Nor while somebody is still apart, who may have it.
+-    pub fn go_without(&mut self, s: &Step<'_>, cells: &[CellKey], replica: &mut dyn Replica) {
+-        if cells.is_empty() || !s.apart.is_empty() {
+-            return;
+-        }
+-        let Some(world) = crate::api::snapshot_of(&*replica) else { return };
+-        let coming = world.here().coming();
+-        let near = |c: &CellKey| s.all.range(&s.me).is_some_and(|r| r.since(c).is_some() || r.ring_since(c).is_some());
+-        self.no_place.retain(|_, until| s.now < *until);
+-        let later = |c: &CellKey| self.no_place.contains_key(c);
+-        let cells = cells.iter().filter(|c| coming.binary_search(c).is_ok() && !near(c) && !later(c));
+-        let Some(at) = replica.walks().and_then(|w| w.asks_as_of()) else { return };
+-        let Some(places) = replica.places() else { return };
+-        let (had, nothing): (Vec<CellKey>, Vec<CellKey>) = cells.partition(|c| places.had_before(c).is_some());
+-        let mut stand: Vec<StandsIn> = Vec::new();
+-        // All together as a rule: one by one each costs most of what all of them do.
+-        let (is_in, mut not) = in_halves(had, TRIES_AT_ONCE, &mut |of| {
+-            let Some((copy, _, hashes)) = places.own_before(of) else { return false };
+-            let is_in = places.stands(&copy, at, &|_| false).is_some_and(|copy| places.put_in(copy).is_ok());
+-            if is_in {
+-                let right = |c: &CellKey| places.had_before(c).unwrap_or_default().min(at);
+-                stand.extend(of.iter().zip(hashes).map(|(c, hash)| (*c, Some((right(c), Some(hash))), None)));
+-            }
+-            is_in
+-        });
+-        debug_assert_eq!(is_in, stand.len());
+-        if !nothing.is_empty() {
+-            if replica.walks().is_some_and(|w| w.stands_empty(&nothing, at)) {
+-                stand.extend(nothing.into_iter().map(|c| (c, None, None)));
+-            } else {
+-                not.extend(nothing);
+-            }
+-        }
+-        if let Some(first) = not.first() {
+-            if !std::mem::replace(&mut self.said_no_place, true) {
+-                self.said.push(format!(
+-                    "regions: {} places far from here that nobody gives can't go on as this player had them, the first {first:?}: they stay on their way and are tried again every {} s (said once)",
+-                    not.len(),
+-                    NO_PLACE.as_secs()
+-                ));
+-            }
+-        }
+-        // Also what went in: until its frame is stepped again it is still on its way here, and all of it went in ten times in a row (case 44).
+-        let until = s.now.plus(NO_PLACE);
+-        self.no_place.extend(not.into_iter().chain(stand.iter().map(|(c, ..)| *c)).map(|c| (c, until)));
+-        if let Some((first, ..)) = stand.first() {
+-            self.said.push(format!(
+-                "regions: {} places far from here that nobody gives go on without anybody's word, {} of them empty, the first {first:?}",
+-                stand.len(),
+-                stand.iter().filter(|(_, copy, _)| copy.is_none()).count()
+-            ));
+-        }
+-        self.stand_in(stand, replica);
+-    }
+-
+     /// (Regions, step 4b) What a slow player gave of the place they had to themselves.
+     fn take_handed(
+         &mut self,
+@@ -4588,24 +4535,6 @@ mod tests {
+         }
+     }
+ 
+-    /// (@chunks-reviewer) Of a thousand places two don't go in: all the others do, in few tries, and those two are named. With too few tries for that the rest is left for the next time, and whatever was
+-    /// found not to go in then isn't tried again. Red with each tried by itself as soon as one doesn't go in.
+-    #[test]
+-    fn one_place_that_doesn_t_go_in_keeps_no_other_one_out() {
+-        let bad = [cell(333), cell(700)];
+-        let all: Vec<CellKey> = (0..1_000).map(cell).collect();
+-        let tries = std::cell::Cell::new(0);
+-        let mut goes = |of: &[CellKey]| {
+-            tries.set(tries.get() + 1);
+-            !of.iter().any(|c| bad.contains(c))
+-        };
+-        assert_eq!(in_halves(all.clone(), 64, &mut goes), (998, bad.to_vec()));
+-        assert!(tries.get() < 45, "{tries:?}");
+-        let (is_in, not) = in_halves(all, 20, &mut goes);
+-        assert!(is_in > 0 && not == bad[..1], "{is_in}, {not:?}");
+-        assert_eq!(in_halves(Vec::new(), 16, &mut |_| panic!("nothing to try")), (0, Vec::new()));
+-    }
+-
+     /// (@chunks-reviewer) What rests on an older copy keeps what came there since when another one goes in. What has come out wrong here doesn't: all of
+     /// that is to go. Red with every cell in doubt named.
+     #[test]
+@@ -4768,6 +4697,37 @@ mod tests {
+         assert!(!w.nobody_has_newer(c, true));
+     }
+ 
++    /// (@engine-architect) Two are in one place. This player keeps their own version, since the older copy came too late here; the other one got that copy in time and began from it. Whoever's doesn't count
++    /// looks for the other one, so in the end both have the same; the one whose does looks for nothing. Of two as new as each other the one counts that was named first, as in `World::began`. Red with that
++    /// copy named here as well, or with nothing said at all: both keep what they have.
++    #[test]
++    fn of_two_versions_of_a_place_only_one_is_left() {
++        let (own_hash, x) = (Hash([7; 32]), Copied { hash: Hash([1; 32]), step: 1_360 });
++        let (came, late) = (Frame(5_000), Frame(360));
++        let cases = [
++            (handed::Kept::AsNew, Frame(2_000), 3_000),
++            (handed::Kept::AsNew, Frame(360), 1_360),
++            // Right only since after they came: up to then it was theirs alone.
++            (handed::Kept::AsNew, Frame(9_000), 6_000),
++            (handed::Kept::Edited(2), Frame(2), 1_360),
++        ];
++        for (kept, right, step) in cases {
++            let own = kept.goes_on_from(own_hash, (right, came), late, 1_000);
++            assert_eq!(own, Copied { hash: own_hash, step }, "{kept:?}");
++            for own_first in [true, false] {
++                let (first, then) = if own_first { (own, x) } else { (x, own) };
++                let counts = if then.step > first.step { then } else { first };
++                let looks = |begun: Copied| {
++                    let mut w = Walking::default();
++                    w.began(&[Start::Copy { cell: cell(0), copy: begun }]);
++                    w.look_for_newer_than(&|_| Some(counts));
++                    w.doubt.contains(&cell(0))
++                };
++                assert_eq!((looks(own), looks(x)), (counts != own, counts == own), "{kept:?}, {own_first}");
++            }
++        }
++    }
++
+     /// Nobody has the newer copy of a cell, so it is asked for in parts, and then that is known of it and nothing is in doubt any more. If somebody says
+     /// meanwhile that something in it is another, its parts are in doubt all the same. Red with a doubt for each part from the start: each of them is asked
+     /// for in parts in its turn, down to the smallest cells, and the player has never all there is around them.
+diff --git a/crates/pe-app/src/walking/handed.rs b/crates/pe-app/src/walking/handed.rs
+index a4d55ce208ce0c32d738e957dbf16c7f22e0b4e8..90ab22d6559f6ded345d2147bb44bd37da285aff 100644
+--- a/crates/pe-app/src/walking/handed.rs
++++ b/crates/pe-app/src/walking/handed.rs
+@@ -211,6 +211,19 @@ pub(super) enum Kept {
+     Edited(usize),
+ }
+ 
++impl Kept {
++    /// What such a place goes on from, for everybody to be told: this player's own version, by its hash now. Never the copy that came too late, though it may have been the same once: whoever begins from
++    /// that one in time says so too, each would take the other's place for the same as theirs, and two different ones would stay (@engine-architect). `own`: up to when theirs was right, `came`: when they
++    /// came, `copy`: up to when that copy is. If that is newer, theirs counts as new as it, for what they edited there since: of the two the one counts that began first, and the other player fetches it.
++    pub fn goes_on_from(self, hash: Hash, (own, came): (Frame, Frame), copy: Frame, steps_before: u64) -> Copied {
++        let as_of = match self {
++            Kept::AsNew => own.min(came).max(copy),
++            Kept::Edited(_) => copy,
++        };
++        Copied { hash, step: steps_before.saturating_add(as_of.0) }
++    }
++}
++
+ /// How a place went on that somebody came to, for the log: in case 28 one had a player in it as they were two seconds before, though they had been there all the while.
+ #[derive(Clone, Copy, Debug)]
+ pub(super) struct Woke {
