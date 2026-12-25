@@ -1,0 +1,130 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "windows-x64",
+   "tree": "6c3b413112be583d8dea4bb0509c8822f28dcdbd",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--include-ignored",
+    "--exact",
+    "--nocapture",
+    "twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
