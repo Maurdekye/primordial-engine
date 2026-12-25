@@ -1,0 +1,301 @@
+//! (Regions, step 3) What members tell each other of things that come near (world-model.md 3.5b): the forms in which it goes
+//! from the replica to the others and back. Whom it is told follows from [`crate::who_needs`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::acting::{ActAt, ActsThere, AskActs};
+use crate::ids::{CellKey, ChainId, Hash, Hasher, MemberKey, ObjectId};
+use crate::statement::Passed;
+use crate::{Frame, Signature};
+
+/// The most things named in one message.
+pub const MAX_TOLD: usize = 1024;
+/// The largest state told, in bytes: what fits a message with room to spare. A group that needs more comes with its places.
+pub const MAX_STATE: usize = 3 << 19;
+/// The first byte of a state says what it is of: things and all that goes with them, as they are at the start of the frame.
+pub const THINGS: u8 = 0;
+/// What came and went of what guests made, in some places in the step before that frame (world-model.md 7.8a). (1 and 2 are what
+/// scripts did elsewhere.)
+pub const COUNTED: u8 = 3;
+/// What one run of a script did elsewhere in the step before that frame (logic.md). Told by the frame after its step, like
+/// things: a statement as of a frame counts what was told up to it, and is made before that frame is stepped.
+pub const RUN: u8 = 1;
+/// That whoever tells it says every run of a script on some object that the one it's told to can't do: from the step before that
+/// frame on, or with `0` at its end no longer from that frame on. So nothing said of a run means that it did nothing.
+pub const SPEAKS: u8 = 2;
+/// The most things looked for in one message.
+pub const MAX_SOUGHT: usize = 256;
+/// What an edit takes that moved something far away in the step before that frame, as it was at the start of that step, with the
+/// entries that changed any of it there: whoever hears it steps them there themselves, among all that is where it lands.
+pub const BEFORE: u8 = 4;
+/// The most states asked for in one message.
+pub const MAX_ASKED: usize = 64;
+
+/// The most things one [`Looked`] names.
+pub const MOST_LOOKED: usize = 64;
+
+/// What a member signs of `ids`, in order, that `reader`, which lies in `cell`, refers to (world-model.md 3.5c).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Looked {
+    pub reader: ObjectId,
+    pub cell: CellKey,
+    /// Nobody has them, and that is the answer from the step of this frame on, in which its script asked first. `None`: they are
+    /// here after all.
+    pub since: Option<Frame>,
+    pub ids: Vec<ObjectId>,
+}
+
+impl Looked {
+    /// Whether it is one: some ids, each once and in order, and no more than fit.
+    pub fn valid(&self) -> bool {
+        (1..=MOST_LOOKED).contains(&self.ids.len())
+            && self.ids.is_sorted_by(|a, b| a < b)
+            && !self.reader.is_none()
+            && !self.ids.contains(&ObjectId::NONE)
+    }
+}
+
+/// Which state of a group somebody has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Said {
+    /// [`state_hash`].
+    pub hash: Hash,
+    /// Something of it is a guess there, so it is shown and never compared.
+    pub open: bool,
+    /// Its state is larger than [`MAX_STATE`], so nobody can be sent it: whoever lacks it has to load the place.
+    pub large: bool,
+}
+
+/// The group named by `what`, its least id, as it is at the start of `at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Told {
+    pub at: Frame,
+    pub what: ObjectId,
+    /// `None`: what was told of it at that frame isn't so.
+    pub said: Option<Said>,
+    /// Its bytes, [`THINGS`], [`RUN`] or [`SPEAKS`] first, if whoever tells it is the one to send them.
+    pub state: Option<Arc<[u8]>>,
+    /// Told by whoever had it where it was, since nobody had it where it is now, and it can't be told as it was [`BEFORE`].
+    pub leap: Option<Leap>,
+}
+
+/// Something got somewhere in one step, farther than anything reaches by itself. Whoever hears of it can check that somebody
+/// signed what did it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leap {
+    /// The cell it was in. Whoever tells it has that one.
+    pub from: CellKey,
+    pub cause: Cause,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// This entry, in that step, by what it did to `by`: the thing itself, what it hung on, or what it was copied from. Whoever
+    /// leaves or is cleared away has what hung on theirs come loose too: then `by` is what is gone.
+    Act { at: ActAt, by: ObjectId },
+    /// No entry named it, so a script did it. Not taken from anybody yet: that takes the checks for what scripts do elsewhere.
+    Script,
+}
+
+/// A state, for somebody who has its hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub at: Frame,
+    pub what: ObjectId,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Where a thing was, as of a frame: a hint where to look for it, which proves nothing (world-model.md 3.5c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub cell: CellKey,
+    pub at: Frame,
+}
+
+/// What came in from others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// From `teller`, first-hand or passed on. `anew`: all they told from that frame on, in place of what they told before.
+    Told {
+        teller: MemberKey,
+        anew: Option<Frame>,
+        told: Vec<Told>,
+    },
+    States(Vec<State>),
+    /// `by` asks for these states.
+    Asked {
+        by: MemberKey,
+        hashes: Vec<Hash>,
+    },
+    /// `by` looks for these things.
+    Sought {
+        by: MemberKey,
+        ids: Vec<ObjectId>,
+    },
+    /// Where `from` last saw what this member looks for, `None` for what they know nothing of.
+    Seen {
+        from: MemberKey,
+        all: Vec<(ObjectId, Option<Seen>)>,
+    },
+}
+
+/// What came in from others about the actions that one of the two may lack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AboutActs {
+    Asked { by: MemberKey, ask: AskActs },
+    Answered { by: MemberKey, there: ActsThere },
+}
+
+/// What a replica finds that others have to be told, and what it does with what they tell ([`crate::Replica::tells`]).
+pub trait Tells: Passed {
+    /// From now on it tells others what comes near them. `me`: this machine's player. `every`: how many frames lie between two
+    /// statements. The same again changes nothing.
+    fn tell_as(&mut self, me: MemberKey, every: u64);
+    /// What each of the others is to be told since the last call.
+    fn to_tell(&mut self) -> Vec<(MemberKey, Vec<Told>)>;
+    /// (Step 5) Who needs which of this player's own actions, as far as that is new since the last call: whoever has or comes near one
+    /// of the things it is about at its frame. More may follow as the frame is stepped again.
+    fn to_send(&mut self) -> Vec<(ActAt, Vec<MemberKey>)>;
+    /// (Step 5) The actions of `who` stamped at `from` or later that are here, but not all they are about: by their stamps. `who` may
+    /// have been wrong about where those things are, so that whoever has them was never sent the action.
+    fn left_undone(&self, who: &MemberKey, from: Frame) -> Vec<(Frame, ActAt)>;
+    /// (Step 5) The actions among those `who` asks about that by this machine's own step concern them, whatever places they
+    /// name: whoever `who` has to have them from can't go by what an author may have named wrong. Of those that name no
+    /// place it says nothing. By chain and number.
+    fn needed_by(&self, who: &MemberKey, ask: &AskActs) -> BTreeSet<(ChainId, u64)>;
+    /// The first frame of which something it told or was told changed since the last call: what this member stated from there on
+    /// doesn't hold any more.
+    fn passed_anew(&mut self) -> Option<Frame>;
+    /// Who has told it something since the last call of a frame that had settled here and can't be stepped again any more, for the log: how much, and the first such frame.
+    /// It counts as heard, and nothing comes of it.
+    fn told_late(&mut self) -> BTreeMap<MemberKey, (u64, Frame)> {
+        BTreeMap::new()
+    }
+    /// `who` states that they only guess these at the start of `at`, and this machine has said that it knows them: it tells them
+    /// how they really are.
+    fn tell_guessed(&mut self, who: MemberKey, at: Frame, things: &[ObjectId]);
+    /// Nobody has `x` for real, which this machine only guesses at the start of `at`, and `whole` miss nothing of what they should have there
+    /// ([`crate::Stating::not_known`]). If one of them should have the places where it was, it isn't there, and is let go of here, not
+    /// deleted. Whether it is, for the log.
+    fn not_here(&mut self, at: Frame, x: ObjectId, whole: &[MemberKey]) -> bool {
+        let _ = (at, x, whole);
+        false
+    }
+    /// Nobody has these for real, which this machine only guessed at the frame given with each, and its version counts, as long as it says so before the last
+    /// one ([`crate::Stating::is_ours_to_say`]). Those that are a guess only because they went by something others may have known better, and all of those have
+    /// had their say, are none any more: they are as they are here. Gives them, for the log.
+    fn ends_guesses(&mut self, all: &[(Frame, ObjectId, Frame)]) -> Vec<ObjectId> {
+        let _ = all;
+        Vec::new()
+    }
+    /// The frame from which on what it tells `who` counts now ([`crate::statement::Ends::since`]).
+    fn told_since(&self, who: &MemberKey) -> Frame;
+    /// `who` names this frame as the one from which on what is told between the two counts ([`crate::statement::With::since`]). If that is
+    /// later than here, it counts from there on here too, but only with somebody who was apart from here.
+    fn named_since(&mut self, who: MemberKey, from: Frame);
+    /// TRACE, never lands: what it told `who` for certain, and what it got of `who` and what became of that.
+    #[allow(clippy::type_complexity)]
+    fn trace(&self, who: &MemberKey) -> (Frame, Vec<(Frame, ObjectId, Hash)>, Vec<(Frame, ObjectId, Hash, String)>) {
+        let _ = who;
+        Default::default()
+    }
+    /// All it tells `who` from `from` on.
+    fn tell_again(&self, who: &MemberKey, from: Frame) -> Vec<Told>;
+    /// [`Heard::Told`]. How much of it didn't go in.
+    fn hear(&mut self, teller: MemberKey, anew: Option<Frame>, told: Vec<Told>) -> usize;
+    /// [`Heard::States`]. How many didn't go in.
+    fn hear_states(&mut self, states: Vec<State>) -> usize;
+    /// What it heard of frames that have been stepped by now goes in. How much of it didn't.
+    fn hear_waiting(&mut self) -> usize;
+    /// The entries that moved something here in one leap, as others tell it, and that weren't stepped here, each with who told it and
+    /// the frame it is of.
+    fn uncaused(&self) -> Vec<(ActAt, Vec<MemberKey>, Frame)>;
+    /// The states it was told the hash of and doesn't have, each with who has it.
+    fn wanted(&self) -> Vec<(Hash, Vec<MemberKey>)>;
+    /// Those it told, by their hashes.
+    fn states_told(&self, hashes: &[Hash]) -> Vec<State>;
+    /// [`Heard::Sought`]: what it knows of each. Whoever has the file the session was opened from says "nothing" only after
+    /// looking there.
+    fn where_are(&self, ids: &[ObjectId]) -> Vec<(ObjectId, Option<Seen>)> {
+        ids.iter().map(|id| (*id, None)).collect()
+    }
+    /// All actions up to this frame are here, so none of them is taken back any more.
+    fn all_here_to(&mut self, _upto: Frame) {}
+    /// [`Heard::Seen`].
+    fn seen(&mut self, _from: MemberKey, _all: Vec<(ObjectId, Option<Seen>)>) {}
+    /// Whom to ask for which things, of `reached`, the members this one can reach. To be called a few times a second.
+    fn to_ask(&mut self, _reached: &BTreeSet<MemberKey>, _now_ms: u64) -> BTreeMap<MemberKey, Vec<ObjectId>> {
+        BTreeMap::new()
+    }
+    /// What this member has to sign of what nobody has, and of what is here after all.
+    fn to_sign(&mut self, _now_ms: u64) -> Vec<Looked> {
+        Vec::new()
+    }
+    /// Whether this machine's player and `other` both had `cell` at the start of `frame` or right after it, or as it was last known if
+    /// that is no longer kept.
+    fn both_had(&self, frame: Frame, other: &MemberKey, cell: &CellKey) -> bool;
+    /// Who has `cell` now, this machine's player left out.
+    fn others_with(&self, cell: &CellKey) -> Vec<MemberKey>;
+}
+
+/// What takes it to the others and brings theirs ([`crate::Agreement::carries`]).
+pub trait Carries {
+    /// Tells `to` this. `anew`: it is all this member tells them from that frame on, in place of what it told before.
+    fn tell(&mut self, to: MemberKey, anew: Option<Frame>, told: Vec<Told>);
+    fn ask_states(&mut self, of: MemberKey, hashes: &[Hash]);
+    fn send_states(&mut self, to: MemberKey, states: Vec<State>);
+    /// Asks `of` where they last saw `ids`.
+    fn ask_where(&mut self, _of: MemberKey, _ids: &[ObjectId]) {}
+    /// Answers [`Heard::Sought`].
+    fn say_where(&mut self, _to: MemberKey, _all: Vec<(ObjectId, Option<Seen>)>) {}
+    /// The other members this one can reach.
+    fn reached(&self) -> BTreeSet<MemberKey> {
+        BTreeSet::new()
+    }
+    /// What came in since the last call, in the order it came.
+    fn take_heard(&mut self) -> Vec<Heard>;
+    /// Who states something else of what this member told them than it does, at the newest frame before `before` that both
+    /// have stated: something got lost.
+    fn untold(&self, before: Frame) -> Vec<MemberKey>;
+    /// The newest frame up to which `who` states to have got just what this member states to have told them.
+    fn told_right_to(&self, who: &MemberKey) -> Option<Frame> {
+        let _ = who;
+        None
+    }
+    /// The newest frame at which all parts are known to fit: what was told up to there arrived.
+    fn all_told_to(&self) -> Option<Frame>;
+    fn ask_acts(&mut self, of: MemberKey, ask: AskActs);
+    fn answer_acts(&mut self, to: MemberKey, there: ActsThere);
+    /// What came in about them since the last call.
+    fn take_about_acts(&mut self) -> Vec<AboutActs>;
+    /// Whether this entry is here.
+    fn has_act(&self, at: &ActAt) -> bool;
+    /// (Step 5) This member's own entry goes to `to` too, but for those who were sent it already. Nothing happens where every entry
+    /// goes to everybody anyway.
+    fn send_act(&mut self, at: &ActAt, to: &[MemberKey]);
+    /// (Step 5) Of all this member's own entries stamped below `f` it was said by now to whom they go. Until then others hear no later frame up to
+    /// which everything that concerns them went to them.
+    fn said_whom_below(&mut self, f: Frame) {
+        let _ = f;
+    }
+    /// Asks `of` for these entries of one chain, from the first to the last.
+    fn fetch_acts(&mut self, of: MemberKey, first: ActAt, last: u64);
+    /// (Step 3c) This member's signature of what it says of cells it gives: `None`, the default, where it can't sign.
+    fn sign_given(&self, words: &[u8]) -> Option<Signature> {
+        let _ = words;
+        None
+    }
+    /// Whether `by` signed these words.
+    fn is_signed(&self, by: &MemberKey, words: &[u8], sig: &Signature) -> bool {
+        let _ = (by, words, sig);
+        false
+    }
+}
+
+/// The hash a state is told by.
+pub fn state_hash(state: &[u8]) -> Hash {
+    let mut h = Hasher::new("pe.told.state.v1");
+    h.write(state);
+    h.finish()
+}

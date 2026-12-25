@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 33d56dd22bd171e771728be5d80adfbbf81f4c30..cb13d99f348a87ea1dbceb4e72b88ec1e0fbf287 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -17825,7 +17825,7 @@ pub(crate) mod tests {
+         let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
+         let admit = pe_seams::Admit::new(c, crate::genesis::Role::Joiner.perms()).encode().to_vec();
+         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+-        let plan = [(HostTime(60_000_000_000), admit)].into_iter().collect();
++        let plan = [(HostTime(61_000_000_000), admit)].into_iter().collect();
+         let mut hook = Some(Box::new(Planned { plan, written: written.clone() }) as Box<dyn NetHook>);
+         let mut members = vec![a, b];
+         members.sort();

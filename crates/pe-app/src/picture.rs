@@ -61,8 +61,11 @@ const SPARE: Duration = Duration::from_secs(1);
 const NAMED: Duration = Duration::from_millis(100);
 /// The longest wait of one that is read again and again. It is twice as long each time.
 const LONGEST_WAIT: Duration = Duration::from_secs(10);
-/// One that isn't asked for this long has to wait from the start.
+/// One that isn't asked for this long has to wait from the start, unless the frames themselves take so long.
 const LEFT: Duration = Duration::from_millis(500);
+/// One asked for in every frame is asked for again within so many: two, since the window and a headset have a renderer each,
+/// and both count.
+const NEXT: u64 = 2;
 /// The pixels a second that all images together are read again with [I].
 const AGAIN_PIXELS: f64 = 64e6;
 /// How long an average colour is kept that nothing asks for: far longer than one round over all far pictures takes. Only
@@ -272,6 +275,8 @@ struct Kept {
     /// One is being read again. The next may be from `again_from` on.
     reading_again: Option<ImageKey>,
     again_from: Option<Instant>,
+    /// The frames so far, of all renderers.
+    frame: u64,
 }
 
 struct WasRead {
@@ -309,12 +314,14 @@ struct Made {
     /// The longest side it can be had with, pixels.
     full: u32,
     needed: Instant,
+    /// The same as one of [`Kept::frame`]s.
+    needed_in: u64,
     /// The thread has been asked for it.
     asking: bool,
     /// It is needed, and [`Kept::read_now`] doesn't have it read yet.
     held_back: bool,
-    /// Since when it has been needed without a gap, and when last.
-    waits: Option<(Instant, Instant)>,
+    /// Since when it has been needed without a gap, and when and in which of [`Kept::frame`]s last.
+    waits: Option<(Instant, Instant, u64)>,
     /// How much of its file it was made with, bytes.
     had: Option<u64>,
     /// A renderer needs it and it was let go here: it is made again, though no more of its file has come.
@@ -333,6 +340,7 @@ impl Made {
             image: None,
             full: 0,
             needed: now,
+            needed_in: 0,
             asking: false,
             held_back: false,
             waits: None,
@@ -353,8 +361,11 @@ impl Kept {
         if !matches!(key, ImageKey::File(..)) {
             return true;
         }
-        let since = m.waits.filter(|(_, last)| now.saturating_duration_since(*last) <= LEFT).map_or(now, |(s, _)| s);
-        m.waits = Some((since, now));
+        let still = |last: Instant, frame| {
+            now.saturating_duration_since(last) <= LEFT || self.frame.saturating_sub(frame) <= NEXT
+        };
+        let since = m.waits.filter(|(_, last, frame)| still(*last, *frame)).map_or(now, |w| w.0);
+        m.waits = Some((since, now, self.frame));
         let before = self.read.get_mut(key);
         let wait = before.map_or(NAMED, |r| {
             // Left alone for twice its wait, it is as if it had never been read: a slideshow's images are, each time round.
@@ -400,11 +411,13 @@ impl Kept {
         }
     }
 
-    /// Lets go what nothing asks for, and the images the renderer has.
+    /// Lets go what nothing asks for, and the images the renderer has: it had [`NEXT`] frames to take them, however long
+    /// one takes.
     fn tidy(&mut self, now: Instant) {
+        let frame = self.frame;
         self.made.retain(|_, m| now.saturating_duration_since(m.asked) < KEEP);
         for m in self.made.values_mut() {
-            if now.saturating_duration_since(m.needed) >= SPARE {
+            if now.saturating_duration_since(m.needed) >= SPARE && frame.saturating_sub(m.needed_in) > NEXT {
                 m.image = None;
             }
         }
@@ -442,9 +455,14 @@ fn key_of(shows: &Shows) -> ImageKey {
 }
 
 impl ImageSource for Faces {
+    fn frame(&self) {
+        locked(&self.kept).frame += 1;
+    }
+
     fn image(&self, key: &ImageKey, side: u32, has: Option<Has>) -> Option<(u64, Arc<FaceImage>)> {
         let now = Instant::now();
         let mut kept = locked(&self.kept);
+        let frame = kept.frame;
         let m = kept.made.entry(key.clone()).or_insert_with(|| Made::new(now));
         m.asked = now;
         if m.again.is_some_and(|t| now >= t) && self.ask.send((key.clone(), For::Drawing(side))).is_ok() {
@@ -455,7 +473,7 @@ impl ImageSource for Faces {
             if has.is_some_and(|h| h.version == m.version && h.side >= gives) {
                 return None;
             }
-            m.needed = now;
+            (m.needed, m.needed_in) = (now, frame);
             if let Some(i) = m.image.as_ref().filter(|i| i.side() >= gives) {
                 return Some((m.version, i.clone()));
             }
@@ -474,6 +492,8 @@ impl ImageSource for Faces {
             // One whose file was looked at and wasn't all here isn't: it could take for ever, and nothing else would grow.
             Some(m) if m.asking && m.had.is_none() => Waits::InLine,
             Some(m) if m.held_back => Waits::HeldBack,
+            // Not one that was asked for larger since and can't be read again.
+            Some(m) if m.image.is_some() && !m.gone => Waits::Here,
             _ => Waits::No,
         }
     }
@@ -620,13 +640,13 @@ fn draw(store: &MeshStore, kept: &Mutex<Kept>, key: &ImageKey, side: u32) {
         let a = Average { color: image.average(), missing: false, had: None, again: None, whole: true, asked: now };
         kept.average(key, a);
     }
-    let versions = kept.versions + 1;
+    let (versions, frame) = (kept.versions + 1, kept.frame);
     let Some(m) = kept.made.get_mut(key) else { return };
     let again = Some(now + AGAIN);
     m.asking = false;
     let made = |m: &mut Made, image: FaceImage, version| {
-        (m.version, m.full, m.image, m.needed) = (version, image.full, Some(Arc::new(image)), Instant::now());
-        m.gone = false;
+        (m.version, m.full, m.image) = (version, image.full, Some(Arc::new(image)));
+        (m.needed, m.needed_in, m.gone) = (Instant::now(), frame, false);
     };
     match new {
         Look::Same => m.again = again,
@@ -732,7 +752,7 @@ fn look(key: &ImageKey, store: &BlobStore, had: Option<u64>, side: u32, bad: boo
 }
 
 /// A file's size as people say it.
-fn bytes_text(len: u64) -> String {
+pub(crate) fn bytes_text(len: u64) -> String {
     const MB: f64 = (1 << 20) as f64;
     match len {
         0..1024 => format!("{len} bytes"),
@@ -993,6 +1013,7 @@ pub(crate) mod tests {
         let has = |side| Some(Has { version, side });
         let end = Instant::now() + Duration::from_secs(30);
         while locked(&faces.kept).made[&key].image.is_some() {
+            faces.frame();
             assert!(faces.image(&key, 100, has(75)).is_none(), "it has that already");
             assert!(Instant::now() < end, "it is kept here too");
             std::thread::sleep(Duration::from_millis(20));
@@ -1022,7 +1043,10 @@ pub(crate) mod tests {
         let takes = pixels / 100_000;
         let (mut queue, mut begun) = (VecDeque::new(), Vec::new());
         let mut busy: Option<(ImageKey, u64)> = None;
+        // Frames in which nothing was asked for.
+        kept.frame += 10;
         for t in (ms[0]..ms[1]).step_by(10) {
+            kept.frame += 1;
             if let Some((key, since)) = busy.take_if(|b| t >= b.1 + takes) {
                 kept.was_read(&key, pixels, at(since), at(t));
                 kept.reading_again.take_if(|k| *k == key);
@@ -1074,6 +1098,56 @@ pub(crate) mod tests {
         assert!(asked_for(&mut kept, start, [65_000, 66_000], 1_000_000, one(2)).is_empty());
         let begun = asked_for(&mut kept, start, [130_000, 130_300], 1_000_000, one(2));
         assert_eq!(begun.first().map(|b| b.1), Some(130_100));
+    }
+
+    /// Where a frame takes 3 s, an image that is in each of them is read with the second. One that others are drawn between
+    /// isn't, and has to wait from the start.
+    #[test]
+    fn an_image_is_read_however_long_a_frame_takes() {
+        let (mut kept, start) = (Kept::default(), Instant::now());
+        let mut frame = |n: u64, shown: &[u64]| -> Vec<bool> {
+            let now = start + Duration::from_secs(3 * n);
+            kept.frame += 1;
+            let ask = |k: &u64| {
+                kept.made.entry(numbered(*k)).or_insert_with(|| Made::new(now));
+                kept.read_now(&numbered(*k), now)
+            };
+            shown.iter().map(ask).collect()
+        };
+        assert_eq!(frame(0, &[1, 2]), [false, false]);
+        assert_eq!(frame(1, &[1]), [true]);
+        assert_eq!(frame(2, &[3]), [false]);
+        assert_eq!(frame(3, &[2, 3]), [false, true], "2 was left alone for two frames");
+    }
+
+    /// The same with a file and the frames a renderer reports.
+    #[test]
+    fn a_picture_is_read_where_frames_are_long() {
+        let here = BlobStore::default();
+        let (r, _) = take_in(&mut &png(300, 100)[..], &here).unwrap();
+        let store = MeshStore::default();
+        store.follow(&here);
+        let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
+        let key = ImageKey::File(BlobRef(pe_seams::Hash(r.hash)), As::Opaque);
+        faces.frame();
+        assert!(faces.image(&key, LARGEST, None).is_none());
+        assert_eq!(faces.waits(&key), Waits::HeldBack);
+        std::thread::sleep(LEFT + NAMED);
+        faces.frame();
+        assert!(faces.image(&key, LARGEST, None).is_none());
+        assert_ne!(faces.waits(&key), Waits::HeldBack, "it is read with the second frame");
+        let end = Instant::now() + Duration::from_secs(30);
+        while faces.waits(&key) != Waits::Here {
+            assert!(Instant::now() < end, "it isn't read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The third frame comes long after that, and finds it.
+        locked(&faces.kept).tidy(Instant::now() + 5 * SPARE);
+        faces.frame();
+        assert!(faces.image(&key, LARGEST, None).is_some(), "it was let go before the renderer could have it");
+        (0..=NEXT).for_each(|_| faces.frame());
+        locked(&faces.kept).tidy(Instant::now() + 5 * SPARE);
+        assert_eq!(faces.waits(&key), Waits::No, "it is kept for good");
     }
 
     /// A slideshow of four images, 5 s each, shows every one of them soon each time round, for ten minutes: the renderer has
@@ -1195,6 +1269,7 @@ pub(crate) mod tests {
         let (version, card) = until_at(&faces, &shown, LARGEST, |_| true);
         let end = Instant::now() + Duration::from_secs(30);
         while locked(&faces.kept).made[&key].image.is_some() {
+            faces.frame();
             assert!(faces.image(&key, LARGEST, Some(Has { version, side: card.side() })).is_none());
             assert!(Instant::now() < end, "it is kept here too");
             std::thread::sleep(Duration::from_millis(20));
