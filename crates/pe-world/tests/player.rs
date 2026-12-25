@@ -470,6 +470,7 @@ fn no_edit_or_script_writes_a_player_row_or_places_a_body() {
         parent: pe_world::edit::Target::Root,
         index: None,
         size,
+        of: pe_world::edit::copied_mark(&w.store().subtree(body)),
     };
     refused(&mut w, &mut b0, copy, "copying a body");
     assert_eq!(w.body_of(k0), Some(body));
@@ -541,6 +542,7 @@ fn a_body_s_drawn_shape_is_logic_s_and_no_edit_puts_anything_under_a_body() {
         parent: pe_world::edit::Target::Root,
         index: None,
         size: 1,
+        of: pe_world::edit::copied_mark(&[shape]),
     };
     refused(&mut w, &mut b0, copy, "copying it");
     let under = pe_world::edit::Op::Create {
@@ -632,8 +634,14 @@ fn a_leave_keeps_what_others_put_under_the_body_s_drawn_shape() {
     let made = w.store().children(shape).next().expect("the prop made under the capsule");
     let on_hand = w.store().children(hand).next().expect("the prop under the hand");
     let (root_prop, moving) = (made_at_root[0], made_at_root[1]);
-    let copy =
-        Op::Copy { source: Target::Existing(root_prop), new: 0, parent: Target::Existing(shape), index: None, size: 1 };
+    let copy = Op::Copy {
+        source: Target::Existing(root_prop),
+        new: 0,
+        parent: Target::Existing(shape),
+        index: None,
+        size: 1,
+        of: pe_world::edit::copied_mark(&[root_prop]),
+    };
     apply(&mut w, &mut entries, 2, Class::Edit, tx(vec![copy]));
     let reparent =
         Op::Reparent { id: Target::Existing(moving), parent: Target::Existing(shape), index: None, keep_world: true };
