@@ -1,0 +1,142 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f9eb7d2ef3fdd8cd400637e4f7f9a1252f913524",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "isolation::cost_beside_other_towers",
+    "isolation::regions::cost_beside_what_is_far",
+    "--exact",
+    "--ignored",
+    "--nocapture",
+    "--test-threads=1"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7a6dde50330109932477c0604604b248f7206e96",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "column",
+    "--nocapture"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a7d627059e7c418e04f180b4a53401d9da02fd58",
+   "args": [
+    "test",
+    "-p",
+    "pe-sim",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "column",
+    "--nocapture"
+   ],
+   "fails": [
+    "a_column_is_the_map_its_writes_say"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "55b7d0ad94dddda1ec83ba0c26d122225a631769",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-world"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "55b7d0ad94dddda1ec83ba0c26d122225a631769",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "walking::"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3942dceb1702724804efccd5de6cf6c8c7f81942",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "--exact",
+    "walk::tests::a_look_ends_whoever_wants_what"
+   ],
+   "fails": [
+    "walk::tests::a_look_ends_whoever_wants_what"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3f34a5aa9000ea08ae2d85b39469c53745488c44",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "walking::tests::a_look_ends_for_whoever_is_everywhere"
+   ],
+   "fails": [
+    "walking::tests::a_look_ends_for_whoever_is_everywhere"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
