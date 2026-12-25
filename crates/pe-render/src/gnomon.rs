@@ -240,6 +240,8 @@ pub struct DialSpec {
     /// A node drawn in the notice red with a broken ring round it: something there needs the player (People while a
     /// desync stands, @gnosarium-ux's desync-choice design 2).
     pub alert: Option<u32>,
+    /// A node with a small dot: something there waits for the player's answer, and it may wait.
+    pub waits: Option<u32>,
 }
 
 fn glyph(c: &mut Canvas, g: Glyph, at: [f32; 2], k: f32, col: [f32; 3]) {
@@ -692,6 +694,7 @@ mod tests {
             ],
             selected: Some(3),
             alert: None,
+            waits: None,
         }
     }
 
@@ -981,6 +984,14 @@ mod tests {
         g.dial.selected = Some(2);
         let c = g.overlays((None, None), (None, false), Grip::Plain);
         assert!(at_node(&c[idx].image) > at_node(&a[idx].image));
+        // Something that waits is a dot beside it, and nothing else changes.
+        g.dial.selected = None;
+        g.dial.waits = Some(2);
+        let waits = g.overlays((None, None), (None, false), Grip::Plain);
+        let dot = |i: &OverlayImage| i.rgba[((20 * i.width + i.width / 2 + 30) * 4 + 3) as usize];
+        assert!(dot(&waits[idx].image) > 200 && dot(&a[idx].image) < 100);
+        g.dial.selected = Some(2);
+        g.dial.waits = None;
         g.dial.alert = Some(2);
         let alert = g.overlays((None, None), (None, false), Grip::Plain);
         let img = &alert[idx].image;
