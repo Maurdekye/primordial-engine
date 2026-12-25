@@ -897,7 +897,8 @@ impl Builds for Builder {
             .find(|(h, _)| *h == built.module)
             .map(|(_, m)| m.clone());
         let Some(manifest) = manifest else { return Vec::new() };
-        let theirs = pe_replica::logic::others(&manifest, Some(snap.modules()), snap.registry());
+        let owners = pe_replica::logic::Modules::new(snap.modules(), snap.idle_scripts());
+        let theirs = pe_replica::logic::others(&manifest, Some(owners), snap.registry());
         let ids = crate::order_notes::ids_of(&manifest, &built.components, &theirs);
         crate::order_notes::notes(&manifest, ids, built.module, replaces, inputs, snap)
     }
