@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/way_out.rs b/crates/pe-app/src/way_out.rs
+index 10361fdfcf4e4497d8a3b55db1f8da6069134d15..fff8de6af84286699b90d6bad780199f4d1ff257 100644
+--- a/crates/pe-app/src/way_out.rs
++++ b/crates/pe-app/src/way_out.rs
+@@ -179,7 +179,7 @@ impl WayOut {
+         let at_it = seen.works || self.worked.is_some_and(|at| now < at.plus(NEXT_ONE));
+         // Once this one's is in the others may still be at theirs, and until these are in too nobody counts as one.
+         let is_in = self.joined.1.is_some_and(|at| self.since.values().any(|a| at >= a.since));
+-        let long_enough = past(WORKING) || !at_it && !is_in && all_here && past(AFTER);
++        let long_enough = past(WORKING) || !at_it && (!is_in || true) && all_here && past(AFTER);
+         // Not again and again: returns that keep going in and don't help would put it off for good.
+         let once_in = self.joined.1.is_none_or(|at| now >= at.plus(ONCE_IN + more)) || past(WORKING + ONCE_IN);
+         (long_enough && once_in).then_some(to)

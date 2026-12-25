@@ -1,0 +1,68 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ca23939e21219c0206cb2f3620296199cf341715",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "2",
+    "way_out::",
+    "a_return_that_never_gets_in"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "932482187b80f146e955bc12114c9754d1c4bac7",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "way_out::tests::after_one_that_came_to_nothing"
+   ],
+   "fails": [
+    "after_one_that_came_to_nothing"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6170028da506e8dc47ea78fb3a657d5f307d8934",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "way_out::tests::whoever_works_on_a_return"
+   ],
+   "fails": [
+    "whoever_works_on_a_return_has_longer"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
