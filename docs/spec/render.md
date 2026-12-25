@@ -697,10 +697,10 @@ process holds them up. How long the renderer's own compiling takes has no limit:
 pipelines are made, so meanwhile a new kind of picture (the headset's, as it starts) and quitting wait for it. The
 driver has seen the text by then, and keeps what it made of it.
 
-**So the game draws no player's shader yet,** unless it is started with `PE_PLAYER_SHADERS=1`, and then those that were
-committed on that machine, or with `PE_PLAYER_SHADERS=all`, and then everyone's (`crates/pe-app/src/player_shaders.rs`), for
-trying them out. Committing, saving and sending them works everywhere (world-model.md 7.9c, api.md 7), and who doesn't draw
-one sees the material's plain values.
+**The game draws everyone's shaders,** unless the player turned them off (above) or it was started with
+`PE_PLAYER_SHADERS=1`, and then only those that were committed on that machine, or with `PE_PLAYER_SHADERS=0`, and then none
+(`crates/pe-app/src/player_shaders.rs`). Committing, saving and sending them works everywhere (world-model.md 7.9c, api.md
+7), and who doesn't draw one sees the material's plain values.
 
 - **The text is read by `pe-shader-read`** beside the game, in the sandbox, one at a time, with 512 MiB and 10 s. Its list of
   inputs has to be the one the shader was committed with, and the authors' helpers this game's version.

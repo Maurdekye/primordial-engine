@@ -2,8 +2,8 @@
 //! renderer draws with, and the reader pe-api commits through (api.md 7.2).
 //!
 //! - **A text is only read by `pe-shader-read`,** in its sandbox, and only what comes back is compiled here.
-//! - **None is drawn unless the game was started with [`DRAW_VAR`]** (render.md 6.3 says what is still missing). Where one
-//!   isn't, the material's plain values are.
+//! - **Everyone's are drawn,** unless the player turned them off ([`SHOWN`]) or the game was started with less
+//!   ([`DRAW_VAR`]). Where one isn't, the material's plain values are.
 //! - **Each is tried apart first,** once for each graphics card, driver and version of the game ([`crate::shader_trial`]). On
 //!   Windows the window and the headset are two cards here, since each has another interface to it.
 //! - **Those in the picture when the graphics card was lost aren't drawn again** in this run: one of them may have done it.
@@ -48,7 +48,7 @@ const AFTERMATH: Duration = Duration::from_secs(5);
 /// So many of a player's shaders may fail in one run [I].
 const MOST_FAILURES: u32 = 3;
 
-/// Set to `1`, it has the game draw the players' shaders that were committed on this machine; to `all`, everyone's.
+/// Set to `0`, it has the game draw no player's shader in this run; to `1`, only those that were committed on this machine.
 pub const DRAW_VAR: &str = "PE_PLAYER_SHADERS";
 
 /// The setting that turns them all off, at once and for later runs; on by default.
@@ -71,9 +71,9 @@ impl Whose {
 
     fn said(value: Option<&str>) -> Whose {
         match value {
+            Some("0") => Whose::Nobodys,
             Some("1") => Whose::Ours,
-            Some("all") => Whose::Everyones,
-            _ => Whose::Nobodys,
+            _ => Whose::Everyones,
         }
     }
 }
@@ -174,7 +174,7 @@ const OFF: &str = "drawing players' shaders is switched off";
 const READING: &str = "it is being read and tried on this machine's graphics card";
 const UNSEEN: &str = "nothing that has it has been in view on this machine yet";
 const TURNED_OFF: &str = "players' shaders are turned off in this player's settings";
-const NOT_OURS: &str = "it was committed on another computer, and those aren't drawn yet";
+const NOT_OURS: &str = "it was committed on another computer, and this run of the game draws only this one's own";
 const STUCK: &str = "the game ended while it was new here; commit it again to try it once more";
 const FAILED: &str = "its trial on this graphics card failed before; commit it again to see why";
 const LOST: &str = "it was in view when the graphics card reset, so it isn't drawn until the next start";
@@ -962,11 +962,12 @@ mod tests {
         assert!(s.why_not(&v[0]).unwrap().contains(NO_PROGRAM), "it was to be read");
     }
 
-    /// Drawing is off unless it was asked for, also for one's own.
+    /// Everyone's are drawn unless the game was started otherwise; and then not even one's own are read. Red: with nobody's
+    /// as what an empty [`DRAW_VAR`] says.
     #[test]
-    fn none_is_drawn_unless_the_game_was_started_so() {
-        assert_eq!([None, Some(""), Some("0"), Some("yes")].map(Whose::said), [Whose::Nobodys; 4]);
-        assert_eq!([Some("1"), Some("all")].map(Whose::said), [Whose::Ours, Whose::Everyones]);
+    fn everyones_are_drawn_unless_the_game_was_started_otherwise() {
+        assert_eq!([None, Some(""), Some("all"), Some("yes")].map(Whose::said), [Whose::Everyones; 4]);
+        assert_eq!([Some("0"), Some("1")].map(Whose::said), [Whose::Nobodys, Whose::Ours]);
         let (meshes, store) = (MeshStore::default(), pe_world::BlobStore::default());
         meshes.follow(&store);
         let b = block(LEAST, vec![]);
