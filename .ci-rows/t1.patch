@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/again.rs b/crates/pe-replica/src/replica/again.rs
+index aadd9bf819d9d04d558ddb0a525ea5d49479ba97..5c23041ce0b1623f5afd0e9e446f44fb54ec51b9 100644
+--- a/crates/pe-replica/src/replica/again.rs
++++ b/crates/pe-replica/src/replica/again.rs
+@@ -1599,7 +1599,7 @@ impl<W: WorldModel<Saved = World> + Clone> Again<W> {
+                     // It is to come in later anyway, with the first state in which a side has it for certain. Whoever comes there first had an old copy before that, so nobody who is there has it from
+                     // earlier. What has come to it by then waits, as in any place that isn't there yet. Given up for that, each new try came to the same, and whoever tried it was sent
+                     // away (case 4, 730).
+-                    None if self.cells.contains_key(&c) => self.counts.later += u64::from(self.later.insert(c)),
++                    None if self.cells.contains_key(&c) => return Err(Failed::Open),
+                     // Nobody who is there has it.
+                     None => return Err(Failed::Open),
+                 }
