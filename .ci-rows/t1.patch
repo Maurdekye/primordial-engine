@@ -1,0 +1,585 @@
+diff --git a/crates/pe-app/src/archive.rs b/crates/pe-app/src/archive.rs
+index 0381d8b9de658c1b1e88d7e52e0d603bd9359271..06b3685d9118e151a74b207a60de8bd5e41bb0b4 100644
+--- a/crates/pe-app/src/archive.rs
++++ b/crates/pe-app/src/archive.rs
+@@ -6,7 +6,8 @@
+ //!   taken out or added to My Domain like any of them. Any object of its name is an Archive, as any named `Index` is an
+ //!   Index ([`crate::index`]).
+ //! - **While a local hand holds it** ([`crate::artifact::held`]), its panel floats beside that hand, facing the head,
+-//!   and the OTHER hand's pointer clicks it (in the window, the mouse). It lists the places to start, then folders and
++//!   and the OTHER hand's pointer clicks it. In the window the mouse does, so there it stays in the hand without the button,
++//!   and a click beside the panel puts it down ([`UiOutput::stays`]). It lists the places to start, then folders and
+ //!   the files something in the game can use, a page at a time ([`pe_import::browse`]).
+ //! - **Files only in folders the player allowed** ([`crate::folders`]). Anywhere else it shows folder names alone, with
+ //!   "Allow this folder"; an allowed folder has "Stop allowing".
+@@ -1196,6 +1197,9 @@ impl Worker {
+     }
+ }
+ 
++/// The panel's last line in the window, where the button that took the Archive presses its panel too.
++const PUT_DOWN: &str = "To put it down, click beside this panel";
++
+ /// The menu (or nothing) with the Archive: its panel, clicked by the other hand, while a local hand holds one.
+ pub struct ArchiveUi {
+     inner: Option<Box<dyn Ui>>,
+@@ -1216,15 +1220,30 @@ impl Ui for ArchiveUi {
+             self.panel = None;
+             return out;
+         };
+-        let Some((held, hand)) = crate::artifact::held(view, &archive.archives(view)) else {
++        let Some(held) = crate::artifact::held(view, &archive.archives(view)) else {
+             self.panel = None;
+             return out;
+         };
++        self.held(&archive, held, view, input, &mut out);
++        out
++    }
++}
++
++impl ArchiveUi {
++    /// The panel of the Archive `held` by the hand with the pointer `hand`.
++    fn held(
++        &mut self,
++        archive: &Archive,
++        (held, hand): (ObjectId, usize),
++        view: &FrameView,
++        input: &UiInput,
++        out: &mut UiOutput,
++    ) {
+         // The holding hand's place: its own pointer's origin, or (in the window) the mouse's.
+         let of = |p: usize| input.rays.iter().find(|r| r.pointer == p);
+-        let Some(own) = of(hand).or_else(|| of(2)) else { return out };
++        let Some(own) = of(hand).or_else(|| of(2)) else { return };
++        out.stays |= !input.draw_rays;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(own.origin, &input.head, ABOVE_HAND, aside, input.scale);
+         // Just taken, or held as the player arrived in this domain.
+         if self.panel.is_none() || !archive.opened.load(Ordering::Relaxed) {
+             archive.open();
+@@ -1233,20 +1252,30 @@ impl Ui for ArchiveUi {
+         if !shown.brings.is_empty() && !May::here(crate::mydomain::installed().and_then(|s| s.me())).bring {
+             shown.not_here();
+         }
++        if !input.draw_rays {
++            shown.spec.lines.push(PUT_DOWN.into());
++        }
+         let scale = PANEL_SCALE * input.scale;
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (shown.spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (shown.spec, scale);
++        crate::artifact::place(p, own.origin, input, ABOVE_HAND, aside);
+         // The clicking pointer: the other hand in VR, the mouse in the window. A press the menu took isn't the panel's.
+         let clicker = if input.draw_rays { of(1 - hand) } else { of(2) };
+         let mut hover = None;
++        let clicker = clicker.filter(|r| !out.took[r.pointer]);
++        // The whole panel takes its presses, also between its buttons, and nothing behind it is pointed at.
++        let on_panel = clicker.filter(|r| p.hit(r.origin, r.dir).is_some());
++        if let Some(r) = on_panel {
++            out.took[r.pointer] = r.clicks > 0 || r.pressed;
++            out.over |= !input.draw_rays;
++        }
+         // What it points at: a button, or, while the panel waits for one, the nearest object.
+-        let aimed = clicker.filter(|r| !out.took[r.pointer]).and_then(|r| {
++        let aimed = clicker.and_then(|r| {
+             let button = p.aimed(r.origin, r.dir).map(|(id, hit)| (r, On::Button(id), hit.distance));
+             button.or_else(|| {
+                 let reach = crate::index::REACH * input.scale;
+                 let markers = pe_render::markers::shown().load(Ordering::Relaxed);
+-                let hit = shown
+-                    .picking
++                let hit = (shown.picking && on_panel.is_none())
+                     .then(|| crate::index::pick(&mut self.near, view, r.origin, r.dir, reach, held, markers))?;
+                 hit.map(|(id, at)| (r, On::Object(id), at))
+             })
+@@ -1274,7 +1303,6 @@ impl Ui for ArchiveUi {
+             }
+         }
+         out.overlays.push(p.overlay(hover, None));
+-        out
+     }
+ }
+ 
+@@ -1656,9 +1684,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
+         assert_eq!(object_name(Path::new("/x/.obj")), ".obj");
+     }
+ 
+-    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
+-    #[test]
+-    fn a_click_on_an_older_panel_is_dropped() {
++    /// The worker over the plane's world, that world's ports, and the test's folder.
++    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports, PathBuf) {
+         let snap = crate::serve::tests::plane();
+         let me = MemberKey([1; 32]);
+         let facts = crate::api::Facts {
+@@ -1667,11 +1694,86 @@ f 5 6 12 11\nf 6 1 7 12\n";
+             rate: pe_seams::SimRate::DEFAULT,
+             me: Some(me),
+         };
+-        let d = scratch("stale");
++        let d = scratch(tag);
+         let ports = crate::api::Ports::new(snap, facts, || {});
+         let domain = Service::new(false, crate::home::Store::at(d.clone()), ports.shared.clone(), Vec::new(), Some(me));
+         let folders = Arc::new(Mutex::new(Folders::load(&d)));
+-        let a = Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started");
++        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports, d)
++    }
++
++    /// In the window the Archive is taken with the button that presses its panel: it stays in the hand as the button goes up
++    /// and as the pointer crosses the panel, a click on a button presses it, and one beside the panel puts it down.
++    #[test]
++    fn in_the_window_the_panel_is_pressed_while_the_archive_is_held() {
++        let (a, _ports, d) = started("window");
++        let until = Instant::now() + Duration::from_secs(20);
++        let version = |past: u64| {
++            while a.shown().version <= past {
++                assert!(Instant::now() < until, "{:?}", a.shown());
++                std::thread::sleep(Duration::from_millis(10));
++            }
++            a.shown().version
++        };
++        let unopened = version(0);
++        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
++        let view = crate::index::tests::view(Vec::new());
++        let (mut ui, mut grip) = (ArchiveUi::new(None), pe_render::desktop_hand::MouseGrip::default());
++        // One frame with the button `left`, `clicks` times pressed since the last one: whether the hand is closed.
++        let mut frame = |ui: &mut ArchiveUi, dir: glam::DVec3, left: bool, clicks: u32| {
++            let ray = pe_render::menu::UiRay { pointer: 2, origin: head.pos, dir, pressed: left, clicks };
++            let input = UiInput {
++                parent: head,
++                camera_parent: true,
++                now: pe_seams::HostTime(0),
++                head,
++                scale: 1.0,
++                rays: vec![ray],
++                toggled: false,
++                wrist: None,
++                draw_rays: false,
++                view: None,
++                turns: 0,
++                typed: Vec::new(),
++                keyboard: true,
++            };
++            let mut out = UiOutput::default();
++            ui.held(&a, (ObjectId::from_u128(5), 1), &view, &input, &mut out);
++            // The hand stays where it was while the pointer is on the panel, or what it holds would lie over the buttons.
++            assert_eq!(out.over, ui.panel.as_ref().is_some_and(|p| p.hit(head.pos, dir).is_some()));
++            grip.closed(left, clicks, Some(&out))
++        };
++        let ahead = glam::DVec3::NEG_Z;
++        // Just taken, which opens it.
++        assert!(frame(&mut ui, ahead, true, 0));
++        let first = version(unopened);
++        assert!(frame(&mut ui, ahead, true, 0));
++        let panel = ui.panel.as_ref().expect("its panel");
++        assert_eq!(panel.spec.lines.last().map(String::as_str), Some(PUT_DOWN));
++        let at = |k: i32| f64::from(k) * 0.01;
++        let mut rays =
++            (-150..150).flat_map(|x| (-150..150).map(move |y| glam::DVec3::new(at(x), at(y), -1.0).normalize()));
++        let aimed = |d: &glam::DVec3| panel.aimed(head.pos, *d).map(|(id, _)| id);
++        let save = rays.clone().find(|d| aimed(d) == Some(SAVE)).expect("the button can be aimed at");
++        let between = rays.clone().find(|d| aimed(d).is_none() && panel.hit(head.pos, *d).is_some()).expect("its edge");
++        let beside = rays.find(|d| panel.hit(head.pos, *d).is_none()).expect("somewhere beside it");
++        assert!(frame(&mut ui, save, true, 0), "the pointer crosses the panel");
++        assert!(frame(&mut ui, save, false, 0), "the button goes up");
++        assert!(!a.shown().picking, "nothing was pressed yet");
++        assert!(frame(&mut ui, between, true, 1), "a click between its buttons");
++        assert!(frame(&mut ui, save, false, 0));
++        assert!(frame(&mut ui, save, true, 1), "a click on the panel");
++        version(first);
++        assert!(a.shown().picking, "\"Save an object\" was pressed: {:?}", a.shown());
++        assert!(frame(&mut ui, beside, false, 0));
++        assert!(!frame(&mut ui, beside, true, 1), "a click beside it puts it down");
++        assert!(a.stop(Duration::from_secs(5)));
++        let _ = std::fs::remove_dir_all(&d);
++    }
++
++    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
++    #[test]
++    fn a_click_on_an_older_panel_is_dropped() {
++        let (a, _ports, d) = started("stale");
+         let until = Instant::now() + Duration::from_secs(20);
+         let wait = |want: &dyn Fn(&Shown) -> bool| {
+             while !want(&a.shown()) {
+diff --git a/crates/pe-app/src/artifact.rs b/crates/pe-app/src/artifact.rs
+index 8bf8802b9c322a2fcea104081177a6fd7ac67322..d5459772b557efc5a9c0c068446dacc492d2647f 100644
+--- a/crates/pe-app/src/artifact.rs
++++ b/crates/pe-app/src/artifact.rs
+@@ -5,14 +5,15 @@
+ //! - [`held`]: which artifact a local hand holds in the frame view, and with which hand.
+ //! - [`Named`]: whether what a local hand holds has the artifact's name. Only what is held is asked for, so nothing goes
+ //!   over the world's objects.
+-//! - [`above_hand`]: a panel's place over the holding hand, facing the head. Which rays aim at it is the artifact's
+-//!   own business.
++//! - [`place`]: a panel's place, by the holding hand in VR and in the picture in the window. Which rays aim at it is the
++//!   artifact's own business.
+ //! - Spawning one is [`crate::spawn::copy_tx`]: a copy of a template, renamed, with components set.
+ 
+ use std::collections::HashSet;
+ use std::sync::Mutex;
+ 
+ use glam::{DQuat, DVec3};
++use pe_render::menu::{MenuPanel, UiInput};
+ use pe_render::pose::{WorldPose, offset_vec};
+ use pe_seams::view::{FrameView, Hand, ViewFlags};
+ use pe_seams::world_api::{Caller, ObjRef, Query, Selector, WorldApi};
+@@ -78,6 +79,32 @@ fn is_named(api: &dyn WorldApi, c: &Caller, id: ObjectId, name: &str) -> bool {
+     api.query(c, &q).is_ok_and(|r| r.objects.iter().any(|o| o.name == name))
+ }
+ 
++/// Puts `panel`, whose content and scale are set, where the player reads it: in VR by the `hand` that holds the artifact
++/// ([`beside_hand`]), in the window in the picture ([`in_view`]), since the mouse's ray starts at the camera itself.
++pub fn place(panel: &mut MenuPanel, hand: Pos, input: &UiInput, above: f64, aside: f64) {
++    panel.pose = if input.draw_rays {
++        beside_hand(hand, &input.head, above, aside, input.scale)
++    } else {
++        in_view(&input.head, panel.size()[1], input.scale)
++    };
++}
++
++/// A panel's pose in the window's picture: flat to it, to the right of the middle, going with the camera so that the mouse
++/// can reach it. As near as `height` (metres) lets it be seen whole.
++fn in_view(camera: &WorldPose, height: f64, scale: f64) -> WorldPose {
++    let ahead = (height / 2.0 / (IN_PICTURE * HALF_PICTURE)).max(NEAREST * scale);
++    camera.moved(camera.rot * DVec3::new(ahead * RIGHT, 0.0, -ahead)).with_rot(camera.rot)
++}
++
++/// Half the window's picture, up from its middle, a metre ahead: its field of view is 1 radian high.
++const HALF_PICTURE: f64 = 0.546;
++/// How much of that height a panel takes at most.
++const IN_PICTURE: f64 = 0.85;
++/// The nearest a panel comes to the camera, m at scale 1.
++const NEAREST: f64 = 0.45;
++/// How far to the right of the middle it is, against its distance.
++const RIGHT: f64 = 0.5;
++
+ /// A panel's pose by `hand`, upright, facing `head`: `above` it and `aside` to the right as the head sees it (negative:
+ /// the left), both in metres at a rig scale of 1. An artifact's panel goes to its hand's outer side, so what the hand
+ /// points at stays in view.
+@@ -90,3 +117,35 @@ pub fn beside_hand(hand: Pos, head: &WorldPose, above: f64, aside: f64, scale: f
+     let level = DVec3::new(to.x, 0.0, to.z).try_normalize().unwrap_or(DVec3::NEG_Z);
+     WorldPose { pos: at.pos, rot: DQuat::from_rotation_arc(DVec3::NEG_Z, level) }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// In the window a panel is whole in the picture, however tall it is and wherever the player looks.
++    #[test]
++    fn in_the_window_a_panel_is_whole_in_the_picture() {
++        for scale in [0.5, 1.0, 3.0] {
++            for (yaw, pitch) in [(0.0, 0.0), (1.6, 0.4), (3.1, -1.2), (-1.5, 1.4)] {
++                let rot = DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch);
++                let camera = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }.moved(DVec3::new(900.0, 2.0, -7.0));
++                let camera = camera.with_rot(rot);
++                for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
++                    let p = in_view(&camera, size[1], scale);
++                    for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
++                        let corner = p.moved(p.rot * DVec3::new(x * size[0], y * size[1], 0.0)).pos;
++                        let seen = rot.inverse() * offset_vec(corner - camera.pos);
++                        let (across, up) = (seen.x / -seen.z, seen.y / -seen.z);
++                        // Also in a picture of 4 to 3.
++                        let half = (0.5f64).tan();
++                        assert!(
++                            seen.z < 0.0 && up.abs() < half && across.abs() < half * 4.0 / 3.0,
++                            "{size:?} {seen:?}"
++                        );
++                        assert!(across > 0.0, "beside the middle, which stays free: {size:?} {seen:?}");
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/pe-app/src/index.rs b/crates/pe-app/src/index.rs
+index 2a8cef223746681667db6443e0cf51ad1c8a4205..b3c00dddae47f0443bc2a1ade42680e8fb2e9ce0 100644
+--- a/crates/pe-app/src/index.rs
++++ b/crates/pe-app/src/index.rs
+@@ -542,9 +542,9 @@ impl Ui for IndexUi {
+         };
+         let scale = PANEL_SCALE * input.scale;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (spec, scale);
++        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
+         out.overlays.push(p.overlay(None, None));
+         let eye = input.head.pos;
+         let end = ray.at(hit.map_or(reach, |h| h.1));
+@@ -561,7 +561,7 @@ impl Ui for IndexUi {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+     use glam::DQuat;
+     use pe_render::pose::WorldPose;
+@@ -764,7 +764,7 @@ mod tests {
+         }
+     }
+ 
+-    fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
++    pub(crate) fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
+         FrameView {
+             frame: pe_seams::Frame(1),
+             domain: pe_seams::DomainId(0),
+diff --git a/crates/pe-app/src/mediaui.rs b/crates/pe-app/src/mediaui.rs
+index 48e1789599bdf182985bfa34a54c8f139cea1b87..2995660297b2ccc62c131627ae34699c4b08b46c 100644
+--- a/crates/pe-app/src/mediaui.rs
++++ b/crates/pe-app/src/mediaui.rs
+@@ -166,9 +166,9 @@ impl MediaUi {
+         let spec = PanelSpec { left: true, title: Some(name.to_string()), buttons: Vec::new(), lines };
+         let scale = PANEL_SCALE * input.scale;
+         let aside = if hand == 0 { -ASIDE } else { ASIDE };
+-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
+-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
+-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
++        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
++        (p.spec, p.scale) = (spec, scale);
++        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
+         out.overlays.push(p.overlay(None, None));
+     }
+ }
+diff --git a/crates/pe-render/src/desktop_hand.rs b/crates/pe-render/src/desktop_hand.rs
+index bb35f466785b8491f58821b0e7648b32364db5e6..ccf038463b2f15a4bd70a5f29800807d10c2d59c 100644
+--- a/crates/pe-render/src/desktop_hand.rs
++++ b/crates/pe-render/src/desktop_hand.rs
+@@ -6,6 +6,8 @@
+ //! - **Grab:** the left button closes the hand; while closed the ray's depth is locked at the grab distance, so the
+ //!   held object moves in the plane facing the camera. The wheel changes the depth. Releasing opens the hand; its
+ //!   velocity at release throws.
++//! - **What has a panel with buttons stays in the hand** without the button ([`MouseGrip`]), since the same button presses
++//!   them. A click that no panel took puts it down. While the mouse is on the panel the hand keeps still.
+ //! - **Push** (deliberate, review L3): holding Shift drives the hand along the ray to 10 cm past the surface it
+ //!   hovers over, at about 1 m/s.
+ //! - **Strike** (a device mapping, like mouse look; @coordinator-opus, the pool table's desktop C3):
+@@ -341,6 +343,48 @@ pub fn long_axis(t: &Target, dir: DVec3) -> DVec3 {
+     if a.dot(dir) < 0.0 { -a } else { a }
+ }
+ 
++/// Whether the left button holds the window's hand closed.
++#[derive(Debug, Default)]
++pub struct MouseGrip {
++    /// What is held has a panel, by the last frame.
++    stayed: bool,
++    /// What is held was put down, and the view may still show it held.
++    put_down: bool,
++    /// The press that put it down is still on: it takes nothing else.
++    spent: bool,
++    /// Where the hand last pointed beside the panel, in the camera's own frame.
++    aim: Option<DVec3>,
++}
++
++impl MouseGrip {
++    /// Where the hand points, for a pointer along `dir` in the camera's own frame: over the panel of what it holds, where
++    /// it last pointed beside it.
++    pub fn aims(&mut self, dir: DVec3, ui: Option<&crate::menu::UiOutput>) -> DVec3 {
++        match self.aim {
++            Some(aim) if ui.is_some_and(|ui| ui.over) => aim,
++            _ => *self.aim.insert(dir),
++        }
++    }
++
++    /// For one frame: `left` is down, there were `clicks` since the last one, and `ui` is what the menus and panels gave.
++    pub fn closed(&mut self, left: bool, clicks: u32, ui: Option<&crate::menu::UiOutput>) -> bool {
++        let (took, stays) = ui.map_or((false, false), |ui| (ui.took[2], ui.stays));
++        self.spent &= left;
++        let begins = stays && !self.stayed;
++        self.stayed = stays;
++        if !stays {
++            self.put_down = false;
++            return left && !took && !self.spent;
++        }
++        // The button went up before the view showed what it took: it was let go of like any other thing.
++        self.put_down |= begins && !left;
++        if clicks > 0 && !took {
++            (self.put_down, self.spent) = (true, left);
++        }
++        !self.put_down
++    }
++}
++
+ /// A strike in progress (module doc).
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ enum Strike {
+diff --git a/crates/pe-render/src/menu.rs b/crates/pe-render/src/menu.rs
+index c73d6684ef73a60b9102ce63bc4c6c067c80c88f..17c864365e2a62d9c1ed3fed2697e13adc4a2a61 100644
+--- a/crates/pe-render/src/menu.rs
++++ b/crates/pe-render/src/menu.rs
+@@ -617,6 +617,12 @@ pub struct UiOutput {
+     /// A text field has the keyboard: from the next frame the window sends its keys as [`UiInput::typed`] instead of
+     /// its controls (no walking, flying or shortcuts while the player types; Tab still toggles the menu).
+     pub text: bool,
++    /// What the window's hand holds has a panel that the mouse presses: it stays in the hand without the button, until a
++    /// click that no panel took ([`crate::desktop_hand::MouseGrip`]). In VR the other hand presses, and nothing reads this.
++    pub stays: bool,
++    /// The mouse points at that panel: the window's hand stays where it last pointed beside it, since what it holds is
++    /// drawn over the panel.
++    pub over: bool,
+     /// The menu is open: nothing may stand in front of it.
+     pub menu_open: bool,
+     /// What the left and the right hand feel of the UI in this frame. Each event is in one frame only, however long a
+diff --git a/crates/pe-render/src/window.rs b/crates/pe-render/src/window.rs
+index dbc6d9580223f0ee79cc48e7158bbfbd313a9bd3..7aa805ca87f88711598267444cd9c45ba3275733 100644
+--- a/crates/pe-render/src/window.rs
++++ b/crates/pe-render/src/window.rs
+@@ -201,6 +201,7 @@ struct Pointer {
+     turns: u32,
+     /// Left presses since the last frame.
+     clicks: u32,
++    grip: crate::desktop_hand::MouseGrip,
+     /// The look's drag since the last frame, pixels: the walker's turn and pitch.
+     look: [f64; 2],
+     /// Ctrl is down (Ctrl+V pastes into a text field).
+@@ -212,6 +213,19 @@ struct Pointer {
+     typed: Vec<crate::menu::Typed>,
+ }
+ 
++impl Pointer {
++    fn left_button(&mut self, down: bool) {
++        self.clicks += u32::from(down && !self.left);
++        self.left = down;
++    }
++
++    /// Whether the mouse holds the hand closed in this frame, whose menus gave `ui`. The clicks are used up.
++    fn closes_hand(&mut self, ui: Option<&crate::menu::UiOutput>) -> bool {
++        let clicks = std::mem::take(&mut self.clicks);
++        self.grip.closed(self.left, clicks, ui)
++    }
++}
++
+ /// A movement key's place in [`Pointer::keys`].
+ fn control_index(k: PhysicalKey) -> Option<usize> {
+     Some(match k {
+@@ -720,7 +734,8 @@ impl DesktopView {
+             (x / size[0].max(1) as f64 * 2.0 - 1.0, 1.0 - y / size[1].max(1) as f64 * 2.0)
+         });
+         let (tx, ty) = ((fov.right as f64).tan(), (fov.up as f64).tan());
+-        let dir = camera.pose.rot * DVec3::new(nx * tx, ny * ty, -1.0).normalize();
++        let pointed = DVec3::new(nx * tx, ny * ty, -1.0).normalize();
++        let dir = camera.pose.rot * pointed;
+         let roll = (self.pointer.keys[7] as i32 - self.pointer.keys[6] as i32) as f64;
+         // The menus first: a press that lands on a panel is theirs, and the hand doesn't see it.
+         let ui_out = self.cfg.ui.as_mut().map(|ui| {
+@@ -750,8 +765,8 @@ impl DesktopView {
+                 keyboard: true,
+             })
+         });
+-        self.pointer.clicks = 0;
+-        let ui_took = ui_out.as_ref().is_some_and(|o| o.took[2]);
++        let left = self.pointer.closes_hand(ui_out.as_ref());
++        let dir = camera.pose.rot * self.pointer.grip.aims(pointed, ui_out.as_ref());
+         // A text field took the keyboard: the controls held then let go, so the player stops where they are.
+         let typing = ui_out.as_ref().is_some_and(|o| o.text);
+         if typing && !self.pointer.typing {
+@@ -763,7 +778,7 @@ impl DesktopView {
+             at: now,
+             origin: camera.pose.pos,
+             dir,
+-            left: self.pointer.left && !ui_took,
++            left,
+             shift: self.pointer.shift,
+             wheel: std::mem::take(&mut self.pointer.wheel),
+             roll,
+@@ -970,12 +985,7 @@ impl DesktopView {
+             WindowEvent::MouseInput { state, button, .. } => {
+                 let down = state == ElementState::Pressed;
+                 match button {
+-                    MouseButton::Left => {
+-                        if down && !self.pointer.left {
+-                            self.pointer.clicks += 1;
+-                        }
+-                        self.pointer.left = down;
+-                    }
++                    MouseButton::Left => self.pointer.left_button(down),
+                     MouseButton::Right => {
+                         self.pointer.right = down;
+                         self.pointer.last_drag = if down { self.pointer.pos } else { None };
+@@ -1114,6 +1124,43 @@ pub fn run_desktop(
+ mod tests {
+     use super::*;
+ 
++    /// What has a panel stays in the hand as the button goes up, also while the pointer crosses the panel with it still down;
++    /// a click on the panel or a menu is theirs, and one beside them puts it down, once, and takes nothing. All else is held
++    /// for as long as the button is.
++    #[test]
++    fn what_has_a_panel_stays_in_the_hand_until_a_click_beside_it() {
++        use crate::menu::UiOutput;
++        let ui = |stays, took| UiOutput { stays, took: [false, false, took], ..Default::default() };
++        let mut p = Pointer::default();
++        let mut hand = |button: Option<bool>, stays: bool, took: bool| {
++            button.into_iter().for_each(|down| p.left_button(down));
++            p.closes_hand(Some(&ui(stays, took)))
++        };
++        // A plain thing, and a press that a menu takes.
++        assert!(!hand(None, false, false) && hand(Some(true), false, false) && hand(None, false, false));
++        assert!(!hand(Some(false), false, false) && !hand(Some(true), false, true) && !hand(Some(false), false, false));
++        // One with a panel: the view says so only after a while.
++        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(None, true, true));
++        assert!(hand(Some(false), true, false) && hand(None, true, false), "without the button");
++        assert!(hand(Some(true), true, true) && hand(Some(false), true, false), "its button is pressed");
++        assert!(!hand(Some(true), true, false), "a click beside it");
++        assert!(!hand(None, true, false) && !hand(None, false, false), "and that press takes nothing");
++        assert!(!hand(Some(false), false, false) && hand(Some(true), false, false), "the next one does");
++        // Let go of before the view shows it held: that stays so once the view does, and after it.
++        assert!(!hand(Some(false), false, false));
++        assert!(
++            (0..3).all(|_| !hand(None, true, false)) && !hand(None, false, false),
++            "a quick click takes and lets go"
++        );
++        assert!(hand(Some(true), false, false) && hand(None, true, false) && hand(Some(false), true, false));
++        // While the pointer is on the panel, the hand points where it last did beside it.
++        let (aside, on, off) = (DVec3::new(-0.1, 0.0, -1.0), DVec3::new(0.3, 0.0, -1.0), DVec3::new(0.9, 0.0, -1.0));
++        let over = UiOutput { stays: true, over: true, ..Default::default() };
++        assert_eq!(p.grip.aims(aside, Some(&ui(true, false))), aside);
++        assert_eq!([on, off].map(|d| p.grip.aims(d, Some(&over))), [aside; 2]);
++        assert_eq!(p.grip.aims(off, Some(&ui(true, false))), off);
++    }
++
+     /// Keys typed into a text field: the layout's characters, Backspace that repeats, one Enter or Escape per press,
+     /// Ctrl+V as paste and nothing else with Ctrl.
+     #[test]
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index f43644ba5de50e11999696f560555fbe2f8fbd6f..f26ed130a7d1d73ef7082997bb32bb79823ab0fc 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -2062,7 +2062,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
+ An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
+ name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
+ 
+-- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
++- **Its panel** shows beside the hand that holds it, only on this machine; in the window it is in the picture, right of
++  its middle, as is the Index's and a held file's (`artifact::place`). The other hand's trigger clicks it, or the
+   mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
+   to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
+   others it left out. Hidden files and folders are never listed.
+diff --git a/docs/spec/render.md b/docs/spec/render.md
+index 61c353066c0ee28ee31b8f9e675b467c4322c012..6930694555216d5376241350c97315376f40d2b7 100644
+--- a/docs/spec/render.md
++++ b/docs/spec/render.md
+@@ -1425,6 +1425,8 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
+ - **Grab:** the left button closes the hand (`closed = true`, `grip = 1`). While closed, the ray's depth is locked at
+   the grab distance, so the held object moves in the plane facing the camera. The wheel changes the depth. Releasing
+   the button opens the hand; the hand's velocity at release throws.
++  **What has a panel with buttons** (the Archive) stays in the hand as the button goes up (`UiOutput::stays`), because the
++  same button presses the panel. A click that neither the panel nor a menu took puts it down.
+ - **Push (deliberate, review L3):** holding Shift drives the hand along the ray, 10 cm past the surface it hovers
+   over, at about 1 m/s, and moving the cursor then sweeps it through what it touches. The hand is a physical body in
+   the simulation, as tracked hands are; only Shift or a grab puts it into contact.
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])

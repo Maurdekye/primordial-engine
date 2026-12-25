@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "3ff6c11d3384937e6fa563aa8ecb2c78b64ba104",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "artifact::tests::in_the_window_a_panel_is_whole_in_the_picture",
+    "--exact"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
