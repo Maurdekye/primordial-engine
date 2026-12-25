@@ -237,6 +237,82 @@ fn a_world_from_below_memory_that_lacks_nothing_leaves_nothing_out() {
     assert_eq!(s.nodes[0].entries_past(&heads, g), Some(vec![]), "read again after a tick");
 }
 
+/// (Case 44, found by @provenance-eng) A return went in with a start 85 s back that had everything from before it. What came after that start had left memory, and one item for each chain stood for it, stamped a few
+/// seconds too low: so it read as an action from before the start that was missing, and the player gave up their part of the world for it. The read from where the last one stopped goes by the disk too:
+/// nothing past a start that has all before its frame, at any frame, and the one entry past a read that lacks it. Red with the items taken as they are.
+#[test]
+fn a_start_from_below_memory_that_lacks_nothing_lacks_nothing_when_read_on() {
+    let mut s = Sim::with(3, 9331, short);
+    logs(&mut s);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(10_000);
+    let g = present(&s);
+    s.run(20_000);
+    let node = &s.nodes[0];
+    assert!(g.0 + 90 < node.kept_from().0, "the row needs frame {g:?} below memory ({:?})", node.kept_from());
+    for f in (g.0..g.0 + 30).map(Frame) {
+        let heads = super::admission::heads_below(&s, &[0, 1, 2], f);
+        let mut reads: Vec<pe_seams::ChainRead> = (heads.iter())
+            .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect();
+        for r in &reads {
+            let floor = node.log_floor_for_test(&pe_log::ChainKey { author: r.author, chain: r.chain });
+            assert!(r.after < floor, "entries of each chain past the reads have left memory");
+        }
+        assert_eq!(node.entries_past_from(&reads, f), Some(vec![]), "at {f:?}");
+        reads[1].after -= 1;
+        let past = node.entries_past_from(&reads, f).expect("read");
+        let of: Vec<_> = past.iter().map(|(a, c, ..)| (*a, *c)).collect();
+        assert_eq!(of, [(reads[1].author, reads[1].chain)], "at {f:?}: the one that is missing");
+        assert!(past[0].3 < f, "{past:?}");
+    }
+}
+
+/// (@chunks-reviewer) Member 2 heard nothing for some seconds and started again from the others' world, so its log has a hole before that world's frame. A read from there on lacks nothing, also if the log
+/// counts as whole only from later on. One that ends before the hole does lack something, and the first action found after the hole doesn't say otherwise. Red with that one taken for the next, and with
+/// the items taken as they are.
+#[test]
+fn a_hole_from_a_newer_world_isn_t_taken_for_nothing_lacking() {
+    let mut s = Sim::with(3, 9332, short);
+    logs(&mut s);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.deaf = Some((2, 10_000, 16_000));
+    s.run(15_000);
+    let key = |s: &Sim, i: usize| pe_log::ChainKey { author: s.keys.key(i), chain: s.builders[i].chain() };
+    let zero = key(&s, 0);
+    let got = s.nodes[2].linked_seq(&zero);
+    let base = Frame(present(&s).0 - 60);
+    let first = s.submitted_at[0][got as usize];
+    assert!(first.0 + 120 < base.0, "the row needs a hole: from {first:?} to {base:?}");
+    let table = Agreement::present_table(&s.nodes[2]);
+    let heads = super::admission::heads_below(&s, &[0, 1, 2], base);
+    s.nodes[2].rebase(crate::JoinBase { frame: base, table, heads });
+    s.run(30_000);
+    let to_read = |s: &Sim, f: Frame| -> Vec<pe_seams::ChainRead> {
+        (super::admission::heads_below(s, &[0, 1, 2], f).iter())
+            .map(|h| pe_seams::ChainRead { chain: h.chain, author: h.author, after: h.seq, holes: Vec::new() })
+            .collect()
+    };
+    for later in [false, true] {
+        if later {
+            let kept = s.nodes[2].kept_from();
+            for k in [0, 1, 2].map(|i| key(&s, i)) {
+                s.nodes[2].whole_only_from(&k, kept);
+            }
+        }
+        let node = &s.nodes[2];
+        assert!(base.0 + 90 < node.kept_from().0, "the row needs {base:?} below memory ({:?})", node.kept_from());
+        for f in (base.0..base.0 + 30).map(Frame) {
+            assert_eq!(node.entries_past_from(&to_read(&s, f), f), Some(vec![]), "at {f:?}, later {later}");
+        }
+        let mut reads = to_read(&s, base);
+        reads[0].after = got;
+        let past = node.entries_past_from(&reads, base).expect("read");
+        let of: Vec<_> = past.iter().map(|(a, c, ..)| (*a, *c)).collect();
+        assert_eq!(of, [(zero.author, zero.chain)], "the hole, later {later}");
+    }
+}
+
 /// A kick ends what the log is kept for on a silent member's account.
 #[test]
 fn a_kick_lets_the_silent_member_s_absence_go() {
