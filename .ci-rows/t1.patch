@@ -1,0 +1,15 @@
+diff --git a/crates/pe-harness/tests/regions_cases.rs b/crates/pe-harness/tests/regions_cases.rs
+index 9d644c96cfb428687a85a07e4015062cb09162c6..f798a7f2dba500459daadbc187bf08e31b259a28 100644
+--- a/crates/pe-harness/tests/regions_cases.rs
++++ b/crates/pe-harness/tests/regions_cases.rs
+@@ -84,8 +84,8 @@ fn the_first_cases_with_a_range() {
+ /// Never lands: this case, with the clocks in the game.
+ #[test]
+ #[ignore = "diagnosis"]
+-fn one_27_clocks() {
+-    assert!(run(&["27", "--range", "2"], Some("2")), "case 27 is red");
++fn one_28_clocks() {
++    assert!(run(&["28", "--range", "2"], Some("2")), "case 28 is red");
+ }
+ 
+ macro_rules! cases {

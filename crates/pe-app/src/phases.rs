@@ -181,8 +181,16 @@ impl Replica for Timed<'_> {
         self.inner.cancel_hold()
     }
 
+    fn is_part(&self) -> bool {
+        self.inner.is_part()
+    }
+
     fn first_unvouched(&self) -> Option<Frame> {
         self.inner.first_unvouched()
+    }
+
+    fn first_withheld(&self) -> Option<Frame> {
+        self.inner.first_withheld()
     }
 
     fn import_signed(
@@ -227,6 +235,75 @@ impl Replica for Timed<'_> {
 
     fn physics_part(&self, root: &Hash, ids: &[pe_seams::ObjectId]) -> Option<std::sync::mpsc::Receiver<bytes::Bytes>> {
         self.inner.physics_part(root, ids)
+    }
+
+    fn take_portion(&mut self, portion: pe_seams::Portion, source: &mut dyn EntrySource) {
+        self.inner.take_portion(portion, source)
+    }
+
+    fn start_in_part(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.inner.start_in_part(came, of, source)
+    }
+
+    fn start_beside(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.inner.start_beside(came, of, source)
+    }
+
+    fn start_to_look(
+        &mut self,
+        came: &pe_seams::presence::walking::Came<'_>,
+        of: (pe_seams::LineId, Hash),
+        source: &mut dyn EntrySource,
+    ) -> Result<pe_seams::Started, pe_seams::presence::walking::NotTaken> {
+        self.inner.start_to_look(came, of, source)
+    }
+
+    fn look_beside(&mut self, on: bool) {
+        self.inner.look_beside(on)
+    }
+
+    fn looked_at(&self) -> Option<&dyn Replica> {
+        self.inner.looked_at()
+    }
+
+    fn beside(&mut self) -> Option<&mut dyn Replica> {
+        self.inner.beside()
+    }
+
+    fn lacks_from_before(&self) -> bool {
+        self.inner.lacks_from_before()
+    }
+    fn let_loss_be(&mut self) -> bool {
+        self.inner.let_loss_be()
+    }
+    fn lacks_a_member_change(&self) -> bool {
+        self.inner.lacks_a_member_change()
+    }
+
+    fn leave_beside(&mut self) {
+        self.inner.leave_beside()
+    }
+
+    fn go_over_beside(&mut self) -> bool {
+        self.inner.go_over_beside()
+    }
+
+    fn keep_stated_from(&mut self, from: Option<Frame>) {
+        self.inner.keep_stated_from(from)
+    }
+
+    fn portion(&mut self, source: &mut dyn EntrySource) -> pe_seams::PortionState {
+        self.inner.portion(source)
     }
 
     fn take_groups(&mut self, global: Hash, part: bytes::Bytes) {
@@ -327,8 +404,72 @@ impl Replica for Timed<'_> {
         points
     }
 
+    fn in_parts(&self) -> bool {
+        self.inner.in_parts()
+    }
+
+    fn walks(&mut self) -> Option<&mut dyn pe_seams::presence::walking::Walks> {
+        self.inner.walks()
+    }
+
+    fn states_as(&mut self, me: pe_seams::MemberKey, every: u64, settled: Option<Frame>) {
+        self.inner.states_as(me, every, settled);
+    }
+
+    fn tells(&mut self) -> Option<&mut dyn pe_seams::told::Tells> {
+        self.inner.tells()
+    }
+
+    fn returns(&mut self) -> Option<&mut dyn pe_seams::returning::Returns> {
+        self.inner.returns()
+    }
+
+    fn passed(&self) -> Option<&dyn pe_seams::Passed> {
+        self.inner.passed()
+    }
+
+    fn parts_held(&self) -> Vec<(pe_seams::Frame, pe_seams::Hash)> {
+        self.inner.parts_held()
+    }
+
+    fn part_at(&self, frame: pe_seams::Frame) -> Option<(pe_seams::Hash, Arc<dyn pe_seams::Part>)> {
+        self.inner.part_at(frame)
+    }
+
+    fn go_on_without(&mut self, silent: &[pe_seams::Silent]) {
+        self.inner.go_on_without(silent)
+    }
+
+    fn open_parts(&self) -> Option<pe_seams::OpenParts> {
+        self.inner.open_parts()
+    }
+
+    fn ends(&self) -> pe_seams::statement::Ends {
+        self.inner.ends()
+    }
+
+    fn part_ended_at(&self, who: &pe_seams::MemberKey) -> Option<Frame> {
+        self.inner.part_ended_at(who)
+    }
+
+    fn part_ends(&self, me: &pe_seams::MemberKey) -> bool {
+        self.inner.part_ends(me)
+    }
+
+    fn has_of(&self, who: &pe_seams::MemberKey, begun: Frame) -> Option<pe_seams::statement::Words> {
+        self.inner.has_of(who, begun)
+    }
+
+    fn asked_of(&self, me: &pe_seams::MemberKey) -> Vec<pe_seams::statement::Asked> {
+        self.inner.asked_of(me)
+    }
+
     fn sig_counts(&self) -> pe_seams::SigCounts {
         self.inner.sig_counts()
+    }
+
+    fn pushed_out(&self) -> u64 {
+        self.inner.pushed_out()
     }
 
     fn physical_players(&self) -> bool {
@@ -407,5 +548,83 @@ mod tests {
         let mut times = PhaseTimes::default();
         let timed = Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None };
         assert_eq!(timed.physics_groups(), direct);
+    }
+}
+
+/// (Diagnosis, never lands) How long some parts of a tick took, counted from the start on.
+pub mod spans {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    const NAMES: [&str; 10] = ["walk", "walk_step", "look", "give_own", "exchange", "feed_api", "settle_own", "on_view", "blobs_poll", "renew"];
+    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    static TIMES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    const COUNTS: [&str; 8] = ["asked", "named", "same", "fetched", "bytes", "not_had", "wrong", "turned_down"];
+    static HAS: [AtomicU64; COUNTS.len()] = [const { AtomicU64::new(0) }; COUNTS.len()];
+    static WHY: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    pub fn exchanged(c: &crate::exchange::ExchangeCounts) {
+        for (n, is) in HAS.iter().zip([c.asked, c.named, c.same, c.fetched, c.bytes, c.not_had, c.wrong]) {
+            n.store(is, Relaxed);
+        }
+        HAS[COUNTS.len() - 1].store(c.refused.iter().sum(), Relaxed);
+    }
+
+    /// The first time for each reason, and then at 10, 100 and so on, it is in the console.
+    pub fn turned_down(why: &str, a: &pe_seams::far::Answer) {
+        HAS[COUNTS.len() - 1].fetch_add(1, Relaxed);
+        let mut all = WHY.lock().expect("nobody panics with it");
+        let n = all.entry(why.to_owned()).or_default();
+        *n += 1;
+        if (0..9).any(|e| 10u64.pow(e) == *n) {
+            let (of, at, places, first) = (a.from, a.at.0, a.places.len(), a.places.first());
+            eprintln!("exchange: turned down {n} times: {why}; from {of:?} as of frame {at}, {places} places, the first {first:?}");
+        }
+    }
+
+    /// A word that names no place, turned down: the one before said the same already (@engine-architect).
+    static EMPTY: AtomicU64 = AtomicU64::new(0);
+
+    pub fn refused(empty: bool) {
+        EMPTY.fetch_add(u64::from(empty), Relaxed);
+    }
+
+    pub struct Span(usize, Instant);
+
+    impl Span {
+        pub fn new(of: usize) -> Span {
+            Span(of, Instant::now())
+        }
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            NS[self.0].fetch_add(super::since(self.1), Relaxed);
+            TIMES[self.0].fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn line() -> String {
+        let mut out = String::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            let (us, n) = (NS[i].load(Relaxed) / 1000, TIMES[i].load(Relaxed));
+            write!(out, " u_{name}={us} n_{name}={n}").expect("a string takes it");
+        }
+        for (name, us, n) in pe_seams::clocks::all() {
+            write!(out, " u_{name}={us} n_{name}={n}").expect("a string takes it");
+        }
+        for (name, n) in pe_seams::clocks::WROTE.iter().zip(&pe_seams::clocks::HAS_WRITTEN) {
+            write!(out, " n_wk_{name}={}", n.load(Relaxed)).expect("a string takes it");
+        }
+        write!(out, " x_open={}", pe_seams::clocks::OPEN.load(Relaxed)).expect("a string takes it");
+        for (name, n) in COUNTS.iter().zip(&HAS) {
+            write!(out, " x_{name}={}", n.load(Relaxed)).expect("a string takes it");
+        }
+        write!(out, " x_without_places={}", EMPTY.load(Relaxed)).expect("a string takes it");
+        write!(out, " g_right={}", pe_replica::RIGHT_AS_OF.load(Relaxed)).expect("a string takes it");
+        out
     }
 }
