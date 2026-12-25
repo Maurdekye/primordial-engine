@@ -1,0 +1,121 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "756f268240d3c8d4bdfced479975a8fa664ab40e",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "83befad3c6ff80be437fd3b038fd02c8b59a6f87",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "what_was_for_others_before_somebody_was_cut_off_is_said_too"
+   ],
+   "fails": [
+    "node_tests::holding::what_was_for_others_before_somebody_was_cut_off_is_said_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "506d84c52966836c6476f5dc727363b421101f33",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--test-threads",
+    "3",
+    "an_empty_older_copy_sends_nobody_back",
+    "walking::"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "887a5b530a74d86ab3831a1038e2da41a9dcd226",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "an_empty_older_copy_sends_nobody_back"
+   ],
+   "fails": [
+    "sim::tests::an_empty_older_copy_sends_nobody_back"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bbd2f95fbb4a41675424e2ea25017444786af799",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_in_order_was_there_until_then"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4fd546a7f5949f818496b203bd01cd33c3836115",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "whoever_leaves_in_order_was_there_until_then"
+   ],
+   "fails": [
+    "sim::tests::whoever_leaves_in_order_was_there_until_then"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
