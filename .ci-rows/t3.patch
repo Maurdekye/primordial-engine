@@ -1,0 +1,12 @@
+diff --git a/crates/pe-diverge/src/apart.rs b/crates/pe-diverge/src/apart.rs
+index 0d50a23bbc5871b251e7d7b6e3015ab5388ba5c7..a90016f4a877067b8d4771d381cad564bde7092f 100644
+--- a/crates/pe-diverge/src/apart.rs
++++ b/crates/pe-diverge/src/apart.rs
+@@ -313,6 +313,7 @@ impl ApartPlayers {
+             return false;
+         }
+         let right = word.is_some() == (part.i == 0)
++            && part.i as usize == f.came.len()
+             && f.of.is_none_or(|of| of == part.of)
+             && f.came.values().map(Bytes::len).sum::<usize>() + bytes.len() <= MAX_ANSWER
+             && part.of as usize <= MAX_ANSWER / ANSWER_PIECE;
