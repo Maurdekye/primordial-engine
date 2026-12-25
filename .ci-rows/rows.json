@@ -1,0 +1,358 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_walks_up_to_a_door_beside_somebody_who_can_t_build_it_settles_on"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_others",
+    "sim::tests::whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_only_one_beside_them"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did",
+    "sim::tests::whoever_takes_four_minutes_to_build_a_script_makes_nobody_begin_anew",
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "own_version::",
+    "traffic::",
+    "way_out::",
+    "join::",
+    "standstill::",
+    "builds::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "logic",
+    "--test",
+    "walking",
+    "--test",
+    "telling"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7f4b2cca9b31ef04dcab40ce23b45f038b82c794",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-diverge",
+    "--lib"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2cf82bc9aaa1128411fe15a6b8485a8d80b9c74d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "94a86195aea8d8a0fcfe993b0ee3cd362ea4a236",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c02cc62812e99b00c5f0a751b08c6144048de1d8",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "fails": [
+    "sim::tests::whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8b231597e13ea794e144cf20529da4f45df222f1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did"
+   ],
+   "fails": [
+    "sim::tests::whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d7d03935ebd87f77523ab3dc623078b1eaee949d",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did"
+   ],
+   "fails": [
+    "sim::tests::whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "13ab86999e98395b9406dcc43a9b7810dd35ad62",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "traffic::"
+   ],
+   "fails": [
+    "traffic::tests::whoever_falls_silent_still_says_why"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f7f73ad37f68362a541d4787da7000bfbaa903e1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "join::tests::a_member_in"
+   ],
+   "fails": [
+    "join::tests::a_member_in_a_version_of_its_own_admits_nobody"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e39d48dc2c61d0d9a394d66829b161054f82f940",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "way_out::"
+   ],
+   "fails": [
+    "way_out::tests::whoever_has_fallen_silent_can_join_again"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a83a5c22ba1eaf25f92279a385558e025549efa2",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "own_version::"
+   ],
+   "fails": [
+    "own_version::tests::whoever_comes_in_during_the_silence_is_told_why"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "pass 7",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f193543e544e96d20e90a9105882a4f1ceb2adf7",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_that_another_door_looks_at_holds_up_nobody"
+   ],
+   "patch": "t11.patch"
+  }
+ ]
+}
