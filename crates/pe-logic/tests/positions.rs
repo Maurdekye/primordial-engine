@@ -20,9 +20,9 @@ use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore, Transform};
 const KEY: Hash = Hash([9; 32]);
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 99);
 const ENGINE: &[EngineComponent<'static>] = &[
-    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
-    EngineComponent { name: "pe.Hand", id: pe_world::components::ids::HAND, scripts_may_write: false },
-    EngineComponent { name: "pe.Player", id: pe_world::components::ids::PLAYER, scripts_may_write: false },
+    EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None },
+    EngineComponent { name: "pe.Hand", id: pe_world::components::ids::HAND, scripts_may_write: false, tag: None },
+    EngineComponent { name: "pe.Player", id: pe_world::components::ids::PLAYER, scripts_may_write: false, tag: None },
 ];
 
 fn big_stack(f: impl FnOnce() + Send + 'static) {
@@ -454,7 +454,7 @@ fn another_scripts_component_binds_by_the_worlds_id_and_layout() {
         m.uses = vec![Use { alias: "door".into(), asset: [7; 32] }];
         m.components.push(c);
         let mut table = ENGINE.to_vec();
-        table.extend(at.map(|id| EngineComponent { name: "door.Dial", id, scripts_may_write: true }));
+        table.extend(at.map(|id| EngineComponent { name: "door.Dial", id, scripts_may_write: true, tag: None }));
         let bound = Loaded::bind(KEY, script, m, &ids, TAG, &table, &registry);
         bound.map(|l| *l.component_ids().last().unwrap()).map_err(|e| e.to_string())
     };
