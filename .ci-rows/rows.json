@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7c6a38d05a7c3bc24dfd2b3dd9023f81b65805bd",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--",
+    "whoever_has_gone_over_can_still_put_two_sides_together",
+    "what_only_somebody_slow_had"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "88a5e47a89a71873289319cc6672e4e62067ba01",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--test",
+    "walking",
+    "--",
+    "whoever_has_gone_over_can_still_put_two_sides_together"
+   ],
+   "fails": [
+    "whoever_has_gone_over_can_still_put_two_sides_together"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
