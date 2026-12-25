@@ -8,25 +8,24 @@
 //! - **wgpu's checks stay on** for this text: reads past the end of a list, and loops that a driver could take for
 //!   endless.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
-use pe_seams::{Blend, Hash, MemberKey};
+use pe_seams::{Blend, Hash};
 
 use crate::faces::Read;
 use crate::materials::Look;
 use crate::runs::MOST_WORDS;
 use crate::shaders::{Sources, Target, Variant};
-use crate::watch::Watch;
 
 /// Where the renderer gets players' shaders.
 pub trait CustomSource: Send + Sync {
-    /// The shader, once it has passed its checks here. Asked for in every picture until it is there. `by`: who made a
-    /// material that has it.
-    fn shader(&self, id: &Hash, by: Option<MemberKey>) -> Option<Arc<CustomShader>>;
+    /// The shader, once it has passed its checks here. Asked for in every picture until it is there.
+    fn shader(&self, id: &Hash) -> Option<Arc<CustomShader>>;
 
-    /// Its pipelines couldn't be made, and `why` is the compiler's word for it, or it makes pictures too slow. It isn't
-    /// tried again.
+    /// Its pipelines couldn't be made, and `why` is the compiler's word for it. It isn't tried again.
     fn failed(&self, _id: &Hash, _why: &str) {}
 
     /// The player wants none of them drawn. Asked in every picture, and it counts from that one.
@@ -39,15 +38,6 @@ pub trait CustomSource: Send + Sync {
     fn again(&self) -> Vec<Hash> {
         Vec::new()
     }
-
-    /// One is being tried on the card right now: how long a picture takes says nothing of those in it.
-    fn trying(&self) -> bool {
-        false
-    }
-
-    /// The device that drew them is lost (render.md 4.1), and the last pictures had `drawn`: one of them may have done it.
-    /// Said before a new renderer has this source.
-    fn lost(&self, _drawn: &[Hash]) {}
 
     /// The card that will draw them, said once when a renderer gets this source, before anything is asked for.
     fn card(&self, _card: &wgpu::AdapterInfo) {}
@@ -78,8 +68,6 @@ const OTHER_TEXTURES: usize = 1;
 /// The stack of the thread that reads a player's finished text. naga follows its nesting by calling itself, and a stack that
 /// runs over ends the game. Enough for whatever isn't `pe_shader::tangled` (tests/custom.rs). Only what is used takes memory.
 const STACK: usize = 64 << 20;
-/// How many pictures back a shader may have lost the device: so many can be under way on the card.
-const UNDER_WAY: usize = 4;
 /// How far a shader may move a corner, metres.
 pub(crate) const MOVES_MOST: f32 = 0.1;
 
@@ -149,11 +137,25 @@ pub(crate) struct Known {
     failed_fading: bool,
 }
 
+type Made = Result<Vec<(Key, wgpu::RenderPipeline)>, String>;
+
+/// Compiles that a renderer left behind ([`Customs::leaves`]).
+static LEFT: Mutex<Vec<JoinHandle<Made>>> = Mutex::new(Vec::new());
+
+/// Waits for the pipelines that renderers left behind. A driver mustn't be at work as the process ends, so call it last, once
+/// nobody waits for the game any more.
+pub fn finish_left() {
+    let left = std::mem::take(&mut *LEFT.lock().unwrap_or_else(|e| e.into_inner()));
+    left.into_iter().for_each(|t| drop(t.join()));
+}
+
 struct Making {
     id: Hash,
     source: Arc<Sources>,
     fades: bool,
-    thread: std::thread::JoinHandle<Result<Vec<(Key, wgpu::RenderPipeline)>, String>>,
+    /// Nobody wants the rest any more.
+    stop: Arc<AtomicBool>,
+    thread: JoinHandle<Made>,
 }
 
 /// The bind group layouts that a shader's come after: the globals, and the lights.
@@ -166,8 +168,6 @@ pub(crate) struct Groups {
 pub(crate) struct Customs {
     /// For its loss.
     ctx: crate::gpu::GpuContext,
-    /// Those that the last pictures were drawn with, the newest last.
-    drawn: VecDeque<BTreeSet<Hash>>,
     groups: Groups,
     pub source: Option<Arc<dyn CustomSource>>,
     /// None is drawn in this picture ([`CustomSource::off`]). What is known of them stays.
@@ -178,10 +178,8 @@ pub(crate) struct Customs {
     /// The engine's text that the pipelines were made with.
     with: Option<Arc<Sources>>,
     making: Option<Making>,
-    /// Which of them are too slow to be drawn.
-    pub watch: Watch,
-    /// For tests: a picture counts as if it had taken a millisecond, and this many more for each player's shader in it.
-    pub pretend: Option<f64>,
+    /// What is being made as this goes isn't waited for here ([`finish_left`]).
+    pub leaves: bool,
     /// How the four samplers of pe-shader's helpers read: smooth or sharp, repeated or clamped.
     pub samplers: [wgpu::Sampler; 4],
 }
@@ -208,7 +206,6 @@ impl Customs {
             [sampler(false, Repeat), sampler(false, ClampToEdge), sampler(true, Repeat), sampler(true, ClampToEdge)];
         Customs {
             ctx: ctx.clone(),
-            drawn: VecDeque::new(),
             groups,
             source: None,
             off: false,
@@ -216,8 +213,7 @@ impl Customs {
             refused: HashSet::new(),
             with: None,
             making: None,
-            watch: Watch::default(),
-            pretend: None,
+            leaves: false,
             samplers,
         }
     }
@@ -226,9 +222,9 @@ impl Customs {
         self.known.get(id).filter(|k| !k.failed && !self.off)
     }
 
-    /// The pipeline that draws `part` of it into `t`, once it is made, unless it is held back for being slow.
+    /// The pipeline that draws `part` of it into `t`, once it is made.
     pub fn pipeline(&self, id: &Hash, t: Option<Target>, part: Part) -> Option<&wgpu::RenderPipeline> {
-        self.get(id).filter(|_| self.watch.draws(id))?.pipelines.get(&(t, part))
+        self.get(id)?.pipelines.get(&(t, part))
     }
 
     /// The pipelines that draw `look` into `t`, in their order, once its shader has them all.
@@ -238,18 +234,18 @@ impl Customs {
     }
 
     /// Before a picture is prepared: ask for the shaders of its looks that aren't here yet.
-    pub fn ask<'a>(&mut self, device: &wgpu::Device, wanted: impl Iterator<Item = (&'a Hash, Option<MemberKey>)>) {
+    pub fn ask<'a>(&mut self, device: &wgpu::Device, wanted: impl Iterator<Item = &'a Hash>) {
         let Some(source) = self.source.clone() else { return };
         self.off = source.off();
         if self.off {
             return;
         }
         source.again().iter().for_each(|id| self.forget(id));
-        for (id, by) in wanted {
+        for id in wanted {
             if self.known.contains_key(id) || self.refused.contains(id) {
                 continue;
             }
-            match source.shader(id, by).map(|shader| Known::new(device, &self.groups, shader)) {
+            match source.shader(id).map(|shader| Known::new(device, &self.groups, shader)) {
                 None => {}
                 Some(Ok(known)) => {
                     self.known.insert(*id, known);
@@ -265,7 +261,7 @@ impl Customs {
     }
 
     /// Between two frames: take what is done, and start on the first shader that lacks a pipeline the picture wants. Nothing
-    /// once the device is lost: what wasn't made then wasn't refused, and may be what lost it (`drop`).
+    /// once the device is lost: what wasn't made then wasn't refused.
     pub fn step(&mut self, device: &wgpu::Device, source: &Arc<Sources>, wanted: &[(Hash, Key)]) {
         // The engine's half was edited (reload.rs).
         if !self.with.as_ref().is_some_and(|w| Arc::ptr_eq(w, source)) {
@@ -304,43 +300,16 @@ impl Customs {
         let keys: Vec<Key> = these.filter(lacks).map(|w| w.1).collect();
         let k = &self.known[&id];
         let (shader, layouts, device, text) = (k.shader.clone(), k.layouts.clone(), device.clone(), source.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         let make = move || {
-            let _compiling = crate::gpu::creation_lock();
             crate::shaders::caught(&device, || {
-                crate::shaders::custom_pipelines(&device, &layouts, &text, &shader, &keys)
+                crate::shaders::custom_pipelines(&device, &layouts, &text, &shader, &keys, &stopped)
             })
         };
         match std::thread::Builder::new().name("pe-render player's shader".into()).stack_size(STACK).spawn(make) {
-            Ok(thread) => self.making = Some(Making { id, source: source.clone(), fades: fading, thread }),
+            Ok(thread) => self.making = Some(Making { id, source: source.clone(), fades: fading, stop, thread }),
             Err(_) => self.known.get_mut(&id).expect("just seen").failed = true,
-        }
-    }
-
-    /// The next picture has things with the shaders `here`, and an earlier one took `ms` on the graphics card, if that is
-    /// known: the one that makes pictures too slow is drawn no more, and the source is told.
-    pub fn timed(&mut self, here: &BTreeSet<Hash>, ms: Option<f64>) {
-        let ms = ms.filter(|_| !self.source.as_ref().is_some_and(|s| s.trying()));
-        let in_the_last = self.drawn.back().map_or(0, BTreeSet::len) as f64;
-        let ms = ms.map(|ms| self.pretend.map_or(ms, |each| 1.0 + each * in_the_last));
-        if let Some((id, cost)) = self.watch.picture(here, ms.map(|ms| ms as f32))
-            && let Some(source) = &self.source
-        {
-            source.failed(&id, &format!("it is too slow here: it took {cost:.0} ms of each picture"));
-        }
-    }
-
-    /// The next picture, a capture too, has things with the shaders `here`: those of them that it draws may lose the device.
-    /// After [`Customs::timed`], which may let one back in.
-    /// Only one of the game's own pictures, a `timed` one, makes room for itself: any number of captures may come in between.
-    pub fn drew(&mut self, here: &BTreeSet<Hash>, timed: bool) {
-        let drawn = |id: &&Hash| self.watch.draws(id) && self.get(id).is_some_and(|k| !k.pipelines.is_empty());
-        let drawn: BTreeSet<Hash> = here.iter().filter(drawn).copied().collect();
-        match self.drawn.back_mut().filter(|_| !timed) {
-            Some(last) => last.extend(drawn),
-            None => self.drawn.push_back(drawn),
-        }
-        if self.drawn.len() > UNDER_WAY {
-            self.drawn.pop_front();
         }
     }
 
@@ -352,24 +321,19 @@ impl Customs {
     pub fn forget(&mut self, id: &Hash) {
         self.known.remove(id);
         self.refused.remove(id);
-        self.watch.forget(id);
     }
 }
 
 impl Drop for Customs {
-    /// The thread holds the device, which must not outlive the renderer (in VR the device is the headset's). With the
-    /// device lost, the source hears which shaders were drawn last.
+    /// The thread holds the device, which must not outlive the renderer if it is the headset's. So this waits for the pipeline
+    /// that is being made, and for no other; on a device of its own not even for that one.
     fn drop(&mut self) {
-        let making = self.making.take().map(|m| {
+        let Some(m) = self.making.take() else { return };
+        m.stop.store(true, Ordering::Relaxed);
+        if self.leaves {
+            LEFT.lock().unwrap_or_else(|e| e.into_inner()).push(m.thread);
+        } else {
             let _ = m.thread.join();
-            m.id
-        });
-        if self.ctx.lost().is_some()
-            && let Some(source) = &self.source
-        {
-            // The driver may have failed over one that it was compiling, too.
-            let drawn: BTreeSet<Hash> = self.drawn.iter().flatten().copied().chain(making).collect();
-            source.lost(&Vec::from_iter(drawn));
         }
     }
 }
