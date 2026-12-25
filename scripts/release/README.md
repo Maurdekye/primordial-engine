@@ -22,8 +22,8 @@ machine, on the downloaded artifact, and scans again with the local term file.
    SHA-256.
 2. **Notices.** `python -I scripts/release/notices.py <out.md> <audit.txt> --features <list> [--with <name>]...`
    writes THIRD-PARTY-NOTICES.md from cargo metadata, for pe-app's normal dependencies on Windows and Linux x64,
-   plus `notices-extra.md` (the embedded font, the run-time libraries, the standard licence texts). It exits 1
-   when a licence isn't on its permissive list.
+   plus `notices-extra.md` (the embedded font, the C library in the Linux `pe-shader-read`, the run-time libraries,
+   the standard licence texts). It exits 1 when a licence isn't on its permissive list.
 3. **Stage.** `python -I scripts/release/stage.py --version <x.y.z> --commit <sha> --notices <md> --out <dir>
    --linux <kit .tar.gz> --windows <kit folder>` writes `primordial-engine-v<x.y.z>-{linux,windows}-x64`
    archives with the kits' files unchanged plus the licences and notices, SHA256SUMS and contents.txt. The

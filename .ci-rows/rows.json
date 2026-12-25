@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "8dc321164aed2f99fc2947520d65f5a710ed336b",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::a_place_that_all_three_lack_goes_on_with_the_newest_version"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
