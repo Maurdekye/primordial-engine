@@ -441,6 +441,8 @@ impl Gfx {
         }
         surface.configure(&ctx.device, &config);
         let mut renderer = Renderer::new(ctx, cfg.render);
+        // The window goes at once, and the home is saved, however long a driver is at a player's shader.
+        renderer.leave_compiles();
         if let Some(source) = cfg.presenter.mesh_source() {
             renderer.set_mesh_source(source);
         }
