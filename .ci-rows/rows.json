@@ -1,0 +1,147 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1f9e10eb7ee1945fb1c22f2a30ba082f6659a19",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "hole",
+    "gap"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "e1f9e10eb7ee1945fb1c22f2a30ba082f6659a19",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "restore",
+    "--",
+    "a_hole"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "--nocapture",
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2c0c61c2281e6e4a2a3d6cb4be1e12748d9f5003",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "--nocapture",
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c2841774d84638838afcc1136a485194d6898606",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "--nocapture",
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "--nocapture",
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "fails": [
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "210fe9dfc9fc1adab6b9ff799f4aba502a963618",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-logic",
+    "--test",
+    "calls",
+    "--",
+    "--nocapture",
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "fails": [
+    "failures_run_out_alike_wherever_scripts_can_run"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
