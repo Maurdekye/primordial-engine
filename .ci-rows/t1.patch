@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/returning.rs b/crates/pe-replica/src/replica/returning.rs
+index d64740158c5e9249df902f02afbe948265c8dba4..8d4916372294d6a974b9d7d198a1be2ca106bd52 100644
+--- a/crates/pe-replica/src/replica/returning.rs
++++ b/crates/pe-replica/src/replica/returning.rs
+@@ -420,7 +420,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W>
+         source: &dyn EntrySource,
+     ) -> Option<Hash> {
+         let joined = with.0.downcast_ref::<Joined<World>>()?.clone();
+-        if let Some(out) = out {
++        if let Some(out) = out.filter(|o| o.once_more) {
+             self.leave_out(&joined, out);
+         }
+         let first = out.filter(|o| !o.once_more).map(|o| Arc::new(o.cells.clone()));
