@@ -30,6 +30,7 @@ use super::{draft_in, moving, name, row, static_box, template_body, thing, with}
 use crate::components::{Light, RigidBody, Starter, light_kind, shape_kind, starter_key};
 use crate::content::{Builder, Content, ContentError, Placed};
 use crate::edit::{Actor, Op, Target, Transaction};
+use crate::piles::{On, Rows};
 use crate::world::{BlobStore, World, perm};
 
 /// The names the home gives its scenery.
@@ -93,14 +94,23 @@ pub fn home_on(line: LineId, seed: u64, blobs: BlobStore, origin: Pos, content: 
     crate::components::register_folder(&mut w.store);
     w.set_blob_shapes(true);
     let draft = draft_in(CHAIN, line, seed);
-    let tx = scenery(&blobs, origin, floor_top(content), ground_y(content));
+    // A part doesn't show how high its ground is.
+    let [ground, floor] =
+        content.part.as_ref().map_or_else(|| [ground_y(content), floor_top(content)], |p| p.wide.ground);
+    let tx = scenery(&blobs, origin, floor, ground);
     let scenery = scenery_ids().to_vec();
     debug_assert_eq!(tx.ops.len(), scenery.len());
     w.set_member(MemberKey::LOGIC, perm::EDITOR);
     let made = w.apply_unsent(Frame(0), &draft, &tx, &scenery);
     assert!(made.is_ok(), "the home's scenery was refused: {made:?}");
-    w.set_steps_before(content.steps);
+    w.set_steps_before(content.steps_before());
     let left = content.place(&mut w, Frame(0), origin, &placed_by(line, seed));
+    if let Some(p) = &content.part {
+        p.finish(&mut w);
+    }
+    if let Some(p) = &content.late {
+        p.finish_whole(&mut w);
+    }
     w.set_member(MemberKey::LOGIC, 0);
     Ok(Home { world: w, scenery, left })
 }
@@ -118,8 +128,27 @@ pub fn content_ids(line: LineId, seed: u64, content: &Content) -> Vec<ObjectId> 
     content.placed_ids(&placed_by(line, seed))
 }
 
+/// The saved piles of `content` ([`Content::piles`]) by the ids [`home_on`] gives their things on `line` with `seed`, for the
+/// physics to put back before the first frame. One that names a scenery there isn't counts for nothing.
+pub fn content_piles(line: LineId, seed: u64, content: &Content) -> Vec<Rows> {
+    if content.piles.is_empty() {
+        return Vec::new();
+    }
+    let (ids, scenery) = (content_ids(line, seed, content), scenery_ids());
+    let thing = |n: u64| usize::try_from(n).ok().and_then(|n| ids.get(n)).copied();
+    let rows = content.piles.iter().filter_map(|p| {
+        let on = p.on.iter().map(|o| match *o {
+            On::Thing(n) => thing(n),
+            On::Scenery(k) => scenery.get(usize::from(k)).copied(),
+        });
+        let members = p.members.iter().map(|&n| thing(n)).collect::<Option<_>>()?;
+        Some(Rows { members, on: on.collect::<Option<_>>()?, bytes: p.bytes.clone() })
+    });
+    rows.collect()
+}
+
 /// The draft that places a home's content, after its scenery's.
-fn placed_by(line: LineId, seed: u64) -> crate::apply::Draft {
+pub(crate) fn placed_by(line: LineId, seed: u64) -> crate::apply::Draft {
     crate::apply::Draft { seq: 1, ..draft_in(CHAIN, line, seed) }
 }
 
