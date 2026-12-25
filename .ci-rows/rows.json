@@ -1,0 +1,46 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7b44db7e7341fa22255eefc6787e12c376bb1014",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "far",
+    "--",
+    "only_what_concerns_each_edit_comes_to_the_same_as_everything"
+   ],
+   "fails": [
+    "only_what_concerns_each_edit_comes_to_the_same_as_everything"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "00dd06bb56723a14fa172774882c949ad20a5650",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "far",
+    "--",
+    "what_hangs_by_the_news_on_what_became_a_guess_is_one"
+   ],
+   "fails": [
+    "what_hangs_by_the_news_on_what_became_a_guess_is_one"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
