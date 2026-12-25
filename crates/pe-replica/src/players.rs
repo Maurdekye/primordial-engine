@@ -21,6 +21,7 @@
 
 use pe_physics::{JointKey, LEGS, MoverInput, PLAYER, PhysicsError, PhysicsWorld, PlayerParams, Pose, walk_axes};
 use pe_seams::{Hasher, HeadView, MemberKey, ObjectId, Offset, Pos, RigTransform};
+use pe_world::arrive::ArrivalAsk;
 
 use crate::world::{ClaimRow, HandRow, PlayerRow};
 
@@ -45,6 +46,20 @@ pub fn respawn(physics: &mut PhysicsWorld, body: ObjectId, feet: [f64; 3]) -> Re
     }
     physics.remove_body(body)?;
     physics.add_player(body, feet, &PLAYER)
+}
+
+/// The first place of `ask` in which a player fits and which it gets to. To stand there it has to fit beside everybody else;
+/// on the way to it other players are no wall: they may well stand at the arrival spot, or have stepped to where an admin
+/// chose to come in.
+pub fn first_place(physics: &PhysicsWorld, ask: &ArrivalAsk, origin: Pos) -> Option<usize> {
+    let at = |p: &Pos| (*p - origin).0;
+    let from = at(&ask.from);
+    let passes: Vec<ObjectId> = ask.own.iter().chain(&ask.others).copied().collect();
+    let is = |r: Result<Option<usize>, PhysicsError>| matches!(r, Ok(Some(_)));
+    ask.places.iter().map(at).position(|p| {
+        is(physics.first_place(None, &[p], &ask.own, &PLAYER))
+            && is(physics.first_place(Some(from), &[p], &passes, &PLAYER))
+    })
 }
 
 /// The key of the joint that is a physics-based player `body`'s legs, for as long as it lives.
@@ -96,6 +111,8 @@ pub(crate) struct Moved {
     /// Each player body, in id order, with the dynamic body its move stood on (pe-physics `player_ground`), for
     /// the world model's `write_grounds`.
     pub grounds: Vec<(ObjectId, Option<ObjectId>)>,
+    /// Bodies that fell into the void with no known place to come back to, not moved on.
+    pub fell: Vec<ObjectId>,
 }
 
 /// The frame's move of every player in `rows` (id order), after [`sync`]: each walked by the mover, or put back at
@@ -115,6 +132,7 @@ pub(crate) fn move_all(
     let mut faults = 0u64;
     let mut poses = Vec::with_capacity(rows.len());
     let mut grounds = Vec::with_capacity(rows.len());
+    let mut fell = Vec::new();
     for row in rows {
         let input = MoverInput { hands: own_hands(row, hands, origin), ..input(row, &PLAYER) };
         let moved = if physics.is_legged_player(row.body) {
@@ -124,7 +142,13 @@ pub(crate) fn move_all(
         };
         grounds.push((row.body, physics.player_ground(row.body)));
         let back = match &moved {
-            Ok(pose) if pose.position[1] < -VOID_DEPTH => respawn_point(),
+            Ok(pose) if pose.position[1] < -VOID_DEPTH => {
+                let at = respawn_point();
+                if at.is_none() {
+                    fell.push(row.body);
+                }
+                at
+            }
             _ => None,
         };
         if let Some(at) = back {
@@ -142,7 +166,7 @@ pub(crate) fn move_all(
             Err(_) => faults += 1,
         }
     }
-    Moved { faults, poses, grounds }
+    Moved { faults, poses, grounds, fell }
 }
 
 /// A physics-based player's frame: its legs set for the step. Its pose is where the room-scale step left it, for the

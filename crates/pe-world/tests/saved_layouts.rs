@@ -20,7 +20,7 @@ use pe_world::test_util::rehash;
 
 /// Ids whose rows no save holds: they last as long as a session, whose members run one build. They join the frozen ones
 /// when whole worlds are saved.
-const SESSION_ONLY: [ComponentId; 10] = [
+const SESSION_ONLY: [ComponentId; 11] = [
     ComponentId::NODE,
     ids::BODY_STATE,
     ids::HAND,
@@ -31,6 +31,7 @@ const SESSION_ONLY: [ComponentId; 10] = [
     ids::PLAYER_NAME,
     ids::SCRIPTS_HELD,
     ids::MADE,
+    ids::SIM_RANGE,
 ];
 
 #[test]
@@ -221,4 +222,42 @@ fn an_object_file_v0_3_0_saved_still_opens() {
     let line = pe_world::preset::genesis_line(b"a home's record");
     let h = home_on(line, 5, pe_world::BlobStore::default(), pe_core::Pos::ORIGIN, &c).expect("and the home opens");
     assert!(h.left.whole() && c.corrected == 0, "whole, as it was");
+}
+
+/// How many units ordinary worlds come in, and how large the largest is (world-model.md 3.5a; @engine-architect): one that turned
+/// into a single unit would be on every machine. Measured, not gated.
+#[test]
+#[ignore = "a measurement: cargo test -p pe-world --test saved_layouts how_large_what_belongs_together_is -- --ignored --nocapture"]
+fn how_large_what_belongs_together_is() {
+    use pe_world::preset::{ball_pit_on, gym, plane_on, tower_on};
+    let line = pe_world::preset::genesis_line(b"a home's record");
+    let (origin, blobs) = (pe_core::Pos::ORIGIN, pe_world::BlobStore::default);
+    let home = |c: &Content| home_on(line, 5, blobs(), origin, c).expect("the home opens").world;
+    let saved = |b: &[u8]| home(&Content::decode(b).expect("it is read"));
+    let worlds = [
+        ("a new home", home(&starter())),
+        ("the home v0.2.0 saved", saved(include_bytes!("data/home-v0.2.0.bin"))),
+        ("the home v0.2.1 saved", saved(include_bytes!("data/home-v0.2.1.bin"))),
+        ("an import v0.3.0 saved", saved(include_bytes!("data/object-v0.3.0.peobject"))),
+        ("the plane", plane_on(line, 5, blobs(), origin)),
+        ("the ball pit", ball_pit_on(line, 5, blobs(), origin, 200)),
+        ("the tower", tower_on(line, 5, blobs(), origin, None)),
+        ("the gym", gym::gym_on(line, 5, blobs(), origin)),
+    ];
+    for (name, w) in worlds {
+        let places = w.places();
+        let mut units = std::collections::BTreeMap::<_, usize>::new();
+        w.store().objects().for_each(|x| *units.entry(w.unit_of(x)).or_default() += 1);
+        // In how many of them something lies in a cell of 64 m or more, and the most objects in one of these.
+        let metres = |x| places.cell(x).map_or(0.0, |c| 1024.0 * 2f64.powi(c.level));
+        let largest = units.iter().max_by_key(|u| u.1).map(|(&x, &n)| (n, metres(x))).expect("a unit");
+        let large: Vec<(f64, usize)> = units.iter().map(|(&x, &n)| (metres(x), n)).filter(|u| u.0 >= 64.0).collect();
+        println!(
+            "{name}: {} objects in {} units, the largest of {} in a cell of {} m; in cells of 64 m or more: {large:?}",
+            w.store().objects().count(),
+            units.len(),
+            largest.0,
+            largest.1
+        );
+    }
 }

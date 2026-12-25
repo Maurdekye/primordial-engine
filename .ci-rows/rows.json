@@ -1,0 +1,102 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11682d77737f7412d460a18853155dd1ea40193c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_has_a_body_at_the_start",
+    "a_last_edit",
+    "a_range_switched_on",
+    "what_two_did_apart",
+    "after_a_short_time_apart",
+    "one_who_comes_back_to_two_others",
+    "one_who_is_away_longer",
+    "what_one_of_three",
+    "an_old_game_goes_in_once",
+    "whoever_comes_back_is_with_the_others",
+    "whoever_fetched_a_place_hears"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11682d77737f7412d460a18853155dd1ea40193c",
+   "args": [
+    "test",
+    "-p",
+    "pe-seams",
+    "-p",
+    "pe-world",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "11682d77737f7412d460a18853155dd1ea40193c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells",
+    "walking::",
+    "returning::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2d6000a7072d9b6cf44e610a1caa618a58408f48",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "a_player_joins_a_domain_of_cells"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
