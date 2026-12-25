@@ -1,0 +1,21 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "9539213533b9b5a0428895c5edf81c8977435f61",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
