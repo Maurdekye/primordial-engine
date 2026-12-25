@@ -1,0 +1,42 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "fa448bce92c98d42ee0d7005fd769849cdb620e8",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--test",
+    "again",
+    "--locked",
+    "--",
+    "--nocapture",
+    "what_the_other_side_did_can_come_over_the_line"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "c963da55549eafc0dd98bba1f109095aacd58591",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--no-fail-fast",
+    "--test",
+    "again",
+    "--test",
+    "joined",
+    "--locked"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
