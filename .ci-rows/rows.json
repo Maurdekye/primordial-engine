@@ -1,0 +1,64 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "2c33c25a5d8c3e017d0e39ca94fc51935054e76c",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "walking::",
+    "mending"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2bb9f7417f3b49fffdc5fa48384296e87b9511d6",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "cells_that_differ_go_by_the_more_of_a_kind"
+   ],
+   "fails": [
+    "walking::tests::cells_that_differ_go_by_the_more_of_a_kind"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "601c3af39689a8b325de301432f8760cf390df43",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "--nocapture",
+    "leap::",
+    "a_slow_player_stays"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
