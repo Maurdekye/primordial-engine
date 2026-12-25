@@ -1,0 +1,66 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f87ffcc741a1b9e41f0301f7142fafba6acde025",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "presence::",
+    "leave::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "aad89b452e6b8d57d493358e94742fb7a4c010ed",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "presence::"
+   ],
+   "fails": [
+    "presence::tests::whoever_has_let_go_of_their_part_holds_no_end_up_for_good"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "a05428d90ebbcc7da026eb2dbc84a4db1e180f04",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "--nocapture",
+    "one_46_2"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
