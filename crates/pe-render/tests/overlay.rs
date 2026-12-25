@@ -321,7 +321,7 @@ fn the_armillary_coasts_without_uploading_or_rewriting_textures() {
     .enumerate()
     .map(|(i, (label, glyph, place))| Node { id: i as u32, label: label.into(), glyph, place })
     .collect();
-    let dial = DialSpec { nodes, selected: Some(0), alert: None };
+    let dial = DialSpec { nodes, selected: Some(0), alert: None, waits: None };
     let page = PanelSpec { left: false, title: Some("Domains".into()), buttons: vec![], lines: vec![] };
     let mut dash = Gnomon::new(dial, page, anchor, 1., a);
     for ms in [0, 250, 640, 1300, 2000, 3456, 5020, 9000] {
@@ -492,7 +492,7 @@ fn fox(feet: [f64; 3], hands: [[f32; 3]; 2], own: bool) -> AvatarItem {
     };
     let mut pose = FoxPose::default();
     FoxDriver::default().pose(asset, &FoxRig::of(asset).expect("the rig"), &input, &mut pose);
-    AvatarItem { origin: at(feet), pose, palette: 0, own }
+    AvatarItem { origin: at(feet), pose, palette: 0, own, share: 1.0, leaves: false }
 }
 
 /// The own hand in front of a page is as sharp as without the blur, edges and all, and nothing of it smears the world
