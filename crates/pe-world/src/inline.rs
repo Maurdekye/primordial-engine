@@ -95,8 +95,8 @@ pub(crate) fn archive_refs(w: &World) -> BTreeSet<BlobRef> {
     current.chain(idle).chain(pending).filter(|r| !r.is_none()).collect()
 }
 
-/// The references the state holds for these objects whose bytes travel with it ([`is_carried`]), and for every
-/// tombstone if `tombstones` (their kept rows, which `Undelete` restores; @engine-architect), each with
+/// The references the state holds for these objects whose bytes travel with it ([`is_carried`]), or for the tombstones of
+/// those that are gone (their kept rows, which `Undelete` restores; @engine-architect), and for every one if `tombstones`, each with
 /// whether any field holding it is a simulation blob (3.4).
 pub(crate) fn state_refs(w: &World, objects: &[ObjectId], tombstones: bool) -> BTreeMap<BlobRef, bool> {
     let reg = w.store.registry();
@@ -117,10 +117,10 @@ pub(crate) fn state_refs(w: &World, objects: &[ObjectId], tombstones: bool) -> B
             }
         }
     }
-    if tombstones {
-        for t in w.tombstones.values() {
-            t.rows.iter().for_each(|(c, row, _)| add(*c, row));
-        }
+    // In a part: of what is here, whose bytes have to be here.
+    let all = w.tombstones.values().filter(|_| tombstones);
+    for t in all.chain(objects.iter().filter_map(|id| w.tombstones.get(id))) {
+        t.rows.iter().for_each(|(c, row, _)| add(*c, row));
     }
     out
 }
@@ -145,7 +145,9 @@ fn written(reg: &Registry, tx: &Transaction) -> Vec<(BlobRef, bool)> {
     let mut out = Vec::new();
     for op in &tx.ops {
         match op {
-            Op::Create { rows, .. } => rows.iter().for_each(|r| out.extend(row(r.component, &r.bytes))),
+            Op::Create { rows, .. } | Op::Bring { rows, .. } => {
+                rows.iter().for_each(|r| out.extend(row(r.component, &r.bytes)))
+            }
             Op::SetRow { row: r, .. } => out.extend(row(r.component, &r.bytes)),
             Op::SetField { component, field, value, .. } => {
                 let f = reg.get(*component).and_then(|d| d.fields().get(*field as usize));

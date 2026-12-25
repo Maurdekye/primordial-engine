@@ -1,0 +1,96 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "441f39bd6a55d7afa79cd591fe900e75c6d4aba5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins_while_a_return_waits_settles_with_the_others",
+    "whoever_loses_everybody_right_after_joining",
+    "whoever_joins_and_never_settles_anything"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "441f39bd6a55d7afa79cd591fe900e75c6d4aba5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_drops_out_twice_in_a_row_is_where_they_are_for_everybody",
+    "whoever_walks_on_and_drops_out_again_is_where_they_are_for_everybody",
+    "whoever_walks_off_as_the_line_is_back_is_where_they_are_for_everybody"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "441f39bd6a55d7afa79cd591fe900e75c6d4aba5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::",
+    "own_presence::",
+    "walking::",
+    "exchange::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "441f39bd6a55d7afa79cd591fe900e75c6d4aba5",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "--test-threads=1",
+    "whoever_joins",
+    "whoever_loses",
+    "whoever_came",
+    "whoever_comes",
+    "a_slow_one"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

@@ -51,7 +51,7 @@ impl Hidden {
 }
 
 /// The other people whose pictures, sounds or files are in `view`, here or not, in key order. A thing may show two
-/// people's: the file one of them brought, and the images of a material the other made.
+/// people's: the file one of them brought, and the images or the shader of a material the other made.
 pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
     let own = |o: &ViewObject| o.hand_of.filter(|_| o.flags.contains(ViewFlags::OWN_HAND)).map(|h| h.0);
     let me = view
@@ -65,7 +65,7 @@ pub fn media_of(view: &FrameView) -> Vec<MemberKey> {
             Some(SoundGenerator::Clips(c)) => Some(c.by),
             _ => None,
         };
-        let material = o.drawn.as_ref().filter(|d| d.material.has_images()).and_then(|d| d.material.by);
+        let material = o.drawn.as_ref().filter(|d| d.material.has_media()).and_then(|d| d.material.by);
         [o.file.as_ref().map(|f| f.by).or(sound), material]
     };
     let media = view.objects.having(ViewHas::FILE | ViewHas::SOUND | ViewHas::MAPS);
@@ -135,23 +135,28 @@ mod tests {
         assert_eq!(media_of(&view(vec![ViewObject { file: Some(Arc::new(file)), ..bare() }])), [by]);
     }
 
-    /// Whoever made a material with images is in the list, beside whoever brought the file it is on. One of plain values
+    /// Whoever made a material with images or a shader is in the list, beside whoever brought the file it is on. One of plain values
     /// lists nobody.
     #[test]
     fn a_material_s_maker_is_listed_if_it_has_images() {
         let [one, two] = [8, 9].map(|k| MemberKey([k; 32]));
         let content = pe_seams::BlobRef(pe_seams::Hash([7; 32]));
         let file = Arc::new(pe_seams::CarriedFile { content, name: "chair.glb".into(), by: one });
-        let listed = |file: Option<&Arc<pe_seams::CarriedFile>>, maps: pe_seams::Maps| {
-            let material = pe_seams::Material { by: Some(two), maps, ..pe_seams::Material::PLAIN };
-            let ball = pe_seams::Shape::Sphere { radius: 1.0 };
-            let drawn = pe_seams::Drawn { material: Arc::new(material), ..pe_seams::Drawn::plain(ball, 1.0) };
-            media_of(&view(vec![ViewObject { file: file.cloned(), drawn: Some(drawn), ..bare() }]))
-        };
+        let listed =
+            |file: Option<&Arc<pe_seams::CarriedFile>>, maps: pe_seams::Maps, custom: Option<pe_seams::Custom>| {
+                let material = pe_seams::Material { by: Some(two), maps, custom, ..pe_seams::Material::PLAIN };
+                let ball = pe_seams::Shape::Sphere { radius: 1.0 };
+                let drawn = pe_seams::Drawn { material: Arc::new(material), ..pe_seams::Drawn::plain(ball, 1.0) };
+                media_of(&view(vec![ViewObject { file: file.cloned(), drawn: Some(drawn), ..bare() }]))
+            };
         let none = pe_seams::Maps::default();
         let bumps = pe_seams::Maps { normal: Some(content), ..none };
-        assert_eq!(listed(Some(&file), none), [one]);
-        assert_eq!(listed(Some(&file), bumps), [one, two]);
-        assert_eq!((listed(None, none), listed(None, bumps)), (vec![], vec![two]), "one that came from no file");
+        assert_eq!(listed(Some(&file), none, None), [one]);
+        assert_eq!(listed(Some(&file), bumps, None), [one, two]);
+        let bare = (listed(None, none, None), listed(None, bumps, None));
+        assert_eq!(bare, (vec![], vec![two]), "one that came from no file");
+        let shader = pe_seams::Hash([6; 32]);
+        let custom = pe_seams::Custom { shader, words: [].into(), images: [].into(), has_values: true };
+        assert_eq!(listed(Some(&file), none, Some(custom)), [one, two]);
     }
 }

@@ -55,6 +55,10 @@ pe-mesh = { path = "../pe-mesh" }
 # An imported object's rows (src/archive.rs), written as pe-world lays them out.
 bytemuck = "1.25"
 pe-render = { path = "../pe-render" }
+# Players' shaders (src/player_shaders.rs): starts `pe-shader-read` in its sandbox and checks what it answers.
+pe-shader = { path = "../pe-shader", features = ["host"] }
+# The trial of a player's shader (src/shader_trial.rs): the game started again, with limits.
+pe-sandbox = { path = "../pe-sandbox" }
 pe-xr = { path = "../pe-xr" }
 pe-diverge = { path = "../pe-diverge" }
 # AV1 voice: the packet, jitter buffer and capture chain, device-free (voice-eng).
