@@ -1,0 +1,59 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f188d8c149cc6c443c18e7d6f94d94ac1f3289f7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ab90336cd679db9cf31ef7acb8fd8c9588a6bfe1",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "whoever_does_not_fit_is_asked_on"
+   ],
+   "fails": [
+    "whoever_does_not_fit_is_asked_on_until_all_is_read"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5c2128e5637cf0d70c8bd7d796570475384fdf65",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-replica",
+    "--test",
+    "drive",
+    "--",
+    "whoever_was_asked_and_has_not"
+   ],
+   "fails": [
+    "whoever_was_asked_and_has_not_answered_is_waited_for"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}
