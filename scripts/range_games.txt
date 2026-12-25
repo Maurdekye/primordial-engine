@@ -1,0 +1,38 @@
+# The games of pe-app that a landing doesn't have to pass while regions are switched off: the group `range` of
+# scripts/candidate_checks.sh (coordinator, 2026-12-25). Each plays in a domain with a range, where a player has only
+# what lies near them; its line says what in it needs one. No player gets such a domain while regions are off. Side by
+# side in the group `sim`, these games took up to two hours each, and most of them were red (batch 212, 2026-12-25).
+#
+# Only a game that sets a range itself belongs here (`set_sim_range`, or `a_row_of_crates`, which sets one). A slow or
+# red game without a range stays in `sim`, and so do the games with a range that are quick and green.
+#
+# WHEN REGIONS ARE SWITCHED ON, the group is required again, and green: `range` goes into the list of parts in
+# .github/workflows/candidate.yml, on both systems. A landing that switches them on without it fails by itself, at
+# candidate_checks.sh's step `regions-off`.
+#
+# One game a line: its name below sim::tests::, a colon, and why it needs a range.
+a_last_edit_of_a_thing_far_from_whoever_has_it_reaches_who_has_the_thing: the two others share no place, so nothing they compare shows the edit
+a_last_edit_that_one_of_two_has_is_found_by_their_statements: the edit names a place that the two others don't share
+a_place_is_stored_by_somebody_who_isn_t_there: whoever has the file never has the place, and somebody else's game lets go of it
+a_player_joins_a_domain_of_cells_with_what_lies_around_them: a newcomer starts with what is near them, and nobody has all of it
+a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are: a slow player's part of the world ends, 60 m from the other player's
+after_a_short_time_apart_what_they_did_goes_in_as_late_actions: two players come together again place by place
+an_old_game_goes_in_once_an_admin_has_said_yes: an old game goes in place by place, once an admin has agreed
+nobody_waits_for_good_for_a_slow_player: a slow player's part ends, and the other one settles without them
+one_who_comes_back_to_two_others_makes_one_world_with_both: three players come together again place by place
+one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves: three players come together again place by place, one after the other
+somebody_ahead_who_gives_nothing_keeps_nobody_from_going_on: a slow player's part ends, and they ask others for the places
+two_slow_players_in_one_place_go_over_with_the_newer_state: two players' parts end in one place while a third one is elsewhere
+two_who_are_far_apart_send_each_other_next_to_nothing: actions go only to whoever has the place they concern
+what_a_player_left_behind_comes_back_from_the_file: places behind the player leave their memory and come back from the file
+what_a_slow_player_s_late_things_cost_the_others: measures what late actions cost, place by place
+what_everybody_needs_reaches_them_whatever_place_it_names: an action that all must have names a place that two of them don't share
+what_two_did_apart_counts_for_both_once_they_hear_each_other_again: two players come together again place by place
+whoever_comes_back_is_with_the_others_while_both_sides_are_merged: the others' part of the world is shown while both are merged by place
+whoever_comes_to_a_place_whose_player_left_has_the_newest_copy_that_is_left: a visitor asks who last had a place that nobody is in
+whoever_comes_to_a_slow_player_s_place_has_it_as_it_was: a visitor needs a place that only a slow player has
+whoever_fetched_a_place_hears_what_a_silent_player_did_there_before: a visitor fetched a place and then hears what was done there earlier
+whoever_is_left_alone_on_their_way_goes_on_where_they_are: a slow player's part ends just when the only other player leaves
+whoever_learns_late_that_a_place_was_newer_elsewhere_puts_it_right_for_all: two players had one place at different times
+whoever_stays_in_their_world_has_what_others_did_meanwhile: two slow players' parts end, and the third player leaves
+whoever_walks_far_has_each_place_when_they_come_to_it: a player keeps only what is near and fetches the rest on the way

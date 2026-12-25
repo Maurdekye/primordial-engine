@@ -31,6 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [windows-x64, linux-x64]
+        # Once regions are switched on, `range` belongs here too (scripts/range_games.txt); the step `regions-off` fails without it.
         part: [workspace, engine, app, sim]
         include:
           - { name: windows-x64, os: windows-latest }
@@ -61,6 +62,7 @@ jobs:
           python3 -I scripts/test_ci_rows.py
           python3 -I scripts/release/test_assetscan.py
           bash scripts/test_publish_allow.sh
+          bash scripts/test_range_games.sh
           bash scripts/test_ci_render_driver.sh
       - name: ALSA's development files, to compile pe-app as the kits do, and valgrind, for the test that counts instructions
         if: runner.os == 'Linux' && matrix.part == 'app'

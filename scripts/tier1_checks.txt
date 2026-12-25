@@ -71,7 +71,11 @@ check test
   dependents box3d-rust pe-physics pe-world
   why   --no-fail-fast: every crate's tests run even after one fails. Without it cargo stops at the first, and a batch
   why   whose known failure is in pe-app never tested the crates after it (2026-12-22, coordinator)
-  run   cargo test {crates} --locked --no-fail-fast
+  why   One game is left out: it plays minutes of three games in a domain with a range and isn't marked for release only,
+  why   so in debug it ran for over three and a half hours (batch 212, 2026-12-25). In release it runs with the other
+  why   games of scripts/range_games.txt. Take the --skip out, here and in tier2.sh, once pe-app marks it. The = belongs
+  why   there: pe-sandbox's test program with a main of its own takes a word without a dash for the test it should run
+  run   cargo test {crates} --locked --no-fail-fast -- --skip=sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves
   expect ^test result: ok\.
 
 check convergence-grid

@@ -158,7 +158,9 @@ app_cargo=(cargo)
 if [ "$where" = windows-x64 ]; then
   app_cargo=(pwsh -NoProfile -NonInteractive -File "$(cygpath -w "$PWD/scripts/ci_crash_run.ps1")" cargo)
 fi
-step others-debug "${app_cargo[@]}" test --locked --no-fail-fast "${others[@]}" -- --show-output
+# One game takes hours in debug and runs in release instead, as at tier 1's check `test` (scripts/tier1_checks.txt).
+step others-debug "${app_cargo[@]}" test --locked --no-fail-fast "${others[@]}" -- --show-output \
+  --skip=sim::tests::one_who_is_away_longer_comes_back_to_two_who_were_apart_themselves
 step clippy cargo clippy --locked --keep-going --workspace --exclude box3d-rust --all-targets --no-deps -- -D warnings
 
 # The digests: every RESULT line the tests printed (with --show-output, a passing test's own output prints too),

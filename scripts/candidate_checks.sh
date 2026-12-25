@@ -10,7 +10,8 @@
 #
 # The candidate is HEAD; the base (default HEAD^, the published main the candidate commit sits on) decides what the
 # path-selected steps run. The workflow runs the four parts side by side on each platform; without --part they run
-# here one after another. The steps, by part, each run even after one fails:
+# here one after another. `range`, a fifth one, runs only when it's asked for (see below). The steps, by part, each run
+# even after one fails:
 #   workspace
 #     audit         on linux-x64: the native-code audit the landing's gate runs, over every workspace of the repository. A
 #                   batch's push leaves it out, so a stale lock file or new native code shows here, not at the landing
@@ -18,6 +19,8 @@
 #     tier1         scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included), less what
 #                   engine's tier1-engine takes: a check added to the table runs here
 #     logic-ran     when engine leaves logic to tier1: its output shows that pe-replica was tested with the feature
+#     regions-off   when the diff touches anything under crates/: regions are off in pe-app, so nothing has to pass the
+#                   part `range`; or candidate.yml runs that part
 #   engine
 #     tier1-engine  the slow half of tier 1, tier1_split below: pe-agree's tests, and the convergence grid
 #     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica,
@@ -30,13 +33,18 @@
 #                   scripts/friend-kit/features.txt. No other step compiles what is behind those features
 #     app           pe-app's tests in release with the ignored ones, less sim::tests, two of resolve_cost's harnesses and
 #                   the isolation row
-#     app-split     every pe-app test runs once in app, sim, trial, timed or isolation: none is missed and none runs twice
+#     app-split     every pe-app test runs once in app, sim, trial, timed, range or isolation: none is missed and none runs
+#                   twice
 #     isolation     on linux-x64: the isolation row, which counts a step's instructions under valgrind. It fails if a step
 #                   costs over a tenth more beside a hundred resting towers than alone
 #   sim, likewise
-#     sim           sim::tests in release with the ignored ones, less the next two
+#     range-known   each game of scripts/range_games.txt is a test, and leaving it out leaves out no other
+#     sim           sim::tests in release with the ignored ones, less the next two and the games of that list
 #     trial         sim::tests::physics_workers_trial alone, in release
 #     timed         sim::tests::timed::, the rows that bound ticks in wall time, one at a time
+#   range, likewise: the games of scripts/range_games.txt, which play in a domain with a range. A landing doesn't have to pass
+#   them while regions are switched off, and the workflow doesn't run them then; from the switch on it has to
+#     range         those games in release, one at a time: side by side they took up to two hours each (2026-12-25)
 # Each failed step is an error annotation naming its failing tests and their panics (GitHub's public API serves
 # annotations; logs need a login), and every step's result and time go to the job summary, with the names of the tests
 # that skipped themselves for want of a renderer.
@@ -45,12 +53,12 @@
 set -u
 die() { echo "candidate: ERROR: $*" >&2; exit 2; }
 base=HEAD^ pass='' part='' key=0
-usage="usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored|warm] [--part workspace|engine|app|sim] <out-folder>|--cache-key"
+usage="usage: bash scripts/candidate_checks.sh [--base <rev>] [--pass ignored|warm] [--part workspace|engine|app|sim|range] <out-folder>|--cache-key"
 while [ $# -gt 1 ]; do
   case $1 in
     --base) [ $# -ge 3 ] || die "$usage"; base=$2; shift 2 ;;
     --pass) case ${2:-} in ignored|warm) pass=$2; shift 2 ;; *) die "--pass takes ignored or warm" ;; esac ;;
-    --part) case ${2:-} in workspace|engine|app|sim) part=$2; shift 2 ;; *) die "--part takes workspace, engine, app or sim" ;; esac ;;
+    --part) case ${2:-} in workspace|engine|app|sim|range) part=$2; shift 2 ;; *) die "--part takes workspace, engine, app, sim or range" ;; esac ;;
     *) break ;;
   esac
 done
@@ -64,9 +72,10 @@ done
 # fills it on main with --pass warm, and candidates only read it. Its key holds what decides those builds: the
 # runner's image, the lock file, the toolchain and the root manifest's profiles. A candidate that changes one of them
 # starts from the newest cache by the prefix, and cargo builds what doesn't match. Raise the number when the warm
-# pass below changes, or a cache has to be dropped. sim reads app's cache: both build pe-app's tests.
+# pass below changes, or a cache has to be dropped. sim and range read app's cache: all three build pe-app's tests.
 if [ $key = 1 ]; then
-  prefix="candidate-1-${PE_CANDIDATE_PLATFORM:?}-${ImageOS:-any}-${part/#sim/app}-"
+  case $part in sim|range) part=app ;; esac
+  prefix="candidate-1-${PE_CANDIDATE_PLATFORM:?}-${ImageOS:-any}-$part-"
   sum=$(cat Cargo.lock rust-toolchain.toml Cargo.toml | sha256sum) || die "can't read the files the cache key is made of"
   echo "key=$prefix${sum:0:32}"
   echo "prefix=$prefix"
@@ -100,6 +109,11 @@ annotate() {  # step name, exit code, log: one error annotation with the failing
     awk '!seen[$0]++' | cut -c1-300 | head -40 | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
   echo "::error title=candidate $where $1::the step failed (exit $2)%0A$lines"
 }
+
+# The games with a range (scripts/range_games.txt), and the same as arguments that leave them out.
+range_games=() range_skips=()
+range_names=$(bash scripts/range_games.sh names) || die "the list of games with a range can't be read"
+while IFS= read -r g; do range_games+=("$g"); range_skips+=(--skip "$g"); done <<< "$range_names"
 
 step() {  # name, then the command; its output is shown and kept in <out>/<name>.log
   local name=$1 t0 rc dt; shift
@@ -201,7 +215,7 @@ if [ "$pass" = ignored ]; then
     a_far_group_s_change_and_what_it_does_to_this_group
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
     --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
-    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed::
+    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed:: "${range_skips[@]}"  # those: scripts/range_games.txt
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
@@ -250,6 +264,9 @@ if in_part workspace; then
   if touched crates/pe-logic crates/pe-replica && logic_in_tier1; then
     case " ${fails[*]-} " in *" tier1 "*) ;; *) step logic-ran logic_ran ;; esac  # a failed tier1 may have stopped short of it
   fi
+  if touched crates; then
+    step regions-off bash scripts/range_games.sh regions crates/pe-app/src/main.rs .github/workflows/candidate.yml
+  fi
 fi
 if in_part engine; then
   step tier1-engine env PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=only bash scripts/tier1.sh --base "$base" --run HEAD
@@ -272,10 +289,18 @@ fi
 pe_app=(cargo test -p pe-app --release --locked)
 app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs isolation::cost_beside_other_towers)
 app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}" --skip "${app_out[2]}")
-sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed::)
+sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed:: "${range_skips[@]}")
 trial_args=(--lib -- sim::tests::physics_workers_trial --exact --include-ignored --test-threads=1)
 # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
 timed_args=(--lib -- sim::tests::timed:: --include-ignored --test-threads=1)
+range_args=(--lib -- "${range_games[@]}" --exact --include-ignored --test-threads=1)
+range_known() {  # each game of the list is a test of pe-app's, and `--skip` with its name leaves out no other
+  local d rc
+  d=$(mktemp) || return 2
+  "${pe_app[@]}" --lib -- --list | tr -d "$cr" | sed -n 's/: test$//p' > "$d"
+  bash scripts/range_games.sh known "$d"; rc=$?
+  rm -f "$d"; return $rc
+}
 app_split() {
   local d all n
   names() { "${pe_app[@]}" "$@" --list | tr -d "$cr" | sed -n 's/: test$//p'; }
@@ -283,7 +308,8 @@ app_split() {
   (
     set -o pipefail
     names --no-fail-fast -- | sort > "$d/all" || exit 2
-    { names "${app_args[@]}" && names "${sim_args[@]}" && names "${trial_args[@]}" && names "${timed_args[@]}"; } > "$d/parts" || exit 2
+    { names "${app_args[@]}" && names "${sim_args[@]}" && names "${trial_args[@]}" && names "${timed_args[@]}" &&
+      names "${range_args[@]}"; } > "$d/parts" || exit 2
     printf '%s\n' "${app_out[@]}" >> "$d/parts"
     sort -o "$d/parts" "$d/parts"
   ) || { echo "error: app-split: a list of pe-app's tests couldn't be read"; rm -rf "$d"; return 2; }
@@ -291,7 +317,7 @@ app_split() {
   if [ "$all" -gt 0 ] && [ "$n" = 0 ]; then
     echo "app-split: each of pe-app's $((all - ${#app_out[@]})) tests runs once; ${#app_out[@]} are left out by name"; rm -rf "$d"; return 0
   fi
-  echo "error: app-split: $n of pe-app's $all tests don't run exactly once in app, sim, trial and timed"
+  echo "error: app-split: $n of pe-app's $all tests don't run exactly once in app, sim, trial, timed and range"
   diff "$d/all" "$d/parts" | sed -n 's/^< /error: runs in none: /p; s/^> /error: runs twice, or is gone: /p'
   rm -rf "$d"; return 1
 }
@@ -315,9 +341,14 @@ if in_part app && touched crates; then
   fi
 fi
 if in_part sim && touched crates; then
+  step range-known range_known
   step sim "${pe_app[@]}" "${sim_args[@]}"
   step trial "${pe_app[@]}" "${trial_args[@]}"
   step timed "${pe_app[@]}" "${timed_args[@]}"
+fi
+if [ "$part" = range ] && touched crates; then
+  step range-known range_known
+  step range "${pe_app[@]}" "${range_args[@]}"
 fi
 
 bash scripts/list_skips.sh "$out"

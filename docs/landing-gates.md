@@ -390,7 +390,8 @@ publishing rules.
   tree equals it (the cleaning is then the identity, and the script never rewrites), the publishing step's own
   checks and the replacement rules pass over everything the candidate adds, and `scripts/gate.sh` passes over it.
   The push leaves out the gate's native-code audit; the candidate's `workspace` part on Linux runs it instead.
-* **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh` and `scripts/ci_rows.py`, which
+* **What a candidate may not change:** `.github/`, `scripts/candidate_checks.sh`, `scripts/range_games.txt` and
+  `scripts/range_games.sh`, which say what a landing leaves out, and `scripts/ci_rows.py`, which
   decides whether a red failed as it must. A pushed workflow runs as
   written and could raise its own token's permissions, so only an infra landing the coordinator names may.
 * **What runs:** `.github/workflows/candidate.yml`, on linux-x64 and windows-x64, runs
@@ -403,6 +404,12 @@ publishing rules.
   lists the test programs print: a test that would run in neither, or twice, fails it. Tier 1 is shared between `workspace` and `engine` by one list in the script, and whatever the list
   doesn't name runs in `workspace`, so a new check can't fall between them. Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
+* **The games with a range** (`scripts/range_games.txt`, each with why it needs one) aren't required while regions are
+  switched off (coordinator, 2026-12-25): no player gets a domain with a range then. `sim` leaves them out, and
+  `--part range` runs them, one at a time. Only a game that sets a range itself may stand there. The step `range-known` fails
+  if one of them is no test any more or its name is part of another test's. **Once regions are switched on they are required
+  again, and green:** `range` goes into candidate.yml's list of parts. The step `regions-off` reads pe-app's `main.rs` and fails when
+  regions are on without that, and also when it can't tell. `scripts/test_range_games.sh` tests both.
 * **Third-party builds are cached,** with GitHub's own cache. `.github/workflows/candidate-cache.yml` fills it on
   main, once for each lock file, toolchain and root manifest, and candidates only read it. It never holds a package
   built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub
