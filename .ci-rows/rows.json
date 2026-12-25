@@ -1,0 +1,82 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b0aa744d9bddc1bdc4c3a9a0e798e8f17e228106",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-agree"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "889dc41caa9581f709a1f0908a8f46afc68592ea",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "fails": [
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eaa327b98ad6cbdd8a9be0e47a00b04e1f09689d",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "fails": [
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ee2fff9bfdc0597098dcffca17ac3195870d1118",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "fails": [
+    "what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}
