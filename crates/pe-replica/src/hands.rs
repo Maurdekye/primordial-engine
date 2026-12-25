@@ -73,7 +73,7 @@
 //!   never places its object: a hand that jumps pulls it, so nothing the player holds moves without its reaction. The
 //!   hands themselves push with at most [`RIDER_PUSH`] until they push back too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use pe_physics::{
@@ -224,6 +224,9 @@ pub struct Passes {
     pub misses: u64,
     /// The steps whose stale-body pass was skipped, its inputs unchanged.
     pub skips: u64,
+    /// (Regions) The hands for which time stands still in this step, and what they hold: nothing of theirs is driven, made or let
+    /// go.
+    pub still: BTreeSet<ObjectId>,
     /// What the latest stale-body pass left behind.
     clean: Option<Clean>,
 }
@@ -277,7 +280,7 @@ impl Passes {
     /// Goes on with what `copy` found, whose physics world comes with it (a swap): the inputs name that world's
     /// generation, so the next step finds them unchanged and goes over no body. The settings and the counts stay.
     pub fn go_on_from(&mut self, copy: Passes) {
-        let Passes { active: _, check: _, misses, skips: _, clean } = copy;
+        let Passes { active: _, check: _, misses, skips: _, still: _, clean } = copy;
         self.misses += misses;
         self.clean = clean;
     }
@@ -514,9 +517,15 @@ fn sync_with(
             });
         }
     }
+    // Only now: a hand whose time stands still is no hand that is gone.
+    let physical_hands: Vec<&HandRow> =
+        physical_hands.iter().copied().filter(|h| !passes.still.contains(&h.hand)).collect();
+    let still = &passes.still;
+    let claims: Vec<ClaimRow> = claims.iter().copied().filter(|c| !still.contains(&c.hand)).collect();
+    let (claims, moves) = (&claims[..], |id: ObjectId| (listed.is)(id) && !still.contains(&id));
     let g = (gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2]).sqrt();
     let mut riders: Vec<Rider> = Vec::new();
-    for &hand in physical_hands {
+    for hand in physical_hands {
         let body = owners.iter().find(|(m, _)| *m == hand.owner).map(|&(_, b)| b);
         if let Some(player) = body.filter(|&b| physics.is_legged_player(b)) {
             let holding = claims.iter().any(|c| c.hand == hand.hand && physics.has_body(c.object));
@@ -536,16 +545,18 @@ fn sync_with(
     }
     let t = grab_ns.is_some().then(std::time::Instant::now);
     if !owners.is_empty() {
-        faults += grabs_with_riders(physics, claims, listed.is, hands, &riders);
+        faults += grabs_with_riders(physics, claims, &moves, hands, &riders, still);
     } else if passes.active && !physics.is_poisoned() {
-        let held = held_objects(physics, claims, listed.is);
+        let held = held_objects(physics, claims, &moves);
         if passes.check {
-            passes.misses += grab_misses(physics, claims, &(listed.all)(), &held);
+            let all: Vec<ObjectId> = (listed.all)().into_iter().filter(|x| !still.contains(x)).collect();
+            passes.misses += grab_misses(physics, claims, &all, &held);
         }
         faults += grabs(physics, claims, &held, hands);
         debug_assert_eq!(passes.misses, 0, "the hand sync's active passes disagree with the full ones at {frame:?}");
     } else {
-        faults += grabs(physics, claims, &(listed.all)(), hands);
+        let all: Vec<ObjectId> = (listed.all)().into_iter().filter(|x| !still.contains(x)).collect();
+        faults += grabs(physics, claims, &all, hands);
     }
     if let (Some(ns), Some(t)) = (grab_ns, t) {
         *ns += crate::costs::since(t);
@@ -980,13 +991,14 @@ fn apart_key(object: ObjectId) -> JointKey {
 
 /// [`grabs`] in a world of physics-based players: a claim by a hand that rides a body gets a hold from that body
 /// ([`PhysicsWorld::add_hold`]) and a joint that keeps the object and the hand's own body apart, any other hand the
-/// grab [`grabs`] gives it, and every other hold goes. Over the joints there are and the claims, in key and id order.
+/// grab [`grabs`] gives it, and every other hold goes, but for those of what is `still`. Over the joints there are and the claims, in key and id order.
 fn grabs_with_riders(
     physics: &mut PhysicsWorld,
     claims: &[ClaimRow],
     physical: &dyn Fn(ObjectId) -> bool,
     hands: &[HandRow],
     riders: &[Rider],
+    still: &BTreeSet<ObjectId>,
 ) -> u64 {
     let mut faults = 0;
     // Each held object's hand, by its first claim, as `grabs` takes it.
@@ -1003,6 +1015,9 @@ fn grabs_with_riders(
     };
     let stale = |physics: &PhysicsWorld, kind: JointKind, key: JointKey| {
         let Some((a, Some(object))) = physics.joint_objects(key) else { return true };
+        if still.contains(&object) {
+            return false;
+        }
         let Some(&hand) = held.get(&object) else { return true };
         match kind {
             JointKind::Apart => key != apart_key(object) || a != Some(hand) || player_of(riders, hand).is_none(),
