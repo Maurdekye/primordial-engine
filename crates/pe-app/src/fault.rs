@@ -329,6 +329,12 @@ impl WorldModel for FaultWorld {
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
         self.inner.apply(frame, entry)
     }
+    fn asks_physics(&self, frame: Frame, entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
+        self.inner.asks_physics(frame, entry)
+    }
+    fn physics_said(&mut self, found: Option<usize>) {
+        self.inner.physics_said(found);
+    }
     fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
         let acts = self.inner.end_frame(frame);
         if let Some(fault) = self.fault.as_ref().filter(|f| f.at() == Some(frame)) {
@@ -414,6 +420,44 @@ impl WorldModel for FaultWorld {
     }
     fn physical_players(&self) -> bool {
         self.inner.physical_players()
+    }
+    fn pe_world(&self) -> Option<&World> {
+        self.inner.pe_world()
+    }
+    fn pe_world_mut(&mut self) -> Option<&mut World> {
+        self.inner.pe_world_mut()
+    }
+
+    fn saved_world(saved: &Self::Saved) -> Option<&World> {
+        PeWorld::saved_world(saved)
+    }
+
+    fn in_parts(&self) -> bool {
+        self.inner.in_parts()
+    }
+    fn end_presence(&mut self, who: MemberKey) {
+        self.inner.end_presence(who)
+    }
+    fn count_in(&mut self, all: &[pe_world::guests::Change]) {
+        self.inner.count_in(all)
+    }
+    fn ends(&self) -> pe_seams::statement::Ends {
+        self.inner.ends()
+    }
+    fn part(&self) -> Option<Arc<dyn pe_seams::Part>> {
+        self.inner.part()
+    }
+    fn saved_world_mut(saved: &mut Self::Saved) -> Option<&mut World> {
+        PeWorld::saved_world_mut(saved)
+    }
+    fn set_here(&mut self, here: pe_world::here::Here) {
+        self.inner.set_here(here);
+    }
+    fn part_world(&self) -> Option<&World> {
+        self.inner.part_world()
+    }
+    fn part_world_mut(&mut self) -> Option<&mut World> {
+        self.inner.part_world_mut()
     }
     fn check_kept(&mut self) -> (u64, u64) {
         self.inner.check_kept()
@@ -533,6 +577,18 @@ impl WorldModel for FaultWorld {
     }
     fn import(&self, saved: &World, import: &CutImport) -> Result<World, ImportError> {
         self.inner.import(saved, import)
+    }
+    fn import_part(&self, import: &CutImport) -> Result<Result<World, Vec<ObjectId>>, ImportError> {
+        self.inner.import_part(import)
+    }
+    fn start(&self, common: &[u8]) -> Result<World, ImportError> {
+        self.inner.start(common)
+    }
+    fn bodies_to_come(&self, physics: &PhysicsPart) -> Result<Vec<ObjectId>, ImportError> {
+        self.inner.bodies_to_come(physics)
+    }
+    fn exists(&self, id: ObjectId) -> bool {
+        self.inner.exists(id)
     }
 
     // Re-solve step 4's L4 hooks (masked re-run jobs and the live root log): `PeWorld`'s, as every other method.

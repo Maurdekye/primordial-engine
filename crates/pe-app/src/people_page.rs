@@ -39,7 +39,7 @@ use crate::settings::{SettingValue, Settings, player_key};
 use crate::talk_page::TalkPage;
 
 /// The page's first button id (the Sessions page's end below, My Domain's 0x100000 above).
-pub const BASE: u32 = 0x3_0000;
+pub const BASE: u32 = 0x3_8000;
 /// Ids per player.
 const PER: u32 = KIN + crate::kin_page::IDS;
 const QUIETER: u32 = 0;

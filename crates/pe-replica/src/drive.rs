@@ -8,14 +8,25 @@
 //! 1. **advances** the replica to `present` (every frame below it is simulated, with the entries held so far);
 //! 2. **signs** (M2 F1): the replica's next frame signature due ([`Replica::sig_points_due`]) goes to S3's
 //!    `sign_frame`, at most [`SIGNS_PER_SECOND`] a second at the rate in force ([`Driver::set_rate`]), so a member
-//!    catching up never outruns the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1).
+//!    catching up never outruns the receivers' signature budget (@fable-reviewer's F1b Low and F1c M1);
+//! 3. or **states** (regions, step 3d; agreement.md 3b), in a world of which everybody has a part: what the replica holds at
+//!    each such frame goes to S3 as a statement, made anew when the world there or what the others say has changed, and
+//!    withdrawn meanwhile ([`Says`]). No frame signature is sent then, since nobody else could compare its root. In such a
+//!    world it also takes what others tell to the replica before it advances, and what the replica has to tell them away
+//!    afterwards ([`Tidings`]).
 //!
 //! (M2 F6, step 5) The vote's two steps are gone with the vote: the holds (`Replica::vote_holds` against S3's
 //! `hold_votes_from` and `release_votes_from`) and the votes (`wants_roots`, `root_at_cut`, `vote`). (F6's cut
 //! retirement, slice 1) The finalize step went too: no source gives a final cut (`final_cut()` is `None` in every
 //! live one), so it never passed one.
 
-use pe_seams::{Advance, Agreement, Frame, Replica, SigPoint};
+use std::collections::{BTreeMap, BTreeSet};
+
+use pe_seams::statement::{NothingPassed, state};
+use pe_seams::told::{Carries, Heard, Tells};
+use pe_seams::{
+    Advance, Agreement, Frame, Hash, Lack, MemberKey, ObjectId, Parted, Ranges, Replica, SigPoint, Stating,
+};
 
 /// (M2 F1) The most frame signatures this driver passes on a second: below pe-agree's refill for a sender's signature
 /// budget, 4 a second (`pe_agree::sigs::SIG_REFILL_NS`), with a margin for arrival jitter, which can bunch two inside
@@ -35,6 +46,221 @@ pub struct DriveReport {
     pub advance: Advance,
     /// (M2 F1) The frame signature passed to `sign_frame`, if one was due.
     pub signed: Option<SigPoint>,
+    /// (Regions, step 3d) The newest frame at which all parts of the world are known to fit, if that is a later one now.
+    pub settled: Option<Frame>,
+    /// (Regions, step 3d) What this member has to say of those who are gone, each in an entry of its own: of whom, the frame at
+    /// which that end began, and what.
+    pub gone: Vec<(MemberKey, Frame, Parted)>,
+}
+
+/// The most frames stated in one tick: each takes a hash over what is shared with every other member.
+const STATED_AT_ONCE: usize = 2;
+
+/// (Regions, step 3d) What this member has stated of its part, by frame: the root of the state it was said of.
+#[derive(Clone, Debug, Default)]
+struct Says {
+    of: BTreeMap<Frame, Hash>,
+    /// The frames to state again since the others miss or guess something else there now, and when to ask for more of them.
+    again: BTreeSet<Frame>,
+    ask_again: Frame,
+    /// The last frame it states, while its own part ends ([`Replica::part_ends`]).
+    last: Option<Frame>,
+    /// It is to end: this machine is about to say so ([`Driver::end_part`]).
+    ends: bool,
+    /// What was handed out to be said of those who are gone, by whom and which end it is about, and when.
+    gone: BTreeMap<(MemberKey, Frame), (Parted, Frame)>,
+    /// What others only guess and this member has said that it knows, by the frame it is about: they are to be told it.
+    guessed: Vec<(Frame, MemberKey, Vec<ObjectId>)>,
+}
+
+/// How long what the others miss is gathered before anything is stated again for it, in thousandths of a second: while
+/// somebody's surroundings come in, that changes with every place.
+const GATHER_MS: u64 = 250;
+
+/// An entry about somebody who is gone that the world hasn't got after this many frames is lost, and goes out again.
+const SAID_AGAIN: u64 = 180;
+
+/// Who has what in range at a frame, by this machine's own part there.
+pub struct PartRanges<'a>(pub &'a dyn Replica);
+
+impl Ranges for PartRanges<'_> {
+    fn has_all(&self, by: &MemberKey, of: &MemberKey, frame: Frame, lack: &Lack) -> bool {
+        self.0.part_at(frame).is_some_and(|(_, part)| part.has_all(by, of, lack))
+    }
+}
+
+impl Says {
+    /// Something changed at `from`, perhaps below what is settled: whoever was gone on without is back.
+    fn reopen(&mut self, stating: &mut dyn Stating, from: Option<Frame>) {
+        if let Some(from) = from.filter(|f| stating.settled().is_some_and(|s| *f < s)) {
+            stating.reopen_from(from.next());
+        }
+    }
+
+    /// From `from` on what was told or heard has changed: what was stated of it is to be stated again.
+    fn passed_anew(&mut self, stating: &mut dyn Stating, from: Option<Frame>) {
+        if let Some(from) = from.filter(|f| self.of.range(*f..).next().is_some()) {
+            stating.withdraw_from(from);
+            drop(self.of.split_off(&from));
+        }
+    }
+
+    /// One tick. It costs the frames that are kept, but for those that are stated.
+    fn say(&mut self, replica: &dyn Replica, stating: &mut dyn Stating, present: Frame, hz: u32) -> Option<Frame> {
+        let passed = replica.passed().unwrap_or(&NothingPassed);
+        let held = replica.parts_held();
+        let now: BTreeMap<Frame, Hash> = held.into_iter().filter(|(f, _)| stating.states_at(*f)).collect();
+        // What is no longer kept stays as it was said.
+        let oldest = now.keys().next().copied().unwrap_or(Frame(0));
+        self.of = self.of.split_off(&oldest);
+        if let Some(from) = self.of.iter().find(|(f, root)| now.get(*f) != Some(*root)).map(|(f, _)| *f) {
+            stating.withdraw_from(from);
+            drop(self.of.split_off(&from));
+        }
+        if present >= self.ask_again {
+            self.again = stating.to_state_again().into_iter().collect();
+            if !self.again.is_empty() {
+                self.ask_again = Frame(present.0 + ms_to_frames(GATHER_MS, hz));
+            }
+        }
+        // Whoever goes on with the others' part soon states no later frame of its own any more: the others would settle what is
+        // dropped then. What a late entry changes before that is stated again.
+        self.last = (self.ends || replica.part_ends(&stating.me())).then(|| {
+            let newest = self.of.keys().next_back().copied();
+            self.last.or(newest).unwrap_or(Frame(0))
+        });
+        let last = self.last;
+        let due = now.iter().filter(|(f, _)| !self.of.contains_key(f) || self.again.contains(f));
+        // A frame this machine was too far behind to state in time is left out: the later ones say as much.
+        let due = due.filter(|(f, _)| last.is_none_or(|l| **f <= l) && !passed.is_past(**f));
+        for (&frame, &root) in due.take(STATED_AT_ONCE).collect::<Vec<_>>() {
+            let Some((actions, part)) = replica.part_at(frame) else { continue };
+            // Where each gets only what concerns them, no two have all the same actions.
+            let actions = if stating.sends_parts() { Hash::ZERO } else { actions };
+            let heard = stating.heard_at(frame);
+            let counts = stating.counts_at(frame);
+            // In what lies between its old part and the one it goes on with it has no say.
+            if !counts.contains(&stating.me()) {
+                continue;
+            }
+            // If nobody can say yet what was told, none of the later frames can be stated either.
+            let Some(stated) = state(&*part, &stating.me(), (frame, actions), &counts, &heard, passed) else { break };
+            let knows = |things: &[ObjectId]| -> Vec<ObjectId> {
+                things.iter().filter(|x| stated.vouched.binary_search(x).is_ok()).copied().collect()
+            };
+            let guessed = heard.open.iter().map(|(m, things)| (frame, *m, knows(things)));
+            let guessed: Vec<_> = guessed.filter(|(.., things)| !things.is_empty()).collect();
+            if stating.state(stated, heard) {
+                self.guessed.extend(guessed);
+                self.again.remove(&frame);
+                self.of.insert(frame, root);
+            }
+        }
+        stating.settle_parts(&PartRanges(replica))
+    }
+
+    /// What is to be said of those who are gone, each once.
+    fn of_the_gone(
+        &mut self,
+        replica: &dyn Replica,
+        stating: &mut dyn Stating,
+        present: Frame,
+    ) -> Vec<(MemberKey, Frame, Parted)> {
+        stating.set_ends(replica.ends());
+        let asked = replica.asked_of(&stating.me());
+        stating.send_what_lacks(&asked);
+        self.gone.retain(|k, _| asked.iter().any(|a| (a.who, a.begun) == *k));
+        let mut due = stating.gone_to_say(&asked, &PartRanges(replica));
+        due.retain(|(who, begun, p)| {
+            // How far it fits may grow with every tick, and that alone is no reason to say it again.
+            let what = |p: &Parted| (p.last, p.act, p.silent.clone());
+            let on_its_way = self
+                .gone
+                .get(&(*who, *begun))
+                .is_some_and(|(said, at)| what(said) == what(p) && present.0 < at.0.saturating_add(SAID_AGAIN));
+            if !on_its_way {
+                self.gone.insert((*who, *begun), (p.clone(), present));
+            }
+            !on_its_way
+        });
+        due
+    }
+}
+
+/// How long a state that was only named may take on its way before it is asked for, and until the next is asked, in
+/// thousandths of a second.
+const STATE_WAIT_MS: u64 = 150;
+const STATE_AGAIN_MS: u64 = 500;
+/// How long what was told may take before it counts as lost, if the other states that they lack some of it.
+const LOST_MS: u64 = 1_000;
+
+/// (Regions, step 3) What members tell each other of things that come near, between S2 and S3: what is still asked for, and who
+/// has to be told anew. Its times are frames of the present: nothing agreed follows from them.
+#[derive(Clone, Debug, Default)]
+struct Tidings {
+    /// The states asked for: when next, and how often so far.
+    asked: BTreeMap<Hash, (Frame, usize)>,
+    /// Who was told all of it again: not before that frame once more, and how many times in a row.
+    again: BTreeMap<MemberKey, (Frame, u32)>,
+    /// What didn't go in, since the start.
+    refused: u64,
+}
+
+impl Tidings {
+    fn hear(&mut self, replica: &mut dyn Tells, carries: &mut dyn Carries) {
+        for h in carries.take_heard() {
+            self.refused += match h {
+                Heard::Told { teller, anew, told } => replica.hear(teller, anew, told) as u64,
+                Heard::States(all) => replica.hear_states(all) as u64,
+                Heard::Asked { by, hashes } => {
+                    carries.send_states(by, replica.states_told(&hashes));
+                    0
+                }
+            };
+        }
+    }
+
+    /// After the replica advanced to `present`, at `hz` frames a second.
+    fn tell(&mut self, replica: &mut dyn Tells, carries: &mut dyn Carries, present: Frame, hz: u32) {
+        let after = |ms: u64| Frame(present.0 + ms_to_frames(ms, hz));
+        self.refused += replica.hear_waiting() as u64;
+        for (to, told) in replica.to_tell() {
+            carries.tell(to, None, told);
+        }
+        // Each time somebody else who has it.
+        let wanted = replica.wanted();
+        self.asked.retain(|h, _| wanted.binary_search_by_key(h, |w| w.0).is_ok());
+        let mut asks: BTreeMap<MemberKey, Vec<Hash>> = BTreeMap::new();
+        for (hash, who) in wanted {
+            let (next, times) = self.asked.entry(hash).or_insert((after(STATE_WAIT_MS), 0));
+            if *next <= present && !who.is_empty() {
+                asks.entry(who[*times % who.len()]).or_default().push(hash);
+                (*next, *times) = (after(STATE_AGAIN_MS), *times + 1);
+            }
+        }
+        for (of, hashes) in asks {
+            carries.ask_states(of, &hashes);
+        }
+        // Whoever lacks some of what they were told is told all of it once more, ever more rarely while that doesn't help.
+        let lost = ms_to_frames(LOST_MS, hz).min(present.0);
+        let untold = carries.untold(Frame(present.0 - lost));
+        self.again.retain(|m, (next, _)| untold.contains(m) || *next > present);
+        for who in untold {
+            let (next, times) = self.again.entry(who).or_insert((present, 0));
+            if *next <= present {
+                // Not what was told before the last time one of the two came back: only what counts is told anew.
+                let from = carries.all_told_to().map_or(Frame(0), |f| f.next()).max(replica.told_since(&who));
+                let told = replica.tell_again(&who, from);
+                carries.tell(who, Some(from), told);
+                *next = after((2 * LOST_MS) << (*times).min(4));
+                *times += 1;
+            }
+        }
+    }
+}
+
+fn ms_to_frames(ms: u64, hz: u32) -> u64 {
+    (ms * u64::from(hz)).div_ceil(1_000)
 }
 
 /// The loop's memory between ticks.
@@ -44,6 +270,12 @@ pub struct Driver {
     next_sign: Option<Frame>,
     /// (M2 F1) The rate in force ([`Self::set_rate`]); 60 Hz until set.
     rate_hz: Option<u32>,
+    says: Says,
+    tidings: Tidings,
+    /// (Regions, D2) Whether the places that entries name follow on from each other.
+    follows: crate::follows::Follows,
+    /// (Regions, step 5) What is missing though nobody took it to concern this member.
+    lacks: crate::lacks::Lacks,
 }
 
 impl Driver {
@@ -57,16 +289,117 @@ impl Driver {
         self.rate_hz = Some(rate_hz);
     }
 
+    /// (Regions, D2) [`crate::follows`].
+    pub fn followed(&self) -> crate::follows::FollowCounts {
+        self.follows.counts()
+    }
+
+    /// (Regions, step 5) [`crate::lacks`].
+    pub fn lacked(&self) -> crate::lacks::LackCounts {
+        self.lacks.counts()
+    }
+
+    /// (Regions, step 5) With whom a difference may still come from an action that is missing here ([`crate::lacks::Lacks::still_asks`]).
+    pub fn still_asks(&self) -> std::collections::BTreeSet<MemberKey> {
+        self.lacks.still_asks()
+    }
+
+    /// (Regions, step 5) `cells` came in as of `from`, and this member's presence there counts from `to` on: what was done there
+    /// in between is asked of `giver`, until all of it is here ([`crate::lacks`]).
+    pub fn cells_came_in(
+        &mut self,
+        giver: MemberKey,
+        cells: impl IntoIterator<Item = pe_seams::statement::Lack>,
+        from: Frame,
+        to: Frame,
+    ) {
+        self.lacks.came_in(giver, cells, from, to);
+    }
+
+    /// (Regions, step 4) From now on this member states no later frame than its last one, though its world hasn't come to its word that
+    /// its part ends: it is behind, and what it states after that word is nobody's any more. Until it goes on.
+    pub fn end_part(&mut self, ends: bool) {
+        self.says.ends = ends;
+    }
+
+    /// The replica's world is another one now, begun later ([`Replica::go_over_beside`]): what was stated of the old one stands, and until
+    /// this member goes on nothing is stated of the new one.
+    pub fn went_over(&mut self) {
+        self.says.of.clear();
+        self.says.last = Some(Frame(0));
+    }
+
+    /// (Regions, step 3) How much of what others told this machine didn't go in, for the log.
+    pub fn told_refused(&self) -> u64 {
+        self.tidings.refused
+    }
+
     /// One tick's S2/S3 glue, in the order of this module's doc.
     pub fn drive(&mut self, replica: &mut dyn Replica, agree: &mut dyn Agreement, present: Frame) -> DriveReport {
+        let hz = self.rate_hz.unwrap_or(60);
+        if replica.in_parts()
+            && let Some((me, every)) = agree.stating().map(|s| (s.me(), s.every()))
+            && let (Some(tells), Some(carries)) = (replica.tells(), agree.carries())
+        {
+            tells.tell_as(me, every);
+            self.tidings.hear(tells, carries);
+            // Nobody tells the world beside anything yet, but it has to know whose it is before cells are asked for in it.
+            if let Some(tells) = replica.beside().and_then(|b| b.tells()) {
+                tells.tell_as(me, every);
+            }
+        }
         let mut report = DriveReport { advance: replica.advance(present, agree), ..DriveReport::default() };
 
+        if replica.in_parts() && agree.stating().is_some() {
+            // What it gives out it counts as signed: those are the frames it can state.
+            let complete = agree.stating().and_then(|s| s.complete());
+            replica.sig_points_due(complete, STATED_AT_ONCE, agree);
+            if let Some(b) = replica.beside() {
+                b.sig_points_due(complete, STATED_AT_ONCE, agree);
+            }
+            let named = agree.stating().map(|s| s.named_since()).unwrap_or_default();
+            if let (Some(tells), Some(carries)) = (replica.tells(), agree.carries()) {
+                named.into_iter().for_each(|(who, from)| tells.named_since(who, from));
+                self.tidings.tell(tells, carries, present, hz);
+                for (act, who) in tells.to_send() {
+                    carries.send_act(&act, &who);
+                }
+            }
+            if let Some(upto) = complete {
+                let settled = agree.stating().and_then(|s| s.settled()).unwrap_or_default();
+                if let Some(from) = report.advance.changed_from {
+                    self.follows.go_back(from);
+                }
+                self.follows.read(agree, upto, settled);
+            }
+            if let Some(tells) = replica.tells() {
+                self.lacks.tick(&mut self.follows, tells, agree, (present, hz));
+            }
+            let anew = replica.tells().and_then(|t| t.passed_anew());
+            if let Some(stating) = agree.stating() {
+                let a = &report.advance;
+                self.says.passed_anew(stating, anew);
+                self.says.reopen(stating, a.changed_from.into_iter().chain(a.corrected_from).min());
+                stating.go_on_without(true);
+                let silent = stating.silent(&PartRanges(replica));
+                replica.go_on_without(&silent);
+                report.gone = self.says.of_the_gone(replica, stating, present);
+                report.settled = self.says.say(replica, stating, present, hz);
+            }
+            // Whoever guesses a thing that is known here gets it as it is. It goes out with the next tick.
+            if let Some(tells) = replica.tells() {
+                for (at, who, things) in self.says.guessed.drain(..) {
+                    tells.tell_guessed(who, at, &things);
+                }
+            }
+            return report;
+        }
         if self.next_sign.is_none_or(|n| present >= n)
             && let Some(point) = replica.sig_points_due(agree.horizon(), 1, agree).into_iter().next()
         {
             agree.sign_frame(point);
             report.signed = Some(point);
-            self.next_sign = Some(Frame(present.0 + sign_gap(self.rate_hz.unwrap_or(60))));
+            self.next_sign = Some(Frame(present.0 + sign_gap(hz)));
         }
         report
     }

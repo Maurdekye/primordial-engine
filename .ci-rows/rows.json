@@ -1,0 +1,107 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e0790f52531827c80741edcb688fcef9dee4aa1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "-p",
+    "pe-replica"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5e0790f52531827c80741edcb688fcef9dee4aa1",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "returning::",
+    "one_who_comes_back_to_two_others",
+    "what_one_of_three_never_got_to_join",
+    "whoever_drops_out_twice",
+    "what_somebody_deleted_while_cut_off"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "91f2e6e3a0157db0728cf3e2c59e143cdd3f1cda",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "fails": [
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ecf04c6581127de01c1b6c4290c0b6c62326baad",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "fails": [
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a1c43114c8dfb00a699b6c5b87265c611b3ee007",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--",
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "fails": [
+    "what_hangs_with_something_in_a_place_left_out_stays_away_too"
+   ],
+   "patch": "t4.patch"
+  }
+ ]
+}

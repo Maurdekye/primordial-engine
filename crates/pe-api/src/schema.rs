@@ -11,17 +11,21 @@
 //!   fields whose names start with `_` are internal and left out), with `x-unit`, `x-link`, `x-sync`, `x-protected`
 //!   and `x-read-only` annotations. Units come from the registry (`FieldDesc::unit`, pe-sim's canonical spelling, e.g.
 //!   `kg/m^3`; world-model.md 3.6); summaries from a table of the engine's own components.
+//! - With the type `Material.shader`: that one field, and how a shader's text is written ([`shader_text`]).
 //! - With a template: what it holds, as a tree of names and types (at most `HOLDS_MAX` objects).
 
 use std::collections::BTreeMap;
 
 use pe_seams::world_api::{ApiError, Brief, Json, Schema, SchemaQuery};
-use pe_sim::{ComponentDesc, FieldDesc, FieldKind};
+use pe_sim::{Component, ComponentDesc, FieldDesc, FieldKind};
 use pe_world::WorldSnapshot;
 use serde_json::json;
 
 use crate::names::{NameError, Names};
 use crate::resolve::asset_text;
+
+/// The name that `type` takes to ask how a shader is written.
+pub const SHADER_TEXT: &str = "Material.shader";
 
 /// The most objects a template's `holds` lists.
 pub const HOLDS_MAX: usize = 200;
@@ -87,6 +91,7 @@ fn summary(name: &str) -> Option<&'static str> {
         }
         "Hand" => "A member's hand, moved only by its owner's inputs.",
         "SimSize" => "The size the simulation range uses for this object, in metres.",
+        "OneThing" => "Everything below the object is moved as one with it, except what moves freely by itself.",
         "Protection" => "Protects the object and its subtree: only the owner may take, copy or re-protect them.",
         _ => return None,
     })
@@ -124,6 +129,9 @@ fn kind_schema(f: &FieldDesc) -> Json {
         FieldKind::ObjectRef => json!({ "type": ["string", "null"], "description": crate::links::object_forms(f) }),
         FieldKind::MemberKey => json!({ "type": "string", "description": "a member id (\"m:…\")" }),
         FieldKind::EntryRef => json!({ "type": "string", "description": "an entry id (\"e:…\")" }),
+        FieldKind::Hash if f.link == Some(pe_sim::LinkType::Shader) => {
+            json!({ "type": ["string", "null"], "description": "a shader's id (\"a:…\"), or null for the engine's own. What its text may use: world_schema with type Material.shader" })
+        }
         FieldKind::Hash => json!({ "type": "string", "pattern": "^[0-9a-f]{64}$" }),
         FieldKind::BlobRef | FieldKind::SimBlobRef => {
             let named = f.link == Some(pe_sim::LinkType::Mesh);
@@ -231,6 +239,20 @@ fn holds(snap: &WorldSnapshot, names: &Names, id: pe_core::ObjectId, left: &mut 
     o
 }
 
+/// What [`SHADER_TEXT`] answers: the field `shader` of `Material`, and the shader port's guide, which belongs to the build
+/// and not to the world, so `since` doesn't count. 4 KB that few who ask for a `Material` want.
+pub fn shader_text(snap: &WorldSnapshot, guide: Option<String>) -> Schema {
+    let d = snap.component_desc(pe_world::components::Material::ID).expect("an engine component");
+    let field = d.fields().iter().find(|f| f.name == "shader").expect("a field of it");
+    Schema::Type {
+        version: version(snap),
+        name: SHADER_TEXT.into(),
+        summary: "A player's shader, committed with the op `shader`.".into(),
+        fields: [field_schema(d, field)].into(),
+        guide,
+    }
+}
+
 pub fn schema(snap: &WorldSnapshot, q: &SchemaQuery) -> Result<Schema, ApiError> {
     let version = version(snap);
     if q.since.as_deref() == Some(version.as_str()) {
@@ -245,9 +267,14 @@ pub fn schema(snap: &WorldSnapshot, q: &SchemaQuery) -> Result<Schema, ApiError>
                 return Err(ApiError::arg("type", NameError::Ambiguous(all).message(t)));
             }
             Err(NameError::Unknown) if crate::names::moved(t).is_none() => {
+                // A field's name, as `fields` takes it.
+                let of = t.split_once('.').map(|(c, _)| c).filter(|c| names.resolve_all(c).is_ok());
                 return Err(ApiError::arg(
                     "type",
-                    format!("There is no component type {t:?}; schema without a type lists them."),
+                    match of {
+                        Some(c) => format!("There is no component type {t:?}; schema with type {c:?} has its fields."),
+                        None => format!("There is no component type {t:?}; schema without a type lists them."),
+                    },
                 ));
             }
             Err(e) => return Err(ApiError::arg("type", e.message(t))),
@@ -260,7 +287,7 @@ pub fn schema(snap: &WorldSnapshot, q: &SchemaQuery) -> Result<Schema, ApiError>
             Some(_) => names.full(c).expect("visible"),
             None => d.name().to_string(),
         };
-        return Ok(Schema::Type { version, name, summary, fields });
+        return Ok(Schema::Type { version, name, summary, fields, guide: None });
     }
     if let Some(name) = &q.template {
         let found: Vec<_> = templates(snap).into_iter().filter(|(_, n)| n == name).collect();
@@ -374,6 +401,9 @@ mod tests {
         if let Ok(Schema::Type { fields, .. }) = schema(&s, &q) {
             assert!(fields.values().all(|f| f["x-read-only"] == true));
         }
+        // Only a shader's text has a guide: another field is found in its component.
+        let q = SchemaQuery { type_name: Some("Body.density".into()), ..Default::default() };
+        assert!(schema(&s, &q).unwrap_err().message.contains("type \"Body\""));
         let q = SchemaQuery { type_name: Some("Node".into()), ..Default::default() };
         assert_eq!(schema(&s, &q).unwrap_err().code, ErrorCode::InvalidArgument);
     }
