@@ -1,0 +1,63 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "44d9a1ab194d1e21365132d6a1798ac0031116d0",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "--nocapture",
+    "what_joins_by_itself_brings_no_doubt_about_its_place"
+   ],
+   "fails": [
+    "what_joins_by_itself_brings_no_doubt_about_its_place"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f2d3c6e121eb6f1bc14c8585c3d0b9731c8bc41a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-diverge"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f2d3c6e121eb6f1bc14c8585c3d0b9731c8bc41a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic,test-util",
+    "--lib",
+    "--",
+    "again::",
+    "far::"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
