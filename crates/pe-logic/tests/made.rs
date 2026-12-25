@@ -1,10 +1,11 @@
 //! How many objects scripts may make (logic.md 4.4), with `tests/scripts/maker`: past the limits a create does nothing, the
 //! script runs on and can see what room it has, and what counts is in the store, the same for every machine.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use pe_core::coords::CellKey;
 use pe_core::{Frame, Hash, LineId, ObjectId};
 use pe_logic::run::{self, Loaded, Logic, NoRoom, Refused, RunSettings, StageCtx, StageReport};
 use pe_logic::runtime::{self, Script, Settings};
@@ -49,6 +50,8 @@ struct World {
     logic: Logic,
     bound: usize,
     next: u128,
+    /// Which cell each object lies in, if the limits go by cell.
+    cells: Option<BTreeMap<ObjectId, i128>>,
 }
 
 impl World {
@@ -70,7 +73,7 @@ impl World {
             let l = Loaded::bind(key(n), script.clone(), m.clone(), &ids, id(n, TAG), &[], store.registry());
             logic.insert(l.unwrap_or_else(|e| panic!("{e}")));
         }
-        World { store, logic, bound, next: 1 }
+        World { store, logic, bound, next: 1, cells: None }
     }
 
     /// An object with script `script`'s tag and, unless it is only tagged, one of its components.
@@ -107,8 +110,14 @@ impl World {
         self.store.set_frame(Frame(f));
         let none = BTreeSet::new();
         let line = LineId::origin();
-        let pre = self.logic.run_stage(&mut self.store, &mut StageCtx::new(line, 60, Stage::PrePhysics, &none));
-        let post = self.logic.run_stage(&mut self.store, &mut StageCtx::new(line, 60, Stage::PostPhysics, &none));
+        let cells = self.cells.clone().map(|cells| -> run::CellOf {
+            Arc::new(move |o| cells.get(&o).map(|&c| CellKey { level: 5, c: [c, 0, 0] }))
+        });
+        let [pre, post] = [Stage::PrePhysics, Stage::PostPhysics].map(|stage| {
+            let mut ctx = StageCtx::new(line, 60, stage, &none);
+            ctx.cells.clone_from(&cells);
+            self.logic.run_stage(&mut self.store, &mut ctx)
+        });
         assert!(pre.failures().is_empty() && post.failures().is_empty(), "{:?} {:?}", pre.failures(), post.failures());
         pre
     }
@@ -187,6 +196,39 @@ fn a_steps_limit_is_each_scripts_and_the_worlds_is_shared() {
         assert_eq!((w.room(0, makers[0]), w.room(1, makers[1])), (10, 0));
         assert_eq!(r.created.len(), 10);
         assert_eq!(w.count(), MOST);
+    });
+}
+
+/// (4.4) With limits by cell, a full cell makes no more, and others go on, whatever there is altogether. What is made counts
+/// for its maker's cell in that step, and from the next on for the one it lies in. Each maker sees its own cell's room. Red:
+/// the world's sum decides, or what a cell holds is counted where it lies already in the step it is made.
+#[test]
+fn a_full_cell_makes_no_more_and_others_go_on() {
+    big_stack(|| {
+        let mut w = World::new(1);
+        let mut cells = BTreeMap::new();
+        for _ in 0..MOST - 100 {
+            cells.insert(w.object(0, None), 1);
+        }
+        let [full, free, none] = [1, 2, 3].map(|c| {
+            let m = w.maker(0, STEP + 5, false, false);
+            // The third has no place, and goes with whatever else has none.
+            (c != 3).then(|| cells.insert(m, c));
+            m
+        });
+        w.cells = Some(cells.clone());
+        let r = w.frame(1);
+        let made = |r: &StageReport, by: ObjectId| r.created.iter().filter(|c| c.1 == by).count() as u32;
+        assert_eq!([full, free, none].map(|m| made(&r, m)), [99, STEP, STEP]);
+        assert_eq!([full, free, none].map(|m| w.room(0, m)), [99, STEP, STEP]);
+        let why = |by: ObjectId| r.refused.iter().find(|x| x.0 == by).map(|x| x.1.clone());
+        assert_eq!(why(full), Some(Refused::NoRoom(NoRoom::Cell)));
+        assert_eq!([free, none].map(why), [NoRoom::Step; 2].map(|n| Some(Refused::NoRoom(n))));
+        // What the second made flew over to the first, which now holds more than it may.
+        cells.extend(r.created.iter().filter(|c| c.1 != none).map(|c| (c.0, 1)));
+        w.cells = Some(cells);
+        let r = w.frame(2);
+        assert_eq!([full, free, none].map(|m| (made(&r, m), w.room(0, m))), [(0, 0), (STEP, STEP), (STEP, STEP)]);
     });
 }
 
