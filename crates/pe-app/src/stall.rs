@@ -41,6 +41,12 @@ pub mod sim_phase {
     pub const PUBLISH: u8 = 6;
     pub const AFTER: u8 = 7;
     pub const WAIT: u8 = 8;
+    // The parts of step 5b beside pe-diverge itself: with one name for all of them no log said which one it was.
+    pub const WALK: u8 = 9;
+    pub const RETURN: u8 = 10;
+    pub const LEAP: u8 = 11;
+    pub const THEIR_WORLD: u8 = 12;
+    pub const IMAGES: u8 = 13;
 }
 const SIM_PHASES: &[&str] = &[
     "step 1, messages in",
@@ -52,6 +58,11 @@ const SIM_PHASES: &[&str] = &[
     "step 6, the view and the publish",
     "the loop's work after the tick",
     "step 7, the wait for the next frame",
+    "step 5b, the places around the player",
+    "step 5b, one world out of two after a time apart",
+    "step 5b, going over to the others' part",
+    "step 5b, the others' world as whoever comes back sees it",
+    "step 5b, worlds given and taken as a whole",
 ];
 
 /// The frame loop's phases, in [`FRAME`]'s order.
@@ -201,12 +212,45 @@ fn check(beats: &[&Beat], seen: &mut [Seen], now: u64) -> Vec<String> {
     lines
 }
 
+/// Diagnosis, never lands: the simulation thread's stack, again and again while one phase of its tick lasts longer than 400 ms.
+/// The output goes to a file, since this process stands still while gdb reads it.
+fn stacks(say: fn(&str)) {
+    let me = std::process::id();
+    let file = std::env::temp_dir().join(format!("pe-stack-{me}.txt"));
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let (at, phase) = (SIM.at.load(Relaxed), SIM.phase.load(Relaxed));
+        let since = now_ns().saturating_sub(at);
+        if at == 0 || phase == sim_phase::WAIT || since < 400_000_000 {
+            continue;
+        }
+        let Ok(out) = std::fs::File::create(&file) else { continue };
+        let done = std::process::Command::new("sudo")
+            .args(["-n", "gdb", "-p", &me.to_string(), "-batch", "-nx", "-ex", "set print frame-arguments none"])
+            .args(["-ex", "set debuginfod enabled off", "-ex", "thread apply all bt 60"])
+            .stdin(std::process::Stdio::null())
+            .stdout(out)
+            .stderr(std::process::Stdio::null())
+            .status();
+        let text = std::fs::read(&file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+        let sim = text.split("
+Thread ").find(|t| t.lines().next().is_some_and(|l| l.contains("\"pe-sim\"")));
+        say(&format!("STACK {} at {:.2} s, {done:?}, {} bytes:", SIM.phase_name(phase), since as f64 / 1e9, text.len()));
+        for line in sim.unwrap_or("no thread pe-sim").lines().filter(|l| l.starts_with('#') || sim.is_none()) {
+            say(&format!("STACK   {}", line.chars().take(260).collect::<String>()));
+        }
+    }
+}
+
 /// The beats pe-app watches.
 pub static BEATS: [&Beat; 2] = [&SIM, &FRAME];
 
 /// Starts the watcher over `beats`, writing each line through `say`, for the rest of the process.
 pub fn watch(beats: &'static [&'static Beat], say: fn(&str)) {
     let _ = now_ns();
+    if cfg!(target_os = "linux") {
+        let _ = std::thread::Builder::new().name("pe-stacks".into()).spawn(move || stacks(say));
+    }
     let run = move || {
         let mut seen = vec![Seen::default(); beats.len()];
         loop {
@@ -245,6 +289,25 @@ mod tests {
         assert_eq!(b.stuck_at(18 * S + S / 2), None, "moved on");
         b.off();
         assert_eq!(b.stuck_at(90 * S), None, "off again");
+    }
+
+    /// Whatever step 5b is stuck in, the log names that part. Red with a name missing or in another place of the list.
+    #[test]
+    fn each_part_of_step_5b_is_named() {
+        let parts = [
+            (sim_phase::DIVERGE, "pe-diverge"),
+            (sim_phase::WALK, "the places around the player"),
+            (sim_phase::RETURN, "one world out of two"),
+            (sim_phase::LEAP, "going over to the others' part"),
+            (sim_phase::THEIR_WORLD, "the others' world"),
+            (sim_phase::IMAGES, "worlds given and taken as a whole"),
+        ];
+        for (phase, name) in parts {
+            let (b, mut seen) = (beat(), [Seen::default()]);
+            b.enter_at(phase, 10 * S);
+            let lines = check(&[b], &mut seen, 13 * S);
+            assert!(lines.len() == 1 && lines[0].contains("step 5b, ") && lines[0].contains(name), "{lines:?}");
+        }
     }
 
     /// The pure reading: nothing while a phase is short or the loop is off; one line at the threshold naming the

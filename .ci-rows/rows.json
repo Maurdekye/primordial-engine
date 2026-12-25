@@ -1,0 +1,105 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7eff8b5f7a4dc546fbc1e034c6791298b3cda99e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "stacks_12",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea47596154fe9c87c5e44faa958f2896385e17b3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--release",
+    "--no-fail-fast",
+    "--",
+    "--include-ignored",
+    "--nocapture",
+    "hang",
+    "together",
+    "neighbours"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ea47596154fe9c87c5e44faa958f2896385e17b3",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-diverge",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7eff8b5f7a4dc546fbc1e034c6791298b3cda99e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "stacks_12",
+    "--nocapture"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "7eff8b5f7a4dc546fbc1e034c6791298b3cda99e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-harness",
+    "--release",
+    "--test",
+    "regions_cases",
+    "--no-fail-fast",
+    "--",
+    "--ignored",
+    "--exact",
+    "stacks_21",
+    "--nocapture"
+   ],
+   "patch": null
+  }
+ ]
+}
