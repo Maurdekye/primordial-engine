@@ -1,0 +1,93 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "6382d89ea39ee5286092e712c170d317270dfc1f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "one_against_one_goes_by_the_rule",
+    "whoever_goes_wrong_once_puts_it_right_alone",
+    "what_flies_in_meanwhile",
+    "two_against_two_go_by_the_rule",
+    "a_place_that_goes_wrong_again",
+    "a_place_that_came_out_otherwise_on_one_machine",
+    "whoever_comes_while_two_are_in_doubt",
+    "whoever_fetched_a_place_hears",
+    "whoever_has_had_a_cell_longest",
+    "--nocapture",
+    "--test-threads",
+    "1"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "20eb68d487839eabb8ae1502a2069ccfd11c28ae",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "--nocapture",
+    "--test-threads",
+    "1",
+    "whoever_stays_in_their_world_has_what_others_did"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b60faf787e1317f0dec5a8c139fd478c3cbaa2f5",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "one_against_one_goes_by_the_rule_and_both_have_the_same"
+   ],
+   "fails": [
+    "one_against_one_goes_by_the_rule_and_both_have_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "06bcaae2bf96eecd53e75ee93708a9181476dc80",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--locked",
+    "--",
+    "whoever_comes_while_two_are_in_doubt_of_a_place_waits_for_it"
+   ],
+   "fails": [
+    "whoever_comes_while_two_are_in_doubt_of_a_place_waits_for_it"
+   ],
+   "patch": "t3.patch"
+  }
+ ]
+}

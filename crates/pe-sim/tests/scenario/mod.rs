@@ -97,7 +97,7 @@ fn spawn(store: &mut SimStore, ctx: &TickCtx) {
         store.insert_raw(HEAT, id, &heat_row(20.0, 0, false)).unwrap();
     }
     if let Some(p) = parent {
-        store.set_parent(id, Some(p), Some(rng.below(4) as usize)).unwrap();
+        store.set_parent_at(id, p, rng.below(4) as usize).unwrap();
     }
 }
 
@@ -130,7 +130,8 @@ fn reshuffle(store: &mut SimStore, ctx: &TickCtx) {
     {
         let idx = ctx.rng(5).below(3) as usize;
         // Cycles are refused identically everywhere; that refusal is part of the scenario.
-        let _ = store.set_parent_keep_world(c, Some(p), Some(idx));
+        let at = store.place_at(p, c, idx).0;
+        let _ = store.set_parent_keep_world(c, Some(p), Some(at));
     }
     if ctx.frame.0 % 29 == 11
         && let Some(c) = pick(store, ctx, 6)

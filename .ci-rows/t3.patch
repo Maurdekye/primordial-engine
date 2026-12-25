@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 33c247f9cd2ff8132d4b9de595ecb82ff833ae38..b184e159309366621175b2f9823f44ef7f06c737 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -1806,7 +1806,7 @@ impl Walking {
+         // Whoever has all of it and is only in doubt has it in a moment: they get it, or theirs stays ([`Self::stays_own`]). Nobody is to take that for a
+         // place that nobody has. But of two in doubt one has to stay with theirs, or both would wait for good: whoever has had it longer. If something
+         // was done there before the other one came, they alone have it.
+-        if !self.doubt.is_empty() {
++        if false && !self.doubt.is_empty() {
+             let had = |who: &MemberKey, c: &CellKey| has_since(s.all, who, c);
+             let sure = |c: &CellKey, since: Frame| {
+                 !self.old_copies.contains_key(c)

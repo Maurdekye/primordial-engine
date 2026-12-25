@@ -1,0 +1,13 @@
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 33c247f9cd2ff8132d4b9de595ecb82ff833ae38..cb73f0efc95115c3f135a3921e1f626d991aa9e8 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -2320,7 +2320,7 @@ impl Walking {
+     /// here and nobody was there later, and is given again. It never begins anew: what was done there would be gone. If one of the two is
+     /// wrong, their statements show it. `silent`: somebody may still give it, so it is asked for once more. `false`: it isn't such a cell.
+     fn stays_own(&mut self, s: &Step<'_>, cell: CellKey, silent: bool, replica: &mut dyn Replica) -> bool {
+-        if !self.prefer.contains_key(&cell) || !self.doubt.contains(&cell) || self.newer.contains_key(&cell) {
++        if true || !self.prefer.contains_key(&cell) || !self.doubt.contains(&cell) || self.newer.contains_key(&cell) {
+             return false;
+         }
+         let (Some(zone), Some(trail)) = (wanted_zone(s, s.all), &self.trail) else { return false };
