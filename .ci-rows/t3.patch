@@ -1,0 +1,85 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index bc3b956b2294ac4d65398bc98fd839e93acca951..815ec0aa487ba8afff4c42f5c69a1764a3d20dc4 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -80,7 +80,7 @@ box3d-rust = { path = "crates/box3d-fork" }
+ wasmtime = { path = "crates/pe-logic/vendor/wasmtime-50.0.1" }
+ 
+ [profile.release]
+-debug = "line-tables-only"
++debug = false
+ 
+ # Dependencies optimized in debug builds (@coordinator-opus's ruling, after @fable-reviewer). At opt-level 0 a pe-app tick spent 50-200 ms signing, verifying and decrypting (ed25519-dalek,
+ # curve25519, aes-gcm with ghash and polyval, rustls, quinn-proto, x25519), many frame periods, so a debug run
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index 95c53e57bf654e11e3635d0a6679a7696e4ab600..24984fff4eacbe0df20c8666522733a7f589c16e 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -25293,44 +25293,10 @@ pub(crate) mod tests {
+     /// Ticks all of them from `from` up to `to`, in seconds.
+     fn run_games(sims: &mut [Sim], (clock, hub): (&Arc<dyn FrameClock>, &Hub), from: u64, to: u64) {
+         let hz = u64::from(RATE.hz());
+-        // TRACE, never lands: a frame that takes longer than 40 s has its thread's calls written down three times, and the process ends.
+-        static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+-        static WATCH: std::sync::Once = std::sync::Once::new();
+-        WATCH.call_once(|| {
+-            drop(std::thread::spawn(|| {
+-                let (mut last, mut stood) = (0, 0);
+-                loop {
+-                    std::thread::sleep(Duration::from_secs(1));
+-                    let at = AT.load(Ordering::SeqCst);
+-                    stood = if at == last && at > 0 { stood + 1 } else { 0 };
+-                    last = at;
+-                    if stood < 40 {
+-                        continue;
+-                    }
+-                    let pid = std::process::id();
+-                    let say = format!(
+-                        "echo STUCK in frame {at}; command -v gdb || (sudo apt-get update && sudo apt-get install -y gdb) > /dev/null 2>&1;                          for i in 1 2 3; do echo STACK $i; grep VmRSS /proc/{pid}/status;                          sudo gdb -p {pid} -batch -ex 'thread apply all bt 70' 2>&1 | grep -E '^(#|Thread)' | cut -c1-300; sleep 4; done"
+-                    );
+-                    let out = std::process::Command::new("bash").args(["-c", &say]).output();
+-                    match out {
+-                        Ok(o) => eprintln!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+-                        Err(e) => eprintln!("STUCK in frame {at}, and no bash: {e}"),
+-                    }
+-                    std::process::exit(9);
+-                }
+-            }));
+-        });
+         for f in from * hz + 1..=to * hz {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+-            AT.store(f, Ordering::SeqCst);
+-            for (i, s) in sims.iter_mut().enumerate() {
+-                let was = s.replica.frame().0;
+-                drop(s.tick(now).expect("ticked"));
+-                if (700..=1_000).contains(&f) {
+-                    eprintln!("TICK {f} {i}: from {was} to {}, leap {}", s.replica.frame().0, s.leap.is_some());
+-                }
+-            }
++            sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+         }
+     }
+ 
+diff --git a/crates/pe-world/src/walk.rs b/crates/pe-world/src/walk.rs
+index 58b4cb83d01eada087f4fd0d122c4550400fc74a..c3ab7f2adc3b31113eaa7322bd74769b30b15a66 100644
+--- a/crates/pe-world/src/walk.rs
++++ b/crates/pe-world/src/walk.rs
+@@ -253,7 +253,7 @@ impl World {
+                 continue;
+             };
+             let asked = s.min(since(&known).unwrap_or(s).max(least));
+-            if known.within && asked < began {
++            if false && known.within && asked < began {
+                 // It was old already where this machine got it from, and somebody still owes a word, mostly as they have just come in. Of frames from before its start this
+                 // machine only knows that everything was old then: to ask about each cube in it would get that for all of them, down to the smallest. So it may name
+                 // more than is old, until that word is in.
+@@ -261,7 +261,7 @@ impl World {
+                 continue;
+             }
+             let in_it = known.within && (above.contains(&c) || (old.cube)(&c, asked));
+-            if in_it && (c.level <= old.floor.max(MIN_LEVEL) || looked_into >= MOST_LOOKED_INTO) {
++            if in_it && (c.level <= old.floor.max(MIN_LEVEL)) {
+                 out.push((c, true, before(s)));
+                 continue;
+             }

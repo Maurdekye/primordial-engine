@@ -44,3 +44,5 @@ wgpu-hal = { version = "=30.0.1", default-features = false, features = ["vulkan"
 pe-seams = { path = "../pe-seams", features = ["test-util"] }
 pe-harness = { path = "../pe-harness" }
 pe-world = { path = "../pe-world" }
+# Players' shaders, as the trial program writes them out.
+pe-shader = { path = "../pe-shader" }
