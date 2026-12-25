@@ -78,7 +78,12 @@ impl World {
                     debug_assert!(set.body_sims.len() == set.body_states.len());
                     debug_assert!(set.joint_sims.is_empty());
                 } else {
-                    debug_assert!(set.body_states.is_empty());
+                    // Primordial Engine fork: states only in a set that stands still, one for each body.
+                    debug_assert!(if self.stood.contains_key(&(set_index as i32)) {
+                        set.body_states.len() == set.body_sims.len()
+                    } else {
+                        set.body_states.is_empty()
+                    });
                 }
 
                 // Validate bodies
