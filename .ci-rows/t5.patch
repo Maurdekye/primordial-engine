@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 80dbf0d0f12fc69f860d0339288b89c1e0ca2aa3..2d7d7ad986b3c701927fafd2bebf1a02f7dff0d8 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -477,7 +477,7 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         let is_led = |x: &ObjectId| w.store().get::<RigidBody>(*x).is_some_and(|b| b.kind == body_kind::KINEMATIC);
+         let there = w.units(w.things_in(&fetch.iter().map(|c| (*c, false)).collect::<Vec<_>>()));
+         // Not merely what the small world has as well: it has a floor as soon as something stands on it. If that doesn't go in from there, whoever has its place right says how it is.
+-        let known = |x: &ObjectId| goes_in.contains(x) || worked.absent.contains(x) || gone.contains(x);
++        let known = |x: &ObjectId| is_sure(x) || worked.absent.contains(x) || gone.contains(x);
+         let tops: BTreeSet<ObjectId> =
+             there.iter().filter(|x| r.physics.is_static(**x) || is_led(x)).map(|x| w.unit_of(*x)).collect();
+         let part: BTreeSet<ObjectId> = there.iter().filter(|x| known(x)).map(|x| w.unit_of(*x)).collect();
