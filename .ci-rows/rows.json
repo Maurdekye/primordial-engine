@@ -1,0 +1,23 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ec213780166daa065cb361bc2c977e975f4e26ee",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "what_was_left_to_somebody_who_drops_out"
+   ],
+   "patch": null
+  }
+ ]
+}
