@@ -1,0 +1,98 @@
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 96ff1e3e2221414e9ec4a1ac392632cba1240f6c..70d6b39533d0656224ba78765754ce462812237a 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -212,7 +212,7 @@ impl Node {
+     /// whenever it comes.
+     pub(super) fn had_a_say(&self, who: &MemberKey, frame: Frame) -> bool {
+         let Some(s) = self.stating.as_ref().filter(|_| *who != self.me) else { return false };
+-        s.statements.ends().counts(who, frame) && s.silent.get(who).is_none_or(|fits| frame < *fits)
++        s.statements.ends().counts(who, frame) && s.silent.get(who).is_none_or(|fits| frame <= *fits)
+     }
+ 
+     #[cfg(test)]
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 4785d6a2d5ec6383ab4d312f022ef185bd257a2c..e057dbe34543a257ad63ef032b600ecf787add25 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -359,12 +359,10 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     // Another registry: a script came or changed on one of the two sides.
+     *w = w.with_common_of(small).map_err(|_| Failed::Scripts)?;
+ 
+-    // The largest cells are here in any world, so no map can say that one of them is on its way. Where the others have it right it stays as it is,
+-    // a guess, until they have said how it is there: so it is asked for, and nothing of it is stated until then.
+-    let from = w.here().all_from();
+-    let (large, fetch): (BTreeSet<CellKey>, BTreeSet<CellKey>) =
+-        fetch.iter().partition(|c| from.is_some_and(|from| c.level >= from));
+-    let fetch = &fetch;
++    // Everybody is in the largest cells, so nobody has one of them to themselves.
++    if w.here().all_from().is_some_and(|from| fetch.iter().any(|c| c.level >= from)) {
++        return Err(Failed::Refused);
++    }
+ 
+     // What is a guess before anything goes in, and what moves and leans on something in a place that is on its way from here on.
+     let was = w.clone();
+@@ -468,7 +466,6 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+         w.are_certain(certain);
+         w.follow_open();
+     }
+-    w.open_cells(large, at);
+     if w.holds_all().is_some() {
+         // Also where this player isn't, and nobody would ask for it.
+         w.want_what_comes(at);
+@@ -1054,29 +1051,6 @@ mod tests {
+         assert!(part(&r).open().cells.is_empty(), "{:?}", part(&r).open().cells);
+     }
+ 
+-    /// Somebody comes back, and the others have a place right that is so large that every world has it. It stays as it is here, a guess, until they have
+-    /// said how it is; what was worked out is in, and is no guess. Red with a return refused that such a place is among: it was tried again for as long
+-    /// as the game went on, and whoever came back stated nothing any more.
+-    #[test]
+-    fn one_of_the_largest_places_is_a_guess_until_the_others_have_said_how_it_is() {
+-        let apart = || two_boxes((16.3, 0.75), (-12.3, 0.25));
+-        let (mut r, mut small, mut giver) = (apart(), two_boxes((16.3, 0.75), (-12.8, 0.25)), apart());
+-        let from = part(&r).here().all_from().expect("a part");
+-        let large = part(&r).store().get::<pe_sim::Transform>(BODY).expect("a place").pos;
+-        let large = Pos::ORIGIN.checked_add(Offset(large)).expect("in range").cell(from).expect("a cell");
+-        let there = cell_of(&small, BOX);
+-        put(&mut r, &mut small, BOX, &[there].into(), &[large].into());
+-        let w = part(&r);
+-        assert_eq!(w.open().cells.keys().copied().collect::<Vec<_>>(), [large]);
+-        assert!(w.open().things.is_empty(), "{:?}", w.open().things);
+-        assert_eq!(lies(&r, BOX), lies(&small, BOX), "what was worked out is in");
+-        let came = given(&mut giver, [], &[large].into());
+-        r.put_arrival(&came).expect("it goes in");
+-        r.world.part_world_mut().expect("a part").follow_open();
+-        assert!(part(&r).open().cells.is_empty(), "{:?}", part(&r).open().cells);
+-        assert!(lies(&r, BODY).is_some() && lies(&r, BOX) == lies(&small, BOX));
+-    }
+-
+     /// (@engine-architect) The same without a return: the place with the group in it is replaced while everybody plays, as after an action that came
+     /// late. If the group comes back where it was, nothing that hangs in it is a guess. If it was moved, that is elsewhere now, and is one.
+     /// Red with all of it left a guess.
+diff --git a/crates/pe-world/src/open.rs b/crates/pe-world/src/open.rs
+index c90e375b2a041764a7971448248ef600a8d1e7cb..100b4eb27230bf317c41b9d3b9a111a326d027ba 100644
+--- a/crates/pe-world/src/open.rs
++++ b/crates/pe-world/src/open.rs
+@@ -375,7 +375,7 @@ impl World {
+     }
+ 
+     /// `cells` are partly a guess since `since`. Where the things in them are then is for others to tell.
+-    pub fn open_cells(&mut self, cells: BTreeSet<CellKey>, since: Frame) {
++    pub(crate) fn open_cells(&mut self, cells: BTreeSet<CellKey>, since: Frame) {
+         if !cells.is_empty() {
+             let open = Arc::make_mut(&mut self.open);
+             for c in cells {
+diff --git a/docs/spec/replica.md b/docs/spec/replica.md
+index aea7af860143d88c90b2ce6eb63c910de05091f8..d19045b572e8d9ae5739fbd1c0f7577c8c254d66 100644
+--- a/docs/spec/replica.md
++++ b/docs/spec/replica.md
+@@ -2044,8 +2044,6 @@ missing. `Replica::portion` says what became of it. divergence.md 4.5f says who
+   is the same as here, costs no step:** it is written into the maps of the states that are kept from its frame on. Only while something
+   here is a guess is it stepped from its frame like any other, for the guess may have come from this very place.
+ - **All cells of 32 km and more are always here** (`ALL_FROM`): there are few things of that size.
+-  So none of them is ever on its way: if the others have one right after a return, it stays as it is here, a guess, and is asked for as any
+-  other guess is (`put_worked`).
+ - **Who had the whole world and keeps a part from now on** has a map that says so of each of the largest cubes; `Walks::drop_unkept` then
+   lets go piece by piece.
+ 

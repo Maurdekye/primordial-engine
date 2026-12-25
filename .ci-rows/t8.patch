@@ -1,0 +1,597 @@
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index 3e14475bcd37d64bf8fcab36891704dc7ff7bdf7..f06605ce9df80c5292eb2b57e5ba5e7eb70a4a45 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -776,9 +776,6 @@ pub struct Node {
+     /// path's entry at s" in one lookup ([`Node::on_path`], [`Node::path_at`]); a stale slot would answer "unchanged"
+     /// after the path moved, which notes too little. A debug assert checks each answer against `on_linked_path`, and
+     /// the test Sim checks the whole map after every run (`check_path_slots`).
+-    ///
+-    /// (Case 27, @chunks-reviewer) A slot also stands at the last place of what was passed over ([`gaps::Skip`]), with the id that the next entry names. That entry may be here
+-    /// all the same, kept without effect (`Node::fill`). It isn't on the path then: whoever asks for one that is here asks [`Self::gaps`] too.
+     path_high: BTreeMap<ChainKey, BTreeMap<u64, (pe_seams::EntryRef, Frame)>>,
+     /// (Regions, step 5) What linking went past, since it concerns others or is still to come.
+     gaps: gaps::Gaps,
+@@ -1090,8 +1087,6 @@ pub struct Node {
+     outage_allow: BTreeMap<MemberKey, u64>,
+     /// What came from before the settled frame and changes nothing ([`Node::fill`]), by whose it is and who sent it, since it was last asked for.
+     kept_aside: BTreeMap<(MemberKey, PeerId), KeptAside>,
+-    /// The same ones by their stamp, with who sent each: they go in if what had settled has to settle again ([`Node::fill_again`]).
+-    kept_at: BTreeMap<Frame, Vec<(ChainKey, EntryRef, PeerId)>>,
+     /// The other members' latest reports on this member's own chains: per reporter, the (epoch, view) of the vote or
+     /// timeout that carried it (views restart in each epoch), the chain, frames and seq.
+     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
+@@ -1962,7 +1957,7 @@ impl Node {
+     /// a joiner whose `Admit` is void at the new base (its admitter's late kick, stamped below its old base) is told so
+     /// here, from its own fold.
+     fn end_relink(&mut self, before: Vec<MemberKey>) {
+-        let now = self.members_after(&before);
++        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+         self.report_present(&before, &now);
+         let returned = self.report_returns(&before, &now);
+         self.report_roles(&before);
+@@ -2182,7 +2177,6 @@ impl Node {
+             outage_mark: BTreeMap::new(),
+             outage_allow: BTreeMap::new(),
+             kept_aside: BTreeMap::new(),
+-            kept_at: BTreeMap::new(),
+             implausible: BTreeMap::new(),
+             implausible_at: BTreeMap::new(),
+             rate_anchor: BTreeMap::new(),
+@@ -2907,12 +2901,6 @@ impl Node {
+         self.range_asked.contains_key(chain)
+     }
+ 
+-    /// (Tests) Whether the fold holds the `Admit` stamped `at` that lets this game in.
+-    #[cfg(test)]
+-    pub(crate) fn lets_in_for_test(&self, at: Frame) -> bool {
+-        self.fold.let_in_at(&self.me, at).is_some()
+-    }
+-
+     /// The stamp of the `Admit` or `Return` that last opened `k`'s membership.
+     #[cfg(test)]
+     pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
+@@ -2990,8 +2978,7 @@ impl Node {
+     fn on_path(&self, e: &SignedEntry) -> bool {
+         let key = ChainKey::of(e);
+         match self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq)) {
+-            // Kept, and passed over all the same: no re-run may step it, as the live line didn't.
+-            Some((id, _)) => *id == e.id() && self.gaps.at(&key, e.entry.seq).is_none(),
++            Some((id, _)) => *id == e.id(),
+             None => self.on_linked_path(e),
+         }
+     }
+@@ -3005,9 +2992,6 @@ impl Node {
+             return PathAt::Start;
+         }
+         if let Some((id, _)) = self.path_high.get(key).and_then(|m| m.get(&seq)) {
+-            if self.gaps.at(key, seq).is_some() && self.log.get(key, id).is_some() {
+-                return PathAt::Unknown;
+-            }
+             // The base's head is on the path by the base's word: the chain of someone who had left by then isn't predicted
+             // from there ([`Node::repredict`]), though a joiner whose welcome still named them can hold that entry.
+             let named =
+@@ -3045,15 +3029,14 @@ impl Node {
+     }
+ 
+     /// (Part 2, tests) The invariant `path_high` rests on: every entry the log holds above its chain's floor and base
+-    /// head has a slot with its id, and wasn't passed over, exactly when `on_linked_path` says it is on the path. The first entry that breaks it.
++    /// head has a slot with its id exactly when `on_linked_path` says it is on the path. The first entry that breaks it.
+     #[cfg(test)]
+     pub(crate) fn check_path_slots(&self) -> Result<(), String> {
+         for key in self.log.keys() {
+             let base = self.base_seq(&key).max(self.log.floor(&key));
+             for (seq, es) in self.log.after_by_seq(&key, base) {
+                 for e in es {
+-                    let slot = self.path_high.get(&key).and_then(|m| m.get(&seq)).is_some_and(|(id, _)| *id == e.id())
+-                        && self.gaps.at(&key, seq).is_none();
++                    let slot = self.path_high.get(&key).and_then(|m| m.get(&seq)).is_some_and(|(id, _)| *id == e.id());
+                     let on = self.on_linked_path(e);
+                     if slot != on {
+                         return Err(format!("chain {key:?} seq {seq}: slot {slot}, on the path {on}"));
+@@ -4113,7 +4096,7 @@ impl Node {
+         if self.membership_unknown() {
+             return;
+         }
+-        let now = self.members_after(&self.cfg.members);
++        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+         let old = std::mem::take(&mut self.cfg.members);
+         let mut news = now != old;
+         if !self.quiet_present {
+@@ -4127,28 +4110,6 @@ impl Node {
+         self.present_changes += u64::from(news);
+     }
+ 
+-    /// Who is a member by the fold, in order, where `old` were before. This game itself stays one while only the end of this player's last
+-    /// game is here and not yet the entry that let this one in ([`Node::begins_before_own_end`]): that end says nothing of this game (case 26).
+-    fn members_after(&self, old: &[MemberKey]) -> Vec<MemberKey> {
+-        let mut now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+-        if let Err(i) = now.binary_search(&self.me)
+-            && old.contains(&self.me)
+-            && self.only_the_last_game_ended()
+-        {
+-            now.insert(i, self.me);
+-        }
+-        now
+-    }
+-
+-    /// Whether this player's membership in the fold ended before this game was let in, and what let it in isn't here yet. Once it is, the
+-    /// fold says all of it, also that it was void.
+-    fn only_the_last_game_ended(&self) -> bool {
+-        let lets_in = |op: &pe_seams::GovOp| matches!(op, pe_seams::GovOp::Admit { key, .. } | pe_seams::GovOp::Return { key, .. } if *key == self.me);
+-        self.fold.base() < self.came_in
+-            && !self.fold.is_member_at(&self.me, self.came_in)
+-            && !self.fold.ops().any(|(p, op)| p.0 == self.came_in && lets_in(op))
+-    }
+-
+     /// The `RoleChanged` events for the members that were in `old` too, and what they hold is kept as told.
+     fn report_roles(&mut self, old: &[MemberKey]) {
+         let now = roles_held(self.fold.gov_at(Frame(u64::MAX)));
+diff --git a/crates/pe-agree/src/node/gaps.rs b/crates/pe-agree/src/node/gaps.rs
+index a78bfec223fea59e86c747632786aa5f14bb2dfd..fa2df15802e467d552b56e51d956bd77c118ead0 100644
+--- a/crates/pe-agree/src/node/gaps.rs
++++ b/crates/pe-agree/src/node/gaps.rs
+@@ -285,7 +285,7 @@ impl Node {
+     /// state it had, which was a later one: that gap never closed, and nothing was stated any more. Not of somebody this member was apart from ([`super::holding`]), nor from where its author had no say any more
+     /// ([`Node::had_a_say`]): that settled without them.
+     ///
+-    /// Once what had settled has to settle again, what is kept from there on goes in after all ([`Self::fill_again`]).
++    /// **Open:** what is kept so doesn't get in any more, not even sent by its author once what had settled has to settle again: it is here already.
+     pub(super) fn fill(&mut self, key: ChainKey, id: EntryRef, from: PeerId) -> bool {
+         let Some(e) = self.log.get(&key, &id).cloned() else { return false };
+         let seq = e.entry.seq;
+@@ -310,11 +310,6 @@ impl Node {
+             });
+             (k.acts, k.settled) = (k.acts + 1, settled);
+             k.stamped = [k.stamped[0].min(stamp), k.stamped[1].max(stamp)];
+-            // What is older than all that is kept here is never stepped again.
+-            self.kept_at = self.kept_at.split_off(&self.kept_from);
+-            if stamp >= self.kept_from {
+-                self.kept_at.entry(stamp).or_default().push((key, id, from));
+-            }
+             return true;
+         }
+         let early = skip.high.is_some_and(|h| stamp < h);
+@@ -360,15 +355,6 @@ impl Node {
+         true
+     }
+ 
+-    /// What had settled was set back. What was kept since then because it had settled goes in now: nobody sends it once more, since it is here, and those who have it in state
+-    /// something else.
+-    pub(super) fn fill_again(&mut self) {
+-        let from = self.parts_settled().unwrap_or_default();
+-        for (key, id, by) in self.kept_at.split_off(&from).into_values().flatten() {
+-            self.fill(key, id, by);
+-        }
+-    }
+-
+     /// Whether `id`, just stored at `seq`, shows by itself that its author signed two entries for one place: beside a skip
+     /// the entry before both isn't here, by which a fork is known otherwise. Told once, and the two that prove it go to the
+     /// others.
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 96ff1e3e2221414e9ec4a1ac392632cba1240f6c..dca0b6bfa51aae043e3396cecb1a707d74c8f13e 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -189,11 +189,10 @@ impl Node {
+         }
+     }
+ 
+-    /// Somebody came back whose actions change what was settled from `from` on. What was kept without effect since it had settled goes in.
++    /// Somebody came back whose actions change what was settled from `from` on.
+     pub fn reopen_from(&mut self, from: Frame) {
+         if let Some(s) = &mut self.stating {
+             s.statements.reopen(from);
+-            self.fill_again();
+         }
+     }
+ 
+@@ -207,12 +206,12 @@ impl Node {
+         }
+     }
+ 
+-    /// Whether `who` had a say in what settled at `frame`: not after their gap began, nor from the last frame on at which their statement fitted if the others go on without them (an action of that frame is in no state they stated). How
++    /// Whether `who` had a say in what settled at `frame`: not after their gap began, nor after the last frame at which their statement fitted if the others go on without them. How
+     /// long they haven't been heard says nothing: after a tick of some seconds that is everybody (@chunks-reviewer). Never this member's own earlier game: what that did is taken in
+     /// whenever it comes.
+     pub(super) fn had_a_say(&self, who: &MemberKey, frame: Frame) -> bool {
+         let Some(s) = self.stating.as_ref().filter(|_| *who != self.me) else { return false };
+-        s.statements.ends().counts(who, frame) && s.silent.get(who).is_none_or(|fits| frame < *fits)
++        s.statements.ends().counts(who, frame) && s.silent.get(who).is_none_or(|fits| frame <= *fits)
+     }
+ 
+     #[cfg(test)]
+diff --git a/crates/pe-agree/src/node_tests/gaps.rs b/crates/pe-agree/src/node_tests/gaps.rs
+index d0d9b9e31a4bf6f82caabf5368f5d21f6f71ceae..667fe5a62d5dcf4435aac733eaf8a0204bc76c1b 100644
+--- a/crates/pe-agree/src/node_tests/gaps.rs
++++ b/crates/pe-agree/src/node_tests/gaps.rs
+@@ -302,9 +302,8 @@ fn what_found_no_room_is_asked_for_again() {
+ 
+ /// (Case 27; @engine-architect, @chunks-reviewer) Member 2 asks member 1 for what member 0 did elsewhere, part of it from before the last settled frame. That part is kept, however
+ /// often it comes and whoever sends it: it isn't served, no frame changes, and its places go on counting as passed over. What is from after that goes in as ever. And so does what
+-/// its author did after they had a say for the last time: that settled without them. Whoever steps these frames again reads the same as was stepped. Red with all of it taken in,
+-/// with somebody who isn't heard for a moment treated as gone, with somebody who is gone treated as anybody, and with the last one kept before one that went in taken for one
+-/// of the path (a re-run would step it, and come out otherwise than what had settled), and with nothing taken in again once settling went back.
++/// its author did after they had a say for the last time: that settled without them. Red with all of it taken in, with somebody who isn't heard for a moment treated as gone, and
++/// with somebody who is gone treated as anybody.
+ #[test]
+ fn what_was_for_others_changes_nothing_once_it_has_settled() {
+     use pe_seams::holding::HoldsBack;
+@@ -337,11 +336,6 @@ fn what_was_for_others_changes_nothing_once_it_has_settled() {
+         assert_eq!(s.nodes[2].take_changed_from(), (!again).then_some(stamps[7]));
+         assert_eq!(served(&s, 2, 0, present(&s)), [1, 7, 8, 9, 13]);
+         assert_eq!(s.nodes[2].voided_on(&key.chain, 2, 9), 4, "the others count as passed over");
+-        let read = pe_seams::ChainRead { chain: key.chain, author: zero, after: 0, holes: Vec::new() };
+-        let read = EntrySource::entries_past_from(&s.nodes[2], &[read], present(&s)).expect("a read from");
+-        let read: Vec<u64> = read.iter().filter(|p| p.0 == zero).map(|p| p.2).collect();
+-        assert_eq!(read, [1, 7, 8, 9, 13], "what a re-run steps");
+-        assert_eq!(s.nodes[2].path_at(&key, 6), pe_seams::PathAt::Unknown);
+     }
+     let kept = pe_seams::statement::Stating::take_kept_aside(&mut s.nodes[2]);
+     assert!(matches!(&kept[..], [k] if (k.author, k.sent_by, k.acts) == (zero, one, 4)), "{kept:?}");
+@@ -362,21 +356,11 @@ fn what_was_for_others_changes_nothing_once_it_has_settled() {
+     run_on(&mut s, 500);
+     assert!(s.nodes[2].has_act(&at(11)));
+     assert_eq!(s.nodes[2].take_changed_from(), None);
+-    // The others go on without them, and what they did last was after that: the state that all had last is from before what is stamped with its frame.
+-    s.nodes[2].others_go_on_without(zero, stamps[12]);
++    // The others go on without them, and what they did last was after that.
++    s.nodes[2].others_go_on_without(zero, stamps[11]);
+     s.nodes[2].fetch_acts(one, at(12), 12);
+     run_on(&mut s, 500);
+     assert_eq!(s.nodes[2].take_changed_from(), Some(stamps[12]));
+-    assert_eq!(served(&s, 2, 0, present(&s)), [1, 7, 8, 9, 10, 12, 13]);
+-
+-    // What had settled has to settle again: what was kept since then goes in, though nobody sends it any more, and what is from before that stays aside.
+-    s.nodes[2].reopen_from(stamps[6]);
+-    let settled = s.nodes[2].parts_settled().unwrap_or_default();
+-    let first = (2..=6).find(|q| stamps[*q] >= settled).expect("the last kept one at least");
+-    assert!(first > 2, "{settled:?}: all of it goes in, so it tests nothing");
+-    assert_eq!(s.nodes[2].take_changed_from(), Some(stamps[first]));
+-    let now: Vec<u64> = [1].into_iter().chain(first as u64..=13).collect();
+-    assert_eq!(served(&s, 2, 0, present(&s)), now);
+ }
+ 
+ /// (@provenance-eng, @engine-architect) Somebody comes in with a world whose giver never got what another player did elsewhere before that: they weren't there. The newcomer asks for all from
+diff --git a/crates/pe-agree/src/node_tests/returns.rs b/crates/pe-agree/src/node_tests/returns.rs
+index c1051d765f369afb589bf55a03430afceafdea3d..398e39bb6ff11cde37099294bfeafaf96e760e63 100644
+--- a/crates/pe-agree/src/node_tests/returns.rs
++++ b/crates/pe-agree/src/node_tests/returns.rs
+@@ -513,8 +513,7 @@ fn a_history_fetched_from_before_the_kick_brings_the_old_game_s_work_back() {
+ 
+ /// (Case 26) Member 1 leaves and is let in again 200 ms later. Its new game gets a world from before the leaving, in which it still
+ /// is who it was. So it has to hear of its own leaving, which only its old chain has: else it goes on with the body it had, never
+-/// says where it is, and nobody has it. The leaving is here before the entry that lets the new game in, and doesn't end that. Red with its
+-/// old chains left alone whatever its base, and with the new game told that it is out.
++/// says where it is, and nobody has it. Red with its old chains left alone whatever its base.
+ #[test]
+ fn whoever_is_back_at_once_hears_of_their_own_leaving() {
+     for by_parts in [false, true] {
+@@ -548,22 +547,7 @@ fn whoever_is_back_at_once_hears_of_their_own_leaving() {
+         s.nodes[1].let_in(at);
+         s.nodes[1].rebase(crate::JoinBase { frame: base, table, heads });
+         s.events[1].clear();
+-        // Whoever let it in is heard late.
+-        let now = s.now / MS;
+-        s.links_down.push((0, 1, now, now + 1_000));
+-        let mut alone = 0;
+-        for _ in 0..200 {
+-            run_on(&mut s, 10);
+-            let node = &s.nodes[1];
+-            alone += u32::from(node.linked_seq(&old) == end && !node.lets_in_for_test(at));
+-            assert!(
+-                Agreement::present(node).contains(&k1),
+-                "by parts {by_parts}: it goes on, at {} ms",
+-                s.now / MS - now
+-            );
+-        }
+-        run_on(&mut s, 3_000);
+-        assert!(alone > 0, "by parts {by_parts}: the leaving came last, and it tests nothing");
++        run_on(&mut s, 5_000);
+         assert_eq!(s.nodes[1].linked_seq(&old), end, "by parts {by_parts}: it has its old chain, with the leave");
+         assert!(!s.submitted[1].is_empty(), "by parts {by_parts}: it plays");
+         let has = |i: usize, f: Frame| -> Vec<EntryRef> {
+@@ -574,27 +558,13 @@ fn whoever_is_back_at_once_hears_of_their_own_leaving() {
+             assert_eq!(has(1, f), has(2, f), "by parts {by_parts}: {f:?}, the new game and member 2");
+         }
+         assert!(has(1, left).contains(&leaving), "by parts {by_parts}");
+-        // What a game takes for its own end, or for another one in its place.
+-        let own = |e: &&AgreeEvent| match e {
+-            AgreeEvent::Left { member, .. }
+-            | AgreeEvent::Kicked { member, .. }
+-            | AgreeEvent::Joined { member, .. }
+-            | AgreeEvent::Returned { member, .. } => *member == k1,
+-            _ => false,
+-        };
+-        let told: Vec<_> = s.events[1].iter().filter(own).collect();
+-        assert!(told.is_empty(), "by parts {by_parts}: nor is it told that it isn't in: {told:?}");
++        let own = |e: &&AgreeEvent| matches!(e, AgreeEvent::Left { member, .. } if *member == k1);
++        assert_eq!(s.events[1].iter().filter(own).count(), 0, "by parts {by_parts}: nor is it told that it isn't in");
+         let present = s.clock.frame_at(HostTime(s.now)).unwrap();
+         for i in 0..3 {
+             assert!(Agreement::present(&s.nodes[i]).contains(&k1), "by parts {by_parts}: member {i} counts it");
+             let h = s.final_frame(i);
+             assert!(h.0 + 60 > present.0, "by parts {by_parts}: member {i}'s h {h:?} at {present:?}, let in at {at:?}");
+         }
+-        // A removal of the new game ends that like any other.
+-        let kick = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Admin }.encode());
+-        run_on(&mut s, 1_000);
+-        let told: Vec<_> = s.events[1].iter().filter(own).cloned().collect();
+-        let kicked = AgreeEvent::Kicked { member: k1, at: kick, undone: false, reason: RemoveReason::Admin };
+-        assert_eq!(told, vec![kicked], "by parts {by_parts}");
+     }
+ }
+diff --git a/crates/pe-app/src/leap.rs b/crates/pe-app/src/leap.rs
+index 134c01c9ae7c3c10dcd6cd4a43e6c9bd36b90e1f..0a103bd4739024c8e0d78e46a3de90fb776c4c97 100644
+--- a/crates/pe-app/src/leap.rs
++++ b/crates/pe-app/src/leap.rs
+@@ -317,11 +317,6 @@ impl Leap {
+                 _ => Do::Wait,
+             };
+         }
+-        // Their word that their part ends didn't count, as so soon after they came or went on: it is said again until it does. Else nobody ever learned
+-        // how far their part goes, and all would wait for it (case 27).
+-        if self.ends.is_some_and(|(_, at)| !s.ended && s.last.is_none() && s.frame.0 > at.0 + u64::from(hz) / 2) {
+-            self.ends = None;
+-        }
+         if let Phase::Staying(since) = self.phase {
+             if s.whole || !s.linked || now >= since.plus(WHOLE) {
+                 self.phase = Phase::Over { said: None, stays: true };
+@@ -468,28 +463,6 @@ mod tests {
+         assert!(l.starting().is_some() && !l.is_held());
+     }
+ 
+-    /// Their word that their part ends doesn't count, since they have only just come. They say it again until it does, and then no more. Red with it
+-    /// said once for each statement: they make none any more.
+-    #[test]
+-    fn that_their_part_ends_is_said_until_it_counts() {
+-        let mut l = Leap::lost(Frame(900), false, BTreeSet::from([MemberKey([1; 32])]));
+-        let mut s = Seen { number: 7, linked: true, frame: Frame(900), ..Seen::default() };
+-        let mut said = Vec::new();
+-        for f in 900..1_200 {
+-            s.frame = Frame(f);
+-            // It counts from the third one on.
+-            s.ended = said.len() > 2 && s.frame > said[2];
+-            assert_eq!(l.next(&s, 60, at((f - 900) as f64 / 60.0)), Do::Wait, "frame {f}");
+-            if let Some(what) = l.to_sign(&s) {
+-                assert_eq!(what, Sign::Ends(7));
+-                // An action is stamped a little ahead.
+-                l.signed(what, Frame(f + 6));
+-                said.push(Frame(f + 6));
+-            }
+-        }
+-        assert_eq!(said, [906, 943, 980].map(Frame));
+-    }
+-
+     /// Fetching, with their end said as statement 7 and known as frame 600.
+     fn fetching() -> (Leap, Seen) {
+         let mut l = Leap::new(Frame(900), false, false);
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 4785d6a2d5ec6383ab4d312f022ef185bd257a2c..a114e69c3e688e95c557772417a6f482448e4bf5 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -362,6 +362,9 @@ fn put_worked<W: WorldModel<Saved = World> + Clone>(
+     // The largest cells are here in any world, so no map can say that one of them is on its way. Where the others have it right it stays as it is,
+     // a guess, until they have said how it is there: so it is asked for, and nothing of it is stated until then.
+     let from = w.here().all_from();
++    if from.is_some_and(|from| fetch.iter().any(|c| c.level >= from)) {
++        return Err(Failed::Refused);
++    }
+     let (large, fetch): (BTreeSet<CellKey>, BTreeSet<CellKey>) =
+         fetch.iter().partition(|c| from.is_some_and(|from| c.level >= from));
+     let fetch = &fetch;
+diff --git a/crates/pe-replica/src/replica/starting.rs b/crates/pe-replica/src/replica/starting.rs
+index 306dc98b4f107c520d0508d99d99a8b3a4966f60..9387a372d025efc782af6922c32eda2b8acd3959 100644
+--- a/crates/pe-replica/src/replica/starting.rs
++++ b/crates/pe-replica/src/replica/starting.rs
+@@ -177,15 +177,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// whoever starts has no state from before it, so whatever came later than that could go in nowhere (@engine-architect). But one [`WHOLE_WITHIN`] old may go in any case
+     /// (@chunks-reviewer): whoever only joins holds the horizon at their admission until they have a world, and would wait for themselves, and nobody could join while somebody is
+     /// silent. Whoever names a frame has it from somebody who chose it so, and wants this machine's word on it.
+-    ///
+-    /// Nor one that an end changes which its state doesn't name yet: whoever starts could step it only from their start on, and would go over to
+-    /// another world at once (case 27: a player who left and was back a second later).
+     fn start_at(&self, at: Frame) -> Result<Frame, Says> {
+         let old = self.rate.frames(WHOLE_WITHIN);
+-        let stays = |f: &Frame| self.is_before_every_new_end(*f);
+         let may = |f: &Frame| {
+-            at > Frame(0)
+-                || (self.horizon.is_none_or(|h| *f <= h) || f.0.saturating_add(old) <= self.frame.0) && stays(f)
++            at > Frame(0) || self.horizon.is_none_or(|h| *f <= h) || f.0.saturating_add(old) <= self.frame.0
+         };
+         let mut whole = self.given_frames().filter(may).peekable();
+         let newest = whole.peek().copied();
+@@ -200,16 +195,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         })
+     }
+ 
+-    /// Whether no end that the state kept of `f` doesn't name lies before it. Of one that isn't known yet: whether that had settled, for no end is
+-    /// ever put before what anybody has settled.
+-    fn is_before_every_new_end(&self, f: Frame) -> bool {
+-        let Some(now) = self.world.part_world() else { return true };
+-        let then = self.state_of(f).map(|(w, _)| w.ends()).unwrap_or_default();
+-        let is_new = |who: &MemberKey, begun: Frame| then.end(who, begun).is_none();
+-        (!now.waits_for_an_end() || self.open_since.is_some_and(|settled| f <= settled))
+-            && now.ends().iter().all(|(who, gap)| f <= gap.last || !is_new(&who, gap.begun))
+-    }
+-
+     /// [`Walks::give_all`](pe_seams::presence::walking::Walks::give_all). What came in as of that very frame since it was stated isn't in its state: that is old too, and
+     /// no reason to give nothing, or whoever walks could hardly ever give anybody a start.
+     pub(super) fn begin_all(
+diff --git a/crates/pe-replica/tests/walking.rs b/crates/pe-replica/tests/walking.rs
+index 1e2273f558a8f45369942a2a71d96c0acac28c98..19758e0850564f23bb44fe5e11eff1462e307884 100644
+--- a/crates/pe-replica/tests/walking.rs
++++ b/crates/pe-replica/tests/walking.rs
+@@ -106,8 +106,6 @@ struct Source {
+     /// What came from before the world's start, told apart from the rest as pe-agree does.
+     before: Option<Frame>,
+     horizon: Option<Frame>,
+-    /// From where on the replica may still step again.
+-    needed: Frame,
+ }
+ 
+ impl Source {
+@@ -133,9 +131,6 @@ impl EntrySource for Source {
+     fn take_changed_before(&mut self) -> Option<Frame> {
+         self.before.take()
+     }
+-    fn keep_from(&mut self, frame: Frame) {
+-        self.needed = frame;
+-    }
+     fn horizon(&self) -> Option<Frame> {
+         self.horizon
+     }
+@@ -1987,109 +1982,20 @@ fn somebody_starts_with_the_whole_domain() {
+     assert_eq!((now.followups, new.r.lacks_from_before()), (status.followups, false), "{now:?}");
+ }
+ 
+-/// (Case 27, @engine-architect) The walker leaves and is let in again at once. Whoever gives them the start may not know yet how far their part went, or knows it only since after
+-/// the state that is given: the end lies further back, and all from there on is stepped again. So the start is one that no such end lies before, and the walker steps it like
+-/// anybody, also if it lies at the very frame of the start. Once a state names the end, the newest one is given again. Red with the newest one given: the end can't be stepped any
+-/// more there, and counts as lost.
+-#[test]
+-fn whoever_is_back_at_once_starts_from_before_their_own_end() {
+-    const SETTLED: u64 = 132;
+-    for (fits, known) in [(140, false), (SETTLED, false), (140, true), (SETTLED, true)] {
+-        let what = format!("ends at {fits}, known {known}");
+-        let mut two = Two::new();
+-        two.giver.r.hold_everything();
+-        let (me, giver) = (two.keys.key(WALKER), two.keys.key(GIVER));
+-        (1..=159).for_each(|f| two.to(f));
+-        let protocol = |b: &mut EntryBuilder, f: u64, bytes: Bytes| b.next(Class::Protocol, Frame(f), bytes);
+-        let leaves = protocol(&mut two.b[WALKER], 160, Bytes::from_static(pe_seams::LEAVE));
+-        two.add(leaves);
+-        let let_in = protocol(&mut two.b[GIVER], 170, pe_seams::Admit::new(me, pe_seams::ROLE_ADMIN).encode());
+-        two.add(let_in);
+-        let settles = |m: &mut Machine| pe_seams::Replica::states_as(&mut m.r, giver, EVERY, Some(Frame(SETTLED)));
+-        settles(&mut two.giver);
+-        (160..=174).for_each(|f| two.giver.to(f));
+-        let gone = pe_world::presence::Gone {
+-            who: me,
+-            began: Frame(160),
+-            fits: Frame(fits),
+-            statement: 1,
+-            settled: Frame(SETTLED),
+-            last: (Frame(3), 1, pe_seams::EntryRef(pe_seams::Hash([1; 32]))),
+-            reckons_with: Vec::new(),
+-            silent: Vec::new(),
+-            word: Default::default(),
+-            late: None,
+-        };
+-        let said = two.b[GIVER].next(Class::Input, Frame(175), Bytes::from(Input::Gone(gone).encode()));
+-        two.add(said);
+-        if known {
+-            (175..=180).for_each(|f| two.giver.to(f));
+-        }
+-        let ends = two.giver.world().ends();
+-        assert_eq!(ends.end(&me, Frame(160)), known.then_some(Frame(fits)), "{what}");
+-        let ask = [CellAsk::ALL];
+-        let near = zone(1, 2);
+-        let give = |two: &mut Two| {
+-            let no = |_: &CellKey, _: Frame| false;
+-            let old = MayBeOld { cell: &no, cube: &no, before: Frame(0), floor: ORDINARY, cut: &|_, _| () };
+-            let wanted = Wanted {
+-                asker: me,
+-                at: Frame(0),
+-                cells: &ask,
+-                zone: &near,
+-                guessed: &[],
+-                only_hashes: false,
+-                alone: true,
+-                most: 0,
+-            };
+-            let own = (giver, Frame(120));
+-            two.giver.walks().give_all(&wanted, old, own, Default::default()).unwrap_or_else(|no| panic!("{no:?}"))()
+-        };
+-        let gave = give(&mut two);
+-        assert!(gave.at.0 > 0 && gave.at.0 <= if known { fits } else { SETTLED }, "{what}: {:?}", gave.at);
+-
+-        let mut empty = World::new(0, BlobStore::default());
+-        empty.go_by_cell(two.giver.world().goes_by_cell());
+-        let line = two.giver.world().line();
+-        let mut new = Machine::new(empty, me);
+-        let cells = [(CellAsk::ALL, gave.says[0])];
+-        let came = Came { at: gave.at, cells: &cells, zone: &near, rest: gave.rest, bytes: &gave.bytes };
+-        new.r.start_in_part(&came, (line, gave.set), &mut new.source).expect("as it is");
+-        pe_seams::Replica::states_as(&mut new.r, me, EVERY, Some(gave.at));
+-        new.source.entries = two.giver.source.entries.clone();
+-        let from = two.giver.r.frame().0 + 1;
+-        (gave.at.0 + 1..from).for_each(|f| new.to(f));
+-        for f in from..=260 {
+-            two.giver.to(f);
+-            new.to(f);
+-        }
+-        assert!(!new.r.lacks_from_before(), "{what}: {:?}", new.r.rerun_status());
+-        for m in [&two.giver, &new] {
+-            assert_eq!(m.world().ends().end(&me, Frame(160)), Some(Frame(fits)), "{what}");
+-        }
+-        assert_eq!(new.world().common_hash(), two.giver.world().common_hash(), "{what}");
+-        // By now the states name it.
+-        settles(&mut two.giver);
+-        let newest = give(&mut two).at;
+-        assert!(newest > Frame(200), "{what}: {newest:?}");
+-    }
+-}
+-
+ /// (Case 27, @chunks-reviewer) An action comes in from before the oldest state that is left, though it was meant for this machine. It can't be stepped any more, and that is said: it is lost
+ /// from there on, and whoever plays here gets their places anew. Red with it counted as a fault and passed over: then its place is a gap in all that follows, nothing is stated ever
+ /// again, and nobody knows why.
+ #[test]
+ fn an_action_from_before_the_oldest_state_is_lost_and_that_is_said() {
+-    const LAST: u64 = 1_500;
+     let mut two = Two::new();
+     two.giver.r.hold_everything();
+     let me = two.keys.key(GIVER);
+-    for f in 1..=LAST {
++    for f in 1..=900 {
+         pe_seams::Replica::states_as(&mut two.giver.r, me, EVERY, f.checked_sub(40).map(Frame));
+         two.giver.to(f);
+     }
+-    let oldest = two.giver.source.needed;
+-    assert!(oldest > Frame(120) && two.giver.r.parts_held().last().is_some_and(|(f, _)| f.0 > LAST - 40), "{oldest:?}");
++    let oldest = two.giver.r.derived_states().first().copied().expect("a state is kept");
++    assert!(oldest > Frame(120) && two.giver.r.parts_held().last().is_some_and(|(f, _)| f.0 > 860), "{oldest:?}");
+     let place = pos(middle(6), 0.25, 16.0).cell(ORDINARY).expect("a place");
+     let number = stand(6).number(&place).expect("beside them");
+     let mut late = EntryBuilder::restarted(&two.keys, WALKER, 1);
+@@ -2097,7 +2003,7 @@ fn an_action_from_before_the_oldest_state_is_lost_and_that_is_said() {
+     let e = late.next_at(Class::Input, Frame(100), Bytes::from_static(b"late"), named);
+     two.giver.source.add(late.sign(e));
+     let faults = two.giver.r.faults();
+-    two.giver.r.advance(Frame(LAST), &mut two.giver.source);
++    two.giver.r.advance(Frame(900), &mut two.giver.source);
+     assert_eq!((two.giver.r.rerun_status().lost, two.giver.r.faults()), (Some(Frame(100)), faults));
+ }
+ 
+diff --git a/crates/pe-world/src/presence.rs b/crates/pe-world/src/presence.rs
+index 1731aaaab6a579832eba0701e1d0e9021b09fe2d..9fca28d707f61910277ef1f54923b31aa9343e28 100644
+--- a/crates/pe-world/src/presence.rs
++++ b/crates/pe-world/src/presence.rs
+@@ -1255,12 +1255,6 @@ impl World {
+         self.present.ends()
+     }
+ 
+-    /// Whether an end isn't known yet, of somebody who was taken out or who let go of their own part: once it is, whatever was stepped since anybody
+-    /// had settled last may be another.
+-    pub fn waits_for_an_end(&self) -> bool {
+-        self.present.left.values().any(|l| l.known.is_none() && !l.others.is_empty())
+-    }
+-
+     /// From here on no time runs because of `who`, who is gone. It isn't the work of one entry: which frame that is follows
+     /// from what everybody says ([`Self::ends`]), so whoever works out these frames says so at the first of them.
+     pub fn end_presence(&mut self, who: MemberKey) {
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index 73969c22fc01a1c8ebcf672360046e5230ce7dbf..a77874073ea8da001eca4aac6384e0531ba70aa8 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -83,9 +83,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
+     settled, and the world was stepped again from the oldest state there was, which was a later one: the gap never closed, and that member stated
+     nothing any more (case 27, all rounds). Not so with what somebody did apart from this member (4c), nor with what they did after the last
+     frame in which they had a say (`Node::had_a_say`): that settled without them. How long somebody hasn't been heard says nothing: after a tick of
+-    some seconds that is everybody. Once what had settled has to settle again, what is kept from there on goes in (`Node::fill_again`): nobody sends it
+-    a second time, and those who have it in state something else. Until then no re-run steps it either: its place isn't on the path
+-    (`Node::on_path`). An entry that was meant for this member and comes from before the oldest state is *lost*
++    some seconds that is everybody. **Open:** what is kept so doesn't get in any more, not even sent by its author once what had settled has to settle
++    again. An entry that was meant for this member and comes from before the oldest state is *lost*
+     (replica.md): this member says so, and gets its places anew.
+   - *What a newcomer gets from before their admission* can be minutes of it: whoever gave them the start had known somebody far away only up to
+     long before (case 27: 7,800 actions, 23 s, and nothing is stated until all are here). So it is asked for without the wait for what may be on its
