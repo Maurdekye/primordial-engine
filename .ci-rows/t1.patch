@@ -1,0 +1,24 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index a780c7111de65e56eb53d84953308a9391c852f2..fa113c6fed7ac172927f26fef5a3431d7de16c6c 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -25751,6 +25751,19 @@ pub(crate) mod tests {
+                 if f % (10 * hz) == 5 * hz {
+                     file.save(&sims[0].to_save().expect("a state"));
+                 }
++                if f > 85 * hz && f.is_multiple_of(hz) {
++                    let of = |s: &Sim| {
++                        let at = |n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0[0]);
++                        let head = s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
++                        let all = s.world().and_then(|w| w.ranges());
++                        let ranges = all.map(|a| a.ranges().map(|(m, r)| (m.0[0], r.is_everywhere())).collect::<Vec<_>>());
++                        (head, [-18, -17, -16, -15].map(at), ranges)
++                    };
++                    eprintln!("TRACE {} at {f}: {:?}, {:?}, {:?}", found as u8, of(&sims[0]), of(&sims[1]).1, sims[0].rounds.counts());
++                    if f.is_multiple_of(5 * hz) {
++                        eprintln!("TRACE {} at {f}: {:?}", found as u8, sims[0].walk_counts());
++                    }
++                }
+                 // The file's thread takes real time.
+                 if f.is_multiple_of(hz / 2) {
+                     std::thread::sleep(Duration::from_millis(10));

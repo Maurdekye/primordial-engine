@@ -1,0 +1,113 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f52d7b8f18dddeb48653a9c8e3ca8038918342b9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-world",
+    "--test",
+    "saved_in_part",
+    "--test",
+    "putting_back",
+    "--test",
+    "folder"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f52d7b8f18dddeb48653a9c8e3ca8038918342b9",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "only_what_is_stored_goes",
+    "what_went_comes_from_the_file",
+    "whoever_jumps_just_after"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f52d7b8f18dddeb48653a9c8e3ca8038918342b9",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "what_a_player_left_behind",
+    "what_a_guest_left_stands",
+    "what_a_friend_does_far_away",
+    "what_cant_be_read_is_put_aside",
+    "a_place_is_stored_by_somebody",
+    "whoever_stores_asks_once_more",
+    "whoever_kept_an_old_copy",
+    "whoever_joins_has_what_was_moved"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "f52d7b8f18dddeb48653a9c8e3ca8038918342b9",
+   "args": [
+    "test",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "home::",
+    "put_back::",
+    "storing"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "b3d48a4895dff99f5114c4795ef7ecdd36bb7cf6",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--nocapture",
+    "--test-threads=2",
+    "a_file_that_cant_be_read_for_a_moment",
+    "whoever_kept_an_old_copy"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
