@@ -1147,10 +1147,13 @@ impl Worker {
             Ok(_) => (Vec::new(), " (it looks like its collider: its surface is too large)".into()),
             Err(e) => (Vec::new(), format!(" (it looks like its collider: {e})")),
         };
-        let content = match import_content(&name, &c, &surfaces, materials) {
+        let mut content = match import_content(&name, &c, &surfaces, materials) {
             Ok(content) => content,
             Err(e) => return format!("{name}: {e}"),
         };
+        // So that it can be moved whole in a large domain too, if it isn't too large (world-model.md 3.5). Only here: what
+        // is taken out or brought back stays as it was kept, also when somebody had taken it apart.
+        content.make_one(0);
         let line = self.here.insert("Importing", &name, &content, from);
         let note = match c.dropped {
             0 => String::new(),
