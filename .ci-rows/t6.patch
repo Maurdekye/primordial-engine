@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..07fa2316a28f821bab281f8be8c638f59ec29fbb 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -114,7 +114,7 @@ impl Near {
+         match self.far(&thing.cell) {
+             Far::InRange => true,
+             Far::JustPast => self.stays.contains(&t) || self.is_own(t),
+-            Far::Away => self.is_own(t),
++            Far::Away => false,
+         }
+     }
+ 

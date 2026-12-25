@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..804845e495595feea2cbcedcd4afbca49340abc3 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -97,7 +97,7 @@ impl Near {
+         let cells = (0..3).map(|a| c.c[a].abs_diff(at.c[a])).max().unwrap_or(0);
+         match cells.checked_sub(u128::from(self.around)) {
+             None | Some(0) => Far::InRange,
+-            Some(1) => Far::JustPast,
++            Some(1) => Far::Away,
+             Some(_) => Far::Away,
+         }
+     }

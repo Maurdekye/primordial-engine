@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..d895f69b2301f1d386e83e56cb84bf8e1046e680 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -86,7 +86,7 @@ impl Near {
+         let scale = if eye.scale.is_finite() && eye.scale > 0.0 { eye.scale } else { 1.0 };
+         // Past the end of the space they keep the cells they had.
+         let had = was.map(|n| &n.centres);
+-        let centres = Going { at, speed: 0.0, scale }.centres(had).or_else(|| had.cloned())?;
++        let centres = Going { at, speed: 5.0, scale }.centres(had).or_else(|| had.cloned())?;
+         let places = w.places();
+         let own = eye.own.iter().filter_map(|x| places.home(*x)?.thing).collect();
+         Some(Near { places, centres, around, own, stays: BTreeSet::new() })

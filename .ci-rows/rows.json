@@ -1,0 +1,298 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08c16180bd5436447a415eca1293b0597616a445",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08c16180bd5436447a415eca1293b0597616a445",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "cells"
+   ],
+   "patch": null
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "08c16180bd5436447a415eca1293b0597616a445",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--lib",
+    "--test",
+    "telling",
+    "--test",
+    "peworld",
+    "--test",
+    "restore"
+   ],
+   "patch": null
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "83acde9c14ff6f0cb6805b6848607e9d8ae2a8a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "somebody_walks_200_m_away_and_back_and_sees_everything_again"
+   ],
+   "fails": [
+    "somebody_walks_200_m_away_and_back_and_sees_everything_again"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "159cbbaacf31154c24b7ec82f16873e36569ab8e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "somebody_walks_200_m_away_and_back_and_sees_everything_again"
+   ],
+   "fails": [
+    "somebody_walks_200_m_away_and_back_and_sees_everything_again"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "343184bd54915d54e0781e64b739ce4bdea3f990",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "a_small_ball_stays_in_view_beside_somebody_who_runs"
+   ],
+   "fails": [
+    "a_small_ball_stays_in_view_beside_somebody_who_runs"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "356052f581b7ddb2f9493c1e6840883fbb5e8d4e",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "nothing_at_the_edge_comes_and_goes"
+   ],
+   "fails": [
+    "nothing_at_the_edge_comes_and_goes"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f660f7836cec1be954001941a5127006a633a32",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "nothing_at_the_edge_comes_and_goes"
+   ],
+   "fails": [
+    "nothing_at_the_edge_comes_and_goes"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "92e7d84bc4c228e3464a89dfa7e127c111359b3c",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "what_one_holds_is_always_in_the_view"
+   ],
+   "fails": [
+    "what_one_holds_is_always_in_the_view"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2f0f8cd5d19588c279c8119f88b0c144b038c5a5",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "what_one_holds_is_always_in_the_view"
+   ],
+   "fails": [
+    "what_one_holds_is_always_in_the_view"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c18168764447ed940cbbb6e178970332e579a37a",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "what_is_made_or_deleted_did_not_come_with_its_place"
+   ],
+   "fails": [
+    "what_is_made_or_deleted_did_not_come_with_its_place"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3979dfacea3e0d81cb6fe36012ae8a985d2fc863",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "a_place_comes_into_the_view_and_leaves_it_in_portions"
+   ],
+   "fails": [
+    "a_place_comes_into_the_view_and_leaves_it_in_portions"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3d6d9b1d984c560b164ff73d089f09fa4fd2afaf",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "what_is_deleted_while_it_waits_to_go_is_gone_at_once"
+   ],
+   "fails": [
+    "what_is_deleted_while_it_waits_to_go_is_gone_at_once"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5c100352a0cf7a8b75ea709ad546686c8e587c59",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "much_that_moves_costs_no_more_in_a_large_domain"
+   ],
+   "fails": [
+    "much_that_moves_costs_no_more_in_a_large_domain"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "81fb9e7e6fbc4f63b123b97fee5b41a1b08a8326",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "a_far_player_s_head_is_left_out"
+   ],
+   "fails": [
+    "a_far_player_s_head_is_left_out"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1195c6734dae767a20317281938891cd80bf49e8",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "near_view",
+    "--",
+    "the_view_has_the_cells_of_its_lamps"
+   ],
+   "fails": [
+    "the_view_has_the_cells_of_its_lamps"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}

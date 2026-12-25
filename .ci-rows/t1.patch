@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..1fe918ca1c0e7af3f738bfa8385eabc0d43e0196 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -120,7 +120,7 @@ impl Near {
+ 
+     /// Whether the view has `x`, as far as this goes: what lies in no place is in.
+     fn shows(&self, x: ObjectId) -> bool {
+-        self.places.home(x).and_then(|h| h.thing).is_none_or(|t| self.has(t))
++        self.places.home(x).and_then(|h| h.thing).is_none_or(|_| true)
+     }
+ 
+     /// Whether every cell of the level `l` in the cube `c` is in range.

@@ -1,0 +1,22 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..a621c4c04b7edb13f1cacd2b4d7d6b4b84b9fe05 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -215,7 +215,7 @@ impl Near {
+                 self.stays.remove(&t);
+             }
+             let has = self.has(t);
+-            if has != had && was.places.thing(t).is_some() {
++            if has != had {
+                 out.extend(self.parts(w, t).into_iter().map(|x| (x, has)));
+             }
+         }
+@@ -224,7 +224,7 @@ impl Near {
+             let of = |n: &Near| n.places.home(x).map(|h| h.thing);
+             match (of(was), of(self)) {
+                 (Some(_), Some(_)) if was.shows(x) != self.shows(x) => _ = out.insert(x, self.shows(x)),
+-                _ => _ = out.remove(&x),
++                _ => {}
+             }
+         }
+         out

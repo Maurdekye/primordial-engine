@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 81f3a9ca2a8c64daba1a2cc9164bd35494c8c51c..0bcb51d9ad67ce2b80519e1be8b4648910d97383 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -12633,7 +12633,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+             view.local_rig = rig;
+         }
+         view.heads = players::heads(&rows, self.config.local);
+-        view.heads.retain(|h| h.own || by_place.shows(h.body));
++        view.heads.retain(|h| h.own || !by_place.waits(h.body));
+         view.places = by_place.told();
+         self.by_place = by_place;
+         (view.effects, view.retracted) = self.frame_effects();

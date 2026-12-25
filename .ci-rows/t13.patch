@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..09c9031c1ef6debdb356a2b07e21dae1fc21abb3 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -380,7 +380,7 @@ impl ByPlace {
+         let mut built = built.iter().peekable();
+         for id in ids {
+             let cell = built.next_if(|o| o.id == *id).filter(|o| lit(o)).and_then(|_| near.places.cell(*id));
+-            if self.cells.get(id) != cell.as_ref() {
++            if self.cells.get(id) != cell.as_ref() || cell.is_some() {
+                 let cells = Arc::make_mut(&mut self.cells);
+                 match cell {
+                     Some(c) => _ = cells.insert(*id, c),

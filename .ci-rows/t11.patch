@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/replica.rs b/crates/pe-replica/src/replica.rs
+index 81f3a9ca2a8c64daba1a2cc9164bd35494c8c51c..739a8666b1fd66a3d1ebe2c9a1578889796eb530 100644
+--- a/crates/pe-replica/src/replica.rs
++++ b/crates/pe-replica/src/replica.rs
+@@ -12534,7 +12534,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         let mut again = self.built_again(&mut by_place);
+         let whole = again.is_none();
+-        let all_near = if whole { by_place.all(&self.world) } else { None };
++        let all_near: Option<Vec<ObjectId>> = None;
+         // A few more are looked at in turn, in every build of the game.
+         let (mut looked, mut moving) = (Vec::new(), Vec::new());
+         if let Some((again, changed)) = &mut again {

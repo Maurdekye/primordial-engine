@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..a6e4c91293c6dd1ad2d56192c8ca847b9cae1be6 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -173,7 +173,7 @@ impl Near {
+             levels.iter().take_while(|l| **l <= c.level).any(|&l| {
+                 let inside = |n: &Near| n.whole_in_range(c, l);
+                 let apart = |n: &Near| n.whole_away(c, l);
+-                !(inside(self) && inside(was) || apart(self) && apart(was))
++                (inside(self) && inside(was) || apart(self) && apart(was))
+             })
+         };
+         let now = w.cells_now();

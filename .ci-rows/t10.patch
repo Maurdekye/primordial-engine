@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..4f7cb747a30378980cf2b646b285aa84d11f169a 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -343,7 +343,7 @@ impl ByPlace {
+         }
+         let count = taken.len();
+         // What was deleted as it waited didn't go with its place.
+-        let with_place: Vec<ObjectId> = taken.into_iter().filter(|x| world.place_in_view(*x).is_some()).collect();
++        let with_place: Vec<ObjectId> = taken.into_iter().filter(|_| true).collect();
+         if !with_place.is_empty() {
+             self.lately.push_back((now, with_place));
+             renamed = true;

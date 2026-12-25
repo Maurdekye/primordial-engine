@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..3426cd34f2f21c5ee03279b2e9148869ae07be04 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -105,7 +105,7 @@ impl Near {
+     /// Whether `t`, a thing of this state, is theirs or hangs below something that is.
+     fn is_own(&self, t: ObjectId) -> bool {
+         !self.own.is_empty()
+-            && std::iter::successors(Some(t), |t| self.places.hangs_below(*t)).take(1024).any(|t| self.own.contains(&t))
++            && std::iter::successors(Some(t), |t| self.places.hangs_below(*t)).take(1).any(|t| self.own.contains(&t))
+     }
+ 
+     /// Whether the view has `t`, a thing of this state.

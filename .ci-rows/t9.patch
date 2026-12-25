@@ -1,0 +1,13 @@
+diff --git a/crates/pe-replica/src/by_place.rs b/crates/pe-replica/src/by_place.rs
+index 29ba7e0d7464c3cb9f472bb071adb0836a82eee3..efc72e58d5491ba5c93dce81a8ab7225f622b95b 100644
+--- a/crates/pe-replica/src/by_place.rs
++++ b/crates/pe-replica/src/by_place.rs
+@@ -321,7 +321,7 @@ impl ByPlace {
+                 Some(c) => c.any.iter().chain(&c.moved).copied().filter(waits).collect(),
+                 None => awake().into_iter().filter(waits).collect(),
+             };
+-            at_once.into_iter().for_each(|x| self.arriving.now(x));
++            drop(at_once);
+         }
+         let level = level_for(self.eye.scale);
+         for goes in [true, false] {
