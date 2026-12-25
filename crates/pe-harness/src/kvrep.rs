@@ -171,6 +171,7 @@ impl KvSeamReplica {
             hits_from: None,
             unlisted_corrections: None,
             heads: Vec::new(),
+            places: None,
         }
     }
 
@@ -293,7 +294,8 @@ impl Replica for KvSeamReplica {
 
     fn advance(&mut self, present: Frame, source: &mut dyn EntrySource) -> Advance {
         let mut adv = Advance::default();
-        let changed = source.take_changed_from().map(|f| f.0);
+        let changed =
+            [source.take_changed_from(), source.take_changed_before()].into_iter().flatten().min().map(|f| f.0);
         if let Some(c) = changed
             && c < self.live.frame()
         {
