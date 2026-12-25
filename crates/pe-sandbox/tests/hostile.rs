@@ -449,8 +449,8 @@ fn no_network() {
 }
 
 fn no_processes() {
-    // On Linux the filter stops them; on Windows the job does, and the container alone lets one start, inside itself.
-    refused(&["process"], if cfg!(windows) { &[LIMITS] } else { &[WALLS] });
+    // On Linux the filters stop them; on Windows the job does, and the container alone lets one start, inside itself.
+    refused(&["process"], if cfg!(windows) { &[LIMITS] } else { &[WALLS, LIMITS] });
     #[cfg(target_os = "linux")]
     {
         refused(&["uring"], &[WALLS]);
@@ -503,6 +503,30 @@ fn little_memory() {
     }
     let (said, code) = attempt(&["memory", "256"], nothing(), ALL);
     assert!(said.starts_with("did"), "what it may have: {said} ({code:?})");
+}
+
+/// The start with limits alone, for what needs a graphics driver: files are open to it, memory and processors aren't.
+fn limits_alone() {
+    let run = |a: &[&str]| {
+        end_of(pe_sandbox::start_limited(&me(), &args_of(a), nothing(), &Limits::default()).expect("started"))
+    };
+    let d = folder();
+    for a in [["read", d.join("secret.txt").to_str().unwrap()], ["write", d.join("new.txt").to_str().unwrap()]] {
+        let (said, code) = run(&a);
+        assert!(said.starts_with("did"), "{a:?}: {said} ({code:?})");
+    }
+    let _ = std::fs::remove_dir_all(d);
+    let (said, code) = run(&["threads"]);
+    assert!(said.starts_with("did"), "{said} ({code:?})");
+    for a in [&["memory", "2048"][..], &["process"]] {
+        let (said, code) = run(a);
+        assert!(!said.contains("did"), "{a:?}: {said} ({code:?})");
+    }
+    let n = Limits::default().processors as usize;
+    if cores() > n {
+        let (said, code) = run(&["cores", &n.to_string()]);
+        assert!(!said.contains("did"), "{said} ({code:?})");
+    }
 }
 
 fn it_does_its_work() {
@@ -581,7 +605,7 @@ fn main() {
         return;
     }
     let only: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 10] = [
         ("it_does_its_work", it_does_its_work),
         ("no_files", no_files),
         ("no_network", no_network),
@@ -589,6 +613,7 @@ fn main() {
         ("no_desktop", no_desktop),
         ("little_memory", little_memory),
         ("few_processors", few_processors),
+        ("limits_alone", limits_alone),
         ("it_ends_when_told_and_a_crash_is_seen", it_ends_when_told_and_a_crash_is_seen),
         ("it_ends_with_the_game", it_ends_with_the_game),
     ];
