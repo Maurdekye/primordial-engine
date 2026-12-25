@@ -176,6 +176,7 @@ impl ScriptRunner for Fake {
                         self.templates[name],
                         pos(at[0], at[1], at[2]),
                         [0.0, 0.0, 0.0, 1.0],
+                        |store, n| acts.shapes_fit(store, n, || None),
                         &mut next,
                     );
                     touch.reads_other = true;
@@ -196,7 +197,8 @@ impl ScriptRunner for Fake {
                 }
                 Act::Place { body, feet } => {
                     touch.touched.push(body);
-                    acts.place(store, &[1; 32], body, pos(feet[0], feet[1], feet[2])).expect("the place is taken");
+                    let by = acts.giver(store, body);
+                    acts.place(store, &[1; 32], by, body, pos(feet[0], feet[1], feet[2])).expect("the place is taken");
                     out.report.placed.push(body);
                 }
             }
@@ -272,6 +274,7 @@ fn late_box(b: &mut EntryBuilder, f: u64) -> SignedEntry {
             parent: Target::Existing(spawned),
             index: None,
             size: 1,
+            of: pe_world::edit::copied_mark(&[find(&plane(), n::BOX).expect("Box")]),
         },
         Op::SetRow { id: Target::New(0), row: row(Transform::local([20.0, 0.5, 20.0])) },
     ];
@@ -485,6 +488,7 @@ impl Author {
                 parent: Target::Existing(spawned),
                 index: None,
                 size: 1,
+                of: pe_world::edit::copied_mark(&[template]),
             },
             Op::SetRow { id: Target::New(0), row: row(Transform::local(local)) },
         ];
