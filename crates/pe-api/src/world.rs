@@ -20,8 +20,10 @@ use pe_world::{BlobRef, Value, WorldSnapshot};
 use serde_json::json;
 
 use crate::names::Names;
-use crate::ports::{ObjInfo, Snapshot};
+use crate::part::Part;
+use crate::ports::{Link, LinkOn, ObjInfo, Snapshot};
 use crate::query::{Named, resolve};
+use crate::reach::Reach;
 
 /// The API's text form of a pe-world version: `v:<entry hex>.<op>`.
 pub fn version_text(v: &pe_seams::Version) -> Version {
@@ -130,18 +132,44 @@ pub fn quat_from_euler_deg(e: [f64; 3]) -> [f32; 4] {
     q.map(|c| c as f32)
 }
 
-/// One published pe-world frame as pe-api's `Snapshot`, for one caller (whose head `"me"` names).
+/// One published pe-world frame as pe-api's `Snapshot`, for one caller (whose head `"me"` names). In a part of a world it
+/// shows what that player has of it and nothing else ([`crate::part`]).
 #[derive(Clone)]
 pub struct WorldView {
     snap: Arc<WorldSnapshot>,
     me: Option<ObjectId>,
     names: Arc<Names>,
+    part: Option<Arc<Part>>,
 }
 
 impl WorldView {
+    /// All that this machine has, for its own use.
     pub fn new(snap: Arc<WorldSnapshot>, me: Option<ObjectId>) -> WorldView {
         let names = Arc::new(Names::new(&snap));
-        WorldView { snap, me, names }
+        WorldView { snap, me, names, part: None }
+    }
+
+    /// What `who` has of it, whose head is `me`: every answer to a caller is from this.
+    pub fn of(snap: Arc<WorldSnapshot>, me: Option<ObjectId>, who: MemberId) -> WorldView {
+        let part = Part::of(&snap, Some(who.into())).map(Arc::new);
+        WorldView { part, ..WorldView::new(snap, me) }
+    }
+
+    /// The same, with when each object that isn't here was last.
+    pub(crate) fn knowing(mut self, seen: &Arc<crate::seen::Seen>) -> WorldView {
+        if let Some(p) = self.part.as_mut().and_then(Arc::get_mut) {
+            p.seen = Some(seen.clone());
+        }
+        self
+    }
+
+    /// Whether the caller has `x`, which this machine has.
+    fn shows(&self, x: ObjectId) -> bool {
+        self.part.as_ref().is_none_or(|p| p.shows(x))
+    }
+
+    fn shown(&self, all: impl IntoIterator<Item = pe_core::ObjectId>) -> Vec<ObjectId> {
+        all.into_iter().map(ObjectId::from).filter(|x| self.shows(*x)).collect()
     }
 
     /// Object `id`'s component `c` (by id), as a query shows it; `None` if it has no such row.
@@ -178,6 +206,8 @@ impl WorldView {
         let transform = c == pe_sim::ComponentId::TRANSFORM;
         let desc = self.snap.component_desc(c)?;
         let is_f32 = |name: &str| desc.fields().iter().any(|f| f.name == name && f.kind == pe_sim::FieldKind::F32);
+        let is_shader =
+            |name: &str| desc.fields().iter().any(|f| f.name == name && f.link == Some(pe_sim::LinkType::Shader));
         let is_colour = |name: &str| desc.fields().iter().any(|f| f.name == name && f.color.is_some());
         let mut out = BTreeMap::new();
         for (name, v) in rows {
@@ -196,6 +226,11 @@ impl WorldView {
                         vs.iter().filter_map(|x| if let Value::F(f) = x { Some(*f as f32) } else { None }).collect();
                     crate::colour::decode(&c)
                 }
+                // As `set` takes it.
+                (Value::Hash(h), _) if is_shader(&name) => match h.0 {
+                    a if a == [0; 32] => Json::Null,
+                    a => json!(crate::resolve::asset_text(&a)),
+                },
                 _ => value_json(&v, is_f32(&name)),
             };
             if transform
@@ -251,17 +286,65 @@ impl Snapshot for WorldView {
     fn attached(&self, id: ObjectId) -> Vec<pe_world::script::AssetId> {
         self.names.attached(&self.snap, id.into())
     }
+    fn cell(&self, id: ObjectId) -> Option<String> {
+        self.part.as_ref()?.cell_of(id).map(|c| crate::part::cell_name(&c))
+    }
+    fn copied_with(&self, id: ObjectId, most: usize) -> Vec<ObjectId> {
+        self.snap.copied_with(id.into(), most).into_iter().map(ObjectId::from).collect()
+    }
+    fn links(&self, id: ObjectId) -> Vec<Link> {
+        const LINK: usize = std::mem::size_of::<pe_core::ObjectId>();
+        let (x, store) = (pe_core::ObjectId::from(id), self.snap.store());
+        let mut out = vec![];
+        // Not those of a script's earlier version, whose rows can outlast it: no edit may write them.
+        for desc in store.registry().iter().filter(|d| self.names.visible(d.id())) {
+            let mut fields =
+                desc.fields().iter().zip(0..).filter(|(f, _)| f.kind == pe_sim::FieldKind::ObjectRef).peekable();
+            if fields.peek().is_none() {
+                continue;
+            }
+            let Some(row) = store.get_raw(desc.id(), x) else { continue };
+            for (f, field) in fields {
+                for element in 0..f.count {
+                    let at = f.offset as usize + element as usize * LINK;
+                    let to = row.get(at..at + LINK).and_then(|b| bytemuck::try_pod_read_unaligned(b).ok());
+                    let Some(to) = to.and_then(pe_core::ObjectId::some) else { continue };
+                    if matches!(self.snap.find(to), pe_world::here::Found::Gone { .. } | pe_world::here::Found::Never) {
+                        continue;
+                    }
+                    let on = LinkOn { component: desc.id(), field, element };
+                    out.push(Link { on, to: to.into(), shared: f.link == Some(pe_sim::LinkType::Material) });
+                }
+            }
+        }
+        out
+    }
+    fn is_link(&self, field: &str) -> bool {
+        let Some((component, field)) = field.split_once('.') else { return false };
+        let named = self.names.resolve_all(component).unwrap_or_default();
+        let registry = self.snap.store().registry();
+        named
+            .iter()
+            .filter_map(|c| registry.get(*c))
+            .any(|d| d.fields().iter().any(|f| f.name == field && f.kind == pe_sim::FieldKind::ObjectRef))
+    }
+    fn reach(&self) -> Option<&dyn Reach> {
+        self.part.as_deref().map(|p| p as &dyn Reach)
+    }
+    fn me(&self) -> Option<ObjectId> {
+        self.me
+    }
     fn final_frame(&self) -> Frame {
         self.snap.final_frame().0
     }
     fn roots(&self) -> Vec<ObjectId> {
-        self.snap.roots().into_iter().map(ObjectId::from).collect()
+        self.shown(self.snap.roots())
     }
     fn all(&self) -> Vec<ObjectId> {
-        self.snap.all().iter().copied().map(ObjectId::from).collect()
+        self.shown(self.snap.all())
     }
     fn info(&self, id: ObjectId) -> Option<ObjInfo> {
-        let i = self.snap.info(id.into())?;
+        let i = self.snap.info(id.into()).filter(|_| self.shows(id))?;
         let o = id.into();
         let attached = self.names.attached(&self.snap, o);
         let shown = |c: &pe_sim::ComponentId| self.names.shown_on(&attached, *c);
@@ -282,7 +365,10 @@ impl Snapshot for WorldView {
         self.snap.off(id.into())
     }
     fn children(&self, id: ObjectId) -> Vec<ObjectId> {
-        self.snap.children(id.into()).into_iter().map(ObjectId::from).collect()
+        self.shown(self.snap.children(id.into()))
+    }
+    fn children_mark(&self, id: ObjectId) -> u128 {
+        self.snap.children_mark(id.into())
     }
     fn fields(&self, id: ObjectId, component: &str, frame: &ObjRef) -> Option<BTreeMap<String, Json>> {
         let c = self.component_on(id.into(), component)?;
