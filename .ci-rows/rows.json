@@ -1,0 +1,121 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd3bebbe575995ca91bd5d535efb2c247c3b6c78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::whoever_leaves_while_cut_off_has_what_they_did_saved",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd3bebbe575995ca91bd5d535efb2c247c3b6c78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::whoever_leaves_just_as_the_line_goes_has_what_they_did_saved",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd3bebbe575995ca91bd5d535efb2c247c3b6c78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::two_visitors_who_are_cut_off_together_both_have_what_they_did_saved",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd3bebbe575995ca91bd5d535efb2c247c3b6c78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::whoever_closes_the_game_while_cut_off_has_what_they_did_saved",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "bd3bebbe575995ca91bd5d535efb2c247c3b6c78",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::an_ordinary_leave_saves_no_version",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c3d78d2e146c4c4e819b4fedc5d2d0705878025e",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "sim::tests::whoever_leaves_while_cut_off_has_what_they_did_saved",
+    "--nocapture"
+   ],
+   "fails": [
+    "whoever_leaves_while_cut_off_has_what_they_did_saved"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
