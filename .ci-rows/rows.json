@@ -1,0 +1,48 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "02a85f549543e6dae9cab3f4cc6456e598e30e41",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "02a85f549543e6dae9cab3f4cc6456e598e30e41",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--test",
+    "sessions",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "a_killed_game_comes_back_into_its_session"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
