@@ -5,10 +5,9 @@
 //! - **Its bytes go into this machine's store** in chunks ([`pe_world::file`]), and the object names them; the other
 //!   members fetch them (blobs.md 2a). The file itself is never opened or run by anything but the decoders.
 //! - **What it says about whoever took or made it** (where, when, with what) is taken out first ([`pe_world::private`]). A
-//!   file that may still say it is shared only when the player chooses it a second time, having read so.
+//!   file that may still say it is shared all the same, and its player told so. Nothing asks.
 //! - **What it is** is read from its first bytes, never from its name: a name is whatever its sender typed.
 
-use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -178,53 +177,22 @@ pub fn bring_in(
     Ok((b.finish(), told))
 }
 
-/// What a player reads of a file that may still say where it was made, by its name.
-fn may_tell(name: &str) -> &'static str {
-    match ending(name).as_str() {
-        "mp4" | "m4v" | "mov" | "3gp" | "3g2" | "mkv" | "webm" => {
-            "This video may still contain where and when it was made."
-        }
-        "m4a" | "m4b" | "mka" | "mp3" => "This recording may still contain where and when it was made.",
-        _ => "This photo may still contain where and when it was made.",
-    }
-}
+/// What a player reads after sharing one file, or several, that may still say so.
+pub(crate) const ONE_TELLS: &str = "This file may still say where and when it was made.";
+const SOME_TELL: &str = "Some of these files may still say where and when they were made.";
 
-/// What a player reads of a file of a kind that nobody looks into yet.
-const AS_IT_IS: &str = "This file is shared as it is. It may say who made it, when and where.";
-
-fn ending(name: &str) -> String {
-    name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+/// What a player reads of files that went in, of which this came.
+fn still_tells(went_in: &[Told]) -> Option<&'static str> {
+    // A kind that nobody looks into may say it just as well.
+    let tells = went_in.iter().any(|t| matches!(t, Told::MayTell | Told::Unlooked));
+    tells.then_some(if went_in.len() == 1 { ONE_TELLS } else { SOME_TELL })
 }
 
 /// The file browser's last sink (crate::files): it takes any file no one before it does.
 #[derive(Default)]
 pub struct Bring {
-    /// The files whose player has read [`may_tell`] or [`AS_IT_IS`], by name and length: chosen again, one is shared.
-    warned: BTreeSet<(String, u64)>,
-    /// The endings of files that were shared after [`AS_IT_IS`]: it is said once for each, so eight songs aren't chosen twice.
-    as_they_are: BTreeSet<String>,
-}
-
-impl Bring {
-    /// Whether a file of which this came may be shared now, or why not yet.
-    fn may_go(&mut self, name: &str, len: u64, told: Told) -> Result<(), String> {
-        let says = match told {
-            Told::MayTell => Some(may_tell(name)),
-            Told::Unlooked if !self.as_they_are.contains(&ending(name)) => Some(AS_IT_IS),
-            _ => None,
-        };
-        let this = (name.to_string(), len);
-        // Asked each time: what was read before is for one time only.
-        let read = self.warned.remove(&this);
-        if let Some(says) = says.filter(|_| !read) {
-            self.warned.insert(this);
-            return Err(format!("{says} Choose it again to share it with everyone here."));
-        }
-        if told == Told::Unlooked {
-            self.as_they_are.insert(ending(name));
-        }
-        Ok(())
-    }
+    /// What came of what the files that went in last say about whoever made them.
+    went_in: Vec<Told>,
 }
 
 /// How far apart files brought in together stand around the player, radians.
@@ -238,17 +206,22 @@ impl ImportSink for Bring {
     fn picked(&mut self, files: Vec<Picked>, here: &Here, from: TakeOutPose) -> Vec<Result<String, String>> {
         let store = here.domain().blobs();
         let mut placed = 0;
+        self.went_in.clear();
         files
             .into_iter()
             .map(|mut f| {
                 let from = beside(from, placed);
                 let (made, told) = bring_in(&f.name, f.len, &mut f.file, &store, facing(&from))?;
-                self.may_go(&f.name, f.len, told)?;
                 let line = here.insert(SHARING, &object_name(&f.name), &made, from)?;
                 placed += 1;
+                self.went_in.push(told);
                 Ok(line)
             })
             .collect()
+    }
+
+    fn still_tells(&mut self) -> Option<&'static str> {
+        still_tells(&self.went_in)
     }
 }
 
@@ -660,25 +633,15 @@ mod tests {
         assert!(store.get(&BlobRef::of(cut)).is_none());
     }
 
-    /// A file that may still say where it was made goes when it is chosen a second time, and one after it is asked about too.
+    /// Its player is told of a file that may still say where it was made, and of one that nobody looks into.
     #[test]
-    fn a_file_that_may_still_say_where_waits_for_a_second_choice() {
-        let mut b = Bring::default();
-        let e = b.may_go("sea.tif", 9, Told::MayTell).unwrap_err();
-        assert!(e.starts_with("This photo may still contain where and when it was made."), "{e}");
-        assert!(b.may_go("trip.MOV", 9, Told::MayTell).unwrap_err().starts_with("This video"));
-        assert_eq!(b.may_go("sea.tif", 9, Told::MayTell), Ok(()), "also with another chosen between");
-        assert_eq!(b.may_go("trip.MOV", 9, Told::MayTell), Ok(()));
-        assert!(b.may_go("sea.tif", 9, Told::MayTell).is_err(), "it is asked each time");
-        for told in [Told::Nothing, Told::Cut] {
-            assert_eq!(b.may_go("song.flac", 9, told), Ok(()));
+    fn a_player_is_told_of_files_that_may_still_say_where() {
+        assert_eq!(still_tells(&[]), None);
+        assert_eq!(still_tells(&[Told::Cut, Told::Nothing]), None);
+        for told in [Told::MayTell, Told::Unlooked] {
+            assert_eq!(still_tells(&[told]), Some(ONE_TELLS));
+            assert_eq!(still_tells(&[Told::Cut, told]), Some(SOME_TELL));
         }
-        // A kind that nobody looks into is asked about once.
-        assert!(b.may_go("one.FLAC", 9, Told::Unlooked).unwrap_err().starts_with(AS_IT_IS));
-        assert!(b.may_go("two.flac", 9, Told::Unlooked).is_err(), "no song was shared yet");
-        assert_eq!(b.may_go("two.flac", 9, Told::Unlooked), Ok(()));
-        assert_eq!(b.may_go("three.flac", 9, Told::Unlooked), Ok(()));
-        assert!(b.may_go("photos.zip", 9, Told::Unlooked).is_err());
         let store = BlobStore::default();
         let raw = b"II*\0 and the rest of a camera's raw file";
         let (_, told) = bring_in("sea.dng", raw.len() as u64, &mut &raw[..], &store, 0.0).expect("brought in");

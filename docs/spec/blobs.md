@@ -101,7 +101,7 @@ own file decides, and nothing in the simulation reads either. Everything below h
     players need to join two songs without a gap stay with the title and its like. Three rare lists behind the sound aren't looked
     for: Lyrics3, `TAG+` and an ID3v2 list at the very end.
   - **A picture that can't be followed** isn't taken in. TIFF, JPEG XL, JPEG 2000, Photoshop's and cameras' raw files stay as
-    they are; the player reads that they may still say it, and chooses them a second time to share them.
+    they are; the player reads after sharing one that it may still say it.
   - **Not looked into yet:** FLAC, Ogg, WAV, AVI, WMV, documents, 3D files, archives, and the file's name.
   - **Files from before** stay as they were, in worlds, saves and kept objects: another file would have another hash.
 

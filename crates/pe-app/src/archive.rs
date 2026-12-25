@@ -312,6 +312,9 @@ impl Browser {
                     b.push(Button::new(OBJECTS, "Show its objects"));
                     lines.push("This folder holds a saved domain".into());
                 }
+                if files_shown(*standing) && listing.entries.iter().any(|e| e.kind == EntryKind::File) {
+                    lines.push(EVERYONE.into());
+                }
                 for (i, e) in listing.entries.iter().enumerate().skip(page * PAGE).take(PAGE) {
                     let label = match (e.kind, e.bytes) {
                         (EntryKind::Folder, _) => format!("{}/", e.name),
@@ -378,9 +381,7 @@ impl Browser {
                 }
             }
         }
-        if !self.status.is_empty() {
-            lines.push(self.status.clone());
-        }
+        lines.extend(self.status.lines().map(String::from));
         PanelSpec { left: true, title: Some(title), buttons: b, lines }
     }
 
@@ -493,6 +494,9 @@ impl Browser {
         }
     }
 }
+
+/// What stands below a folder's files. Choosing one asks nothing more.
+const EVERYONE: &str = "Files you choose are shared with everyone here, with their names.";
 
 /// Whether the files of a folder standing so may be shown.
 fn files_shown(standing: Standing) -> bool {
@@ -1193,7 +1197,9 @@ impl Worker {
         let file = self.folders().open(path)?;
         let sink = self.sinks.iter_mut().find(|s| s.takes(&ext)).ok_or("nothing in the game uses it")?;
         let line = sink.picked(vec![file], &self.here, from).pop().unwrap_or(Err("nothing took it".into()))?;
-        Ok(self.queued(line, String::new()))
+        // Below the line, and below the result that takes its place.
+        let below = sink.still_tells().map(|t| format!("\n{t}")).unwrap_or_default();
+        Ok(self.queued(line, below.clone()) + &below)
     }
 }
 
@@ -1427,11 +1433,14 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let mut out = shown(Standing::Outside, false);
         assert_eq!(labels(&out.spec())[4..], ["Allow this folder"]);
         assert!(out.spec().lines.iter().any(|l| l.contains("until you allow it")), "{:?}", out.spec().lines);
+        let says_who = |b: &Browser| b.spec().lines.iter().any(|l| l == EVERYONE);
+        assert!(!says_who(&out) && !says_who(&shown(Standing::Allowed, false)), "no file to choose");
         assert_eq!(out.press(FORGET), None);
         assert_eq!(out.press(ALLOW), Some(Effect::Allow(models.clone())));
         let mut on = shown(Standing::Allowed, true);
         assert_eq!(labels(&on.spec())[4], "Stop allowing this folder");
         assert_eq!(labels(&on.spec()).len(), 8, "with Save an object here, and its two files");
+        assert!(says_who(&on) && says_who(&shown(Standing::Inside, true)));
         assert_eq!(on.press(ALLOW), None);
         assert_eq!(on.press(FORGET), Some(Effect::Forget(models)));
         let _ = std::fs::remove_dir_all(&d);
@@ -1955,6 +1964,48 @@ f 5 6 12 11\nf 6 1 7 12\n";
         );
         let last = b.spec().buttons.last().unwrap().id;
         assert_eq!(b.press(last), Some(Effect::TakeOut(domain, PAGE + 2)));
+    }
+
+    /// Choosing a file shares it, whatever it may still say of whoever made it. If it may, that is said afterwards, also once
+    /// the change is through.
+    #[test]
+    fn a_file_is_shared_at_once_and_what_it_may_still_say_is_told_after() {
+        let _slot = crate::spawn::test_slot::checks_the_slot();
+        let d = scratch("at-once");
+        let me = MemberKey([1; 32]);
+        let s = session(&d, me, 1);
+        let models = std::fs::canonicalize(d.join("models")).unwrap();
+        std::fs::write(models.join("sea.dng"), b"II*\0 and the rest of a camera's raw file").unwrap();
+        std::fs::write(models.join("sea.jpg"), include_bytes!("../../pe-world/testdata/told/photo.jpg")).unwrap();
+        let mut folders = Folders::load(&d.join("data"));
+        folders.allow(&d.join("models")).unwrap();
+        crate::mydomain::put(&s.1);
+        let mut w = Worker {
+            api: s.0.api(),
+            member: me,
+            here: Here::new(s.1.clone(), Arc::default()),
+            folders: Arc::new(Mutex::new(folders)),
+            sinks: vec![Box::new(crate::media::Bring::default())],
+            st: Arc::default(),
+            browser: Browser::new(Vec::new()),
+            parsed: None,
+            follow: None,
+        };
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let from = TakeOutPose { head, floor_y: None };
+        for (name, below) in [("sea.dng", Some(crate::media::ONE_TELLS)), ("sea.jpg", None)] {
+            w.carry_out(Effect::Hand(models.join(name)), from);
+            // Only a change that was queued says this.
+            let lines: Vec<String> =
+                [format!("Sharing with everyone here: {name}…")].into_iter().chain(below.map(String::from)).collect();
+            assert!(w.browser.spec().lines.ends_with(&lines), "{name}: {:?}", w.browser.spec().lines);
+            assert_eq!(w.browser.status.lines().count(), lines.len(), "{name}");
+            assert_eq!(w.follow.as_ref().map(|f| f.2.trim_start()), Some(below.unwrap_or_default()), "{name}");
+        }
+        crate::mydomain::uninstall_if(&s.1);
+        s.0.close();
+        s.2.stop(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Two sessions in one process: the player travels to the other while a file is being brought in. Neither domain gets
