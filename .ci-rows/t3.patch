@@ -1,0 +1,46 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index e0face08635b2a7fc47d257e0200597fa5589b1d..97a2f80a58add415d6e45c73776436cb8fcd2de1 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -24438,6 +24438,10 @@ pub(crate) mod tests {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+             sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            // Past the first minute a quarter of it will do.
++            if f < 60 * hz || f.is_multiple_of(20 * hz) {
++                trace_over(f, sims);
++            }
+         }
+     }
+ 
+@@ -25387,6 +25391,30 @@ pub(crate) mod tests {
+         format!("gaps {} {each:?}", lacks.len())
+     }
+ 
++    /// TRACE, never lands: [`trace_alone`] from second 9 on, and what each has stated last of itself and of the others.
++    fn trace_over(f: u64, sims: &mut [Sim]) {
++        let hz = u64::from(RATE.hz());
++        if f < 9 * hz || !f.is_multiple_of(hz) {
++            return;
++        }
++        let keys: Vec<MemberKey> = sims.iter().filter_map(|s| s.local_member()).collect();
++        for (i, s) in sims.iter_mut().enumerate() {
++            let (at, ends) = (s.replica.frame(), s.replica.ends());
++            let ranges = pe_replica::drive::PartRanges(&*s.replica);
++            let st = s.agree.stating().map(|a| {
++                let newest: Vec<_> = keys.iter().map(|k| a.newest_of(k).map(|f| f.0)).collect();
++                (a.settled().map(|f| f.0), a.complete().map(|f| f.0), newest, a.held_up_by(at, &ranges), a.unlike(at))
++            });
++            let ends: Vec<_> = keys.iter().map(|k| ends.of(k).to_vec()).collect();
++            let parted: Vec<_> = keys.iter().map(|k| s.replica.part_ended_at(k).map(|f| f.0)).collect();
++            let (leap, lacks) = (format!("{:.300}", format!("{:?}", s.leap)), s.replica.lacks_from_before());
++            eprintln!("TRACE {f} [{i}] over: {st:?} ends {ends:?} parted {parted:?} lacks {lacks} leap {leap}");
++            if f.is_multiple_of(2 * hz) {
++                eprintln!("TRACE {f} [{i}] at {}: {}", at.0, s.replica.trace_state());
++            }
++        }
++    }
++
+     /// TRACE, never lands: [`trace_hand`], and what is still to be stepped again.
+     fn trace_alone(f: u64, sims: &mut [Sim], x: ObjectId) {
+         if f < 40 * u64::from(RATE.hz()) {
