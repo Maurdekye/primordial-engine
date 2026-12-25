@@ -1143,10 +1143,21 @@ fn a_rebase_to_an_earlier_frame_never_takes_the_next_stamp_frame_below_an_announ
 /// n = 2: member 1 leaves, its process ends, and member 0 admits its key again. Returns the sim 1.5 s after that
 /// `Admit`, with node 0's events since, and the `Admit`'s stamp.
 fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
-    let mut s = Sim::new(2, seed);
+    let (s, _, at) = leaves_and_is_admitted_again(Sim::new(2, seed), seed, |_| {});
+    (s, at)
+}
+
+/// The same in `s`, after `before`. With the stamp of the leave, too.
+pub(super) fn leaves_and_is_admitted_again(
+    mut s: Sim,
+    seed: u64,
+    before: impl FnOnce(&mut Sim),
+) -> (Sim, Frame, Frame) {
     s.run(2_000);
+    before(&mut s);
     let k1 = s.keys.key(1);
     let _ = leave(&mut s, 1);
+    let left = *s.submitted_at[1].last().expect("the leave");
     let t = s.now / MS;
     s.run(t + 1_500);
     let gone = s.events[0].iter().any(|e| matches!(e, AgreeEvent::Left { member, undone: false, .. } if *member == k1));
@@ -1161,7 +1172,7 @@ fn left_and_admitted_again(seed: u64) -> (Sim, Frame) {
     s.run(t + 1_500);
     let table = Agreement::present_table(&s.nodes[0]);
     assert!(table.contains(&k1), "seed {seed}: key 1 is a member again");
-    (s, at)
+    (s, left, at)
 }
 
 /// Member 1's key in a new process: a fresh node from an image half a second back, whose heads are `held`'s chains as a
