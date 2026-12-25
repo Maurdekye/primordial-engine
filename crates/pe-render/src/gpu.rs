@@ -81,6 +81,40 @@ pub enum AdapterChoice {
     Any,
 }
 
+/// A graphics card as another process finds the same one again: the backend, and its maker's number and its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Card {
+    pub backend: wgpu::Backend,
+    pub vendor: u32,
+    pub device: u32,
+}
+
+impl Card {
+    pub fn of(i: &wgpu::AdapterInfo) -> Card {
+        Card { backend: i.backend, vendor: i.vendor, device: i.device }
+    }
+}
+
+/// `vulkan:10de:2208`.
+impl fmt::Display for Card {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{:04x}:{:04x}", self.backend.to_str(), self.vendor, self.device)
+    }
+}
+
+impl std::str::FromStr for Card {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Card, ()> {
+        let mut parts = s.split(':');
+        let name = parts.next().ok_or(())?;
+        let backend = wgpu::Backend::ALL.into_iter().find(|b| b.to_str() == name).ok_or(())?;
+        let mut number = || u32::from_str_radix(parts.next()?, 16).ok();
+        let (vendor, device) = (number().ok_or(())?, number().ok_or(())?);
+        if parts.next().is_none() { Ok(Card { backend, vendor, device }) } else { Err(()) }
+    }
+}
+
 /// The features pe-render asks for, of those the adapter offers: timestamp queries for the frame's GPU time
 /// (render.md 10), and multiview with multisampled array textures for one-pass stereo (render.md 5). pe-xr opens its
 /// device through the runtime with exactly these.
@@ -88,13 +122,19 @@ pub fn wanted_features(offered: wgpu::Features) -> wgpu::Features {
     offered & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::MULTIVIEW | wgpu::Features::MULTISAMPLE_ARRAY)
 }
 
-/// The limits pe-render asks for: wgpu's defaults (never an adapter's full limits, see the module header), plus two
-/// multiview views where the adapter has them. The default allows none, so without this every two-view pass is
+/// The most textures a shader reads: the 48 images a player's may have, the shadow map, and a few to spare.
+const MOST_TEXTURES: u32 = 56;
+
+/// The limits pe-render asks for: wgpu's defaults (never an adapter's full limits, see the module header), more textures
+/// for players' shaders where the adapter has them, and two multiview views where it has those. The default allows none, so without this every two-view pass is
 /// refused ("Multiview view count limit violated", seen on the RTX's Vulkan at render/xr 99c0d4f7). pe-xr opens its
 /// device through the runtime with these.
 pub fn wanted_limits(offered: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_multiview_view_count: if offered.max_multiview_view_count >= 2 { 2 } else { 0 },
+        max_sampled_textures_per_shader_stage: offered
+            .max_sampled_textures_per_shader_stage
+            .clamp(wgpu::Limits::default().max_sampled_textures_per_shader_stage, MOST_TEXTURES),
         ..wgpu::Limits::default()
     }
 }
@@ -343,6 +383,19 @@ impl GpuContext {
         Self::on(instance, adapter)
     }
 
+    /// A context with no window on `card`, whatever else this machine has.
+    pub fn on_card(card: Card) -> Result<GpuContext, ContextError> {
+        let backends = wgpu::Backends::from(card.backend);
+        let (instance, adapter) = {
+            let _one_at_a_time = creation_lock();
+            let instance = instance(backends)?;
+            let adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(backends));
+            let same = |a: &wgpu::Adapter| Card::of(&a.get_info()) == card;
+            (instance, adapters.into_iter().find(same).ok_or(ContextError::NoAdapter)?)
+        };
+        Self::on(instance, adapter)
+    }
+
     /// A device on `adapter` with pe-render's own limits.
     pub fn on(instance: wgpu::Instance, adapter: wgpu::Adapter) -> Result<GpuContext, ContextError> {
         // Timestamp queries where the adapter has them: the frame's GPU time feeds the quality ladder (render.md 10).
@@ -380,6 +433,16 @@ fn describe_info(i: &wgpu::AdapterInfo) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_card_comes_back_from_its_text() {
+        let c = Card { backend: wgpu::Backend::Dx12, vendor: 0x1414, device: 0x8c };
+        assert_eq!(c.to_string(), "dx12:1414:008c");
+        assert_eq!(c.to_string().parse(), Ok(c));
+        for no in ["", "dx12", "dx12:1414", "dx12:1414:8c:1", "warp:1414:8c", "dx12:x:8c"] {
+            assert_eq!(no.parse::<Card>(), Err(()), "{no}");
+        }
+    }
+
     /// A backend this build doesn't carry (pe-render never builds Metal) is an error, not wgpu's panic, so a headless
     /// context on a platform with no built backend (macOS) fails like one with no adapter and GPU tests skip.
     #[test]
@@ -401,6 +464,16 @@ mod tests {
         assert_eq!(wanted_limits(&rich).max_multiview_view_count, 2);
         assert_eq!(wanted_limits(&wgpu::Limits::default()).max_multiview_view_count, 0);
         assert_eq!(wanted_limits(&rich).max_buffer_size, wgpu::Limits::default().max_buffer_size);
+    }
+
+    /// More textures than wgpu's default of 16, for players' shaders, but no more than there are.
+    #[test]
+    fn the_limits_have_more_textures_only_where_offered() {
+        let of = |n| {
+            let offered = wgpu::Limits { max_sampled_textures_per_shader_stage: n, ..wgpu::Limits::default() };
+            wanted_limits(&offered).max_sampled_textures_per_shader_stage
+        };
+        assert_eq!([16, 40, 1_000_000].map(of), [16, 40, MOST_TEXTURES]);
     }
 
     /// The override takes either backend in any case, an empty value is no override, and anything else is refused.
