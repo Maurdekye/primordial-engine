@@ -1,0 +1,147 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4b231133a515da15681a683d375166dda4d66dce",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--ignored",
+    "--test-threads=1",
+    "sim::tests::what_a_door_beside_many_small_things_sends"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "5aee811f6fccb59650453f5ee2021d90d7f4e30f",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--ignored",
+    "--test-threads=1",
+    "sim::tests::what_a_door_beside_many_small_things_sends"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "pass 3",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "d8f2cf3a18f6992627e63f72b47875d11f65a28a",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_opens_the_same_for_both_for_what_comes_fast_from_outside"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c172e98b77d93ffd141afc93df38690aca3a1423",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_opens_the_same_for_both_for_what_comes_fast_from_outside"
+   ],
+   "fails": [
+    "sim::tests::a_door_opens_the_same_for_both_for_what_comes_fast_from_outside"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "pass 4",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "cd43fe8513efb27b145c0b5f022545f9d2cd7d61",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "near_view"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "pass 5",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "4b231133a515da15681a683d375166dda4d66dce",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "--exact",
+    "--nocapture",
+    "--test-threads=1",
+    "sim::tests::a_door_that_another_door_looks_at_holds_up_nobody"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 6",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "98f3a9695c5a1b63ce0fe54b823d96f2b0440247",
+   "args": [
+    "test",
+    "--release",
+    "--locked",
+    "--no-fail-fast",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "a_script_far_away",
+    "--nocapture"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}
