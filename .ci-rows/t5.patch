@@ -1,0 +1,479 @@
+diff --git a/crates/pe-app/src/home/places.rs b/crates/pe-app/src/home/places.rs
+index 6d6d2e9ac6ae17c24d07bbd6f04e6ff5f7a581a9..ccc0a8dfc9a8bf32b7a1879a70bbf133c17d89a3 100644
+--- a/crates/pe-app/src/home/places.rs
++++ b/crates/pe-app/src/home/places.rs
+@@ -986,6 +986,16 @@ impl Elsewhere for FromFile {
+         self.for_them.retain(|c, _| needed(c));
+     }
+ 
++    fn forget_wanted(&mut self) {
++        self.wanted.clear();
++        self.for_them.clear();
++        if let Some(f) = &mut self.fetches {
++            // What the file still says of them finds nothing to go to.
++            f.under_way.clear();
++            f.again.clear();
++        }
++    }
++
+     fn wanted(&mut self, want: &Lost<'_>) {
+         self.fetch(want, want.step.me);
+     }
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index f6df6db11e8fbfc396b33611d7136c02eb26c476..ffd4690cfd6e21c1a345da79d44c293bca757f76 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -374,8 +374,6 @@ pub struct Returning {
+     leaving: BTreeMap<MemberKey, HostTime>,
+     /// Who has gone over to another world, and from when on they are in it, as of the last look.
+     gone_over: BTreeMap<MemberKey, Frame>,
+-    /// One has just gone in for the first time ([`Returning::take_went_in`]).
+-    went_in: bool,
+     /// When something last came of the return that is being worked on.
+     moved: Option<HostTime>,
+     /// From when on this player is in the others' world, if they went over to it: nothing from before that is kept.
+@@ -702,9 +700,12 @@ impl Returning {
+         self.real.extend(self.offers.say(s.linked, s.now));
+     }
+ 
+-    /// Whether a return went in for the first time since the last call: what others had said since its frame is thrown out, and is to be asked for again.
+-    pub fn take_went_in(&mut self) -> bool {
+-        std::mem::take(&mut self.went_in)
++    /// Whether the world of a return has taken the running one's place since the last [`Self::step`], and whether for the first time: then what others had said since its frame is thrown out too, and is
++    /// to be asked for again. It is to be looked at before anything that came in this tick goes in.
++    pub fn has_gone_in(&self, replica: &mut dyn Replica) -> Option<bool> {
++        let d = self.doing.as_ref()?;
++        let Stage::GoingOn { root: Some(root), .. } = d.stage else { return None };
++        replica.returns()?.is_in(root).filter(|is_in| *is_in).map(|_| !d.job.anew && d.job.without.is_empty())
+     }
+ 
+     /// Each tick, after the walk's.
+@@ -1223,7 +1224,6 @@ impl Returning {
+                         walking.join(&j, &old, once_more(&d.job, s), s, &*replica, &*agree);
+                         walking.large_are_guesses(d.job.fetch.difference(&old).copied(), s.now);
+                         walking.wait(false);
+-                        self.went_in |= !d.job.anew && d.job.without.is_empty();
+                         let all = d.job.ours.iter().chain(&d.job.theirs).filter(|w| w.old.is_none() && w.who != s.me);
+                         // Without an edit nobody says who worked it out, and the statements compare it.
+                         let all = all.filter(|_| d.job.without.is_empty());
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index e2c8e14f5806d0f6cb38a472dca55af26a08ad36..8610bd3628c18c68dc9a1b1c2af490e101f4dfe9 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -3384,6 +3384,16 @@ impl Sim {
+             ended,
+             horizon,
+         };
++        // Before anything that came for the world from before goes into this one.
++        if there.is_none()
++            && let Some(first) = self.returning.has_gone_in(&mut *self.replica)
++        {
++            self.walking.forget_asked(d.d.cells());
++            if first {
++                self.exchange.goes_back(own.words());
++                d.d.exchange().forget_asked();
++            }
++        }
+         self.walking.can_tell(self.exchange.lately(d.d.exchange()));
+         let cells = d.d.cells();
+         self.walking.still_asks(self.driver.still_asks());
+@@ -3520,11 +3530,6 @@ impl Sim {
+             let (replica, agree) = (&mut *self.replica, &mut *self.agree);
+             beat.enter(stall::sim_phase::RETURN);
+             self.returning.step(&now, replica, agree, d.d.apart(), &mut self.walking);
+-            if self.returning.take_went_in()
+-                && let Some(w) = crate::api::snapshot_of(&*self.replica)
+-            {
+-                self.exchange.goes_back(w.words());
+-            }
+             beat.enter(stall::sim_phase::WALK);
+         }
+         let called = self.walking.take_called();
+@@ -26837,6 +26842,98 @@ pub(crate) mod tests {
+         assert!(last.iter().all(|(_, h)| *h == [false; 3]), "gone for everybody in the last minute: {last:?}");
+     }
+ 
++    /// (Case 4, `l4-753d`, @provenance-eng, @engine-architect) The first player deletes a crate while they are cut off from both others. The second one asks the third for that place just before their own
++    /// return goes in, and the third, whose return comes much later, gives it as it is in their world of before, with the crate. That answer waits at the second one's while the return goes in. The
++    /// crate is gone for them from then on all the same. Red with what waits left there: it went in two seconds later, and the crate was back.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
++    fn an_answer_that_waited_while_a_return_went_in_brings_nothing_back() {
++        an_answer_to_a_question_from_before_a_return(true);
++    }
++
++    /// The same, and the answer is still on its way when the return goes in. Red with the questions from before still counting.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
++    fn an_answer_that_comes_after_a_return_to_a_question_from_before_brings_nothing_back() {
++        an_answer_to_a_question_from_before_a_return(false);
++    }
++
++    /// `waits`: the answer is there as the return goes in. Otherwise it takes a second and a half to come.
++    #[track_caller]
++    fn an_answer_to_a_question_from_before_a_return(waits: bool) {
++        use pe_seams::presence::walking::{CellAsk, Zone};
++        use pe_seams::presence::{Centres, ORDINARY};
++        let hz = u64::from(RATE.hz());
++        let (sims, clock, hub) = games_with(&[0.0, 4.0, 400.0], |_| crate::world::with_reruns);
++        let mut sims: Vec<Sim> = sims.into_iter().map(|s| s.with_returns_in_the_tick()).collect();
++        let on = (&clock, &hub);
++        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
++        let who: Vec<MemberKey> = sims.iter().map(|s| s.local_member().expect("a player")).collect();
++        let (from, back) = (10, 50);
++        let dark = [from, back].map(|s| clock.host_time_of(Frame(s * hz)).0);
++        for other in &who[1..] {
++            let mut all = hub.dark.lock().expect("the dark windows");
++            all.extend([((who[0], *other), (dark[0], dark[1])), ((*other, who[0]), (dark[0], dark[1]))]);
++        }
++        let snap = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
++        let gone = crate_at(1);
++        run_games(&mut sims, on, 0, from + 2);
++        does(&mut sims[0], vec![pe_world::edit::Op::Delete { id: pe_world::edit::Target::Existing(gone) }], from + 2);
++        // So that something happens there on the other side too.
++        pushes(&mut sims[1], crate_at(2), (from + 2) * hz);
++        run_games(&mut sims, on, from + 2, back);
++        let has: Vec<bool> = sims.iter().map(|s| snap(s).store().exists(gone)).collect();
++        assert_eq!(has, [false, true, true], "it tests nothing");
++        let cell = snap(&sims[2]).places().cell(gone).expect("its place");
++        // Nobody asks for so little otherwise, so it is known by that.
++        let zone = Zone { centres: Centres::of(pos_of_crate(1), ORDINARY).expect("a place"), cells: 1 };
++        sims[2].returning.odd = Odd { from: Some(Frame((back + 40) * hz)), ..Odd::default() };
++        sims[2].walking.gives_the_old = Some(zone.clone());
++        sims[1].walking.keeps_waiting(waits);
++        // Whether the answer waited or was on its way in the last tick before the return was in, when that was, and when the second one had the crate after it.
++        let (mut before, mut is_in, mut again) = (None, None, Vec::new());
++        for f in back * hz + 1..=(back + 120) * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if is_in.is_none() && sims[1].returned().joined > 0 {
++                assert_eq!(sims[2].returned().joined, 0, "the third one is done too: it tests nothing");
++                is_in = Some(f);
++                sims[1].walking.keeps_waiting(false);
++            }
++            if is_in.is_some() {
++                again.extend(snap(&sims[1]).store().exists(gone).then_some(f));
++                continue;
++            }
++            // What waits may come any time before. What is to be on its way as the return goes in is asked for only once that is about to happen.
++            if sims[1].returning.is_ahead() || waits && f > (back + 2) * hz {
++                if !waits {
++                    hub.delay.lock().expect("the delays").insert((who[2], who[1]), 1_500_000_000);
++                }
++                let line = sims[1].agree.line();
++                let as_of = sims[2].replica.parts_held().last().map(|(f, _)| *f).expect("a state");
++                let cells = sims[1].diverge.as_mut().expect("it asks others").d.cells();
++                if before.is_none() || f.is_multiple_of(12) {
++                    let ask = [CellAsk { cell, within: false, have: None }];
++                    cells.ask_as_of(line, who[2], (as_of, &zone), &ask, now);
++                }
++                let on_its_way = cells.under_way().contains_key(&cell);
++                before = Some((as_of, sims[1].walking.has_waiting(cell), on_its_way));
++            }
++        }
++        let has: Vec<bool> = sims.iter().map(|s| snap(s).store().exists(gone)).collect();
++        println!(
++            "waits {waits}: {before:?} before the return was in at {is_in:?}; the crate was back at {:?}, {} ticks; at the end {has:?}",
++            again.first(),
++            again.len()
++        );
++        let (_, waited, on_its_way) = before.expect("the return went in within one tick: it tests nothing");
++        assert!(if waits { waited } else { on_its_way }, "there was no such answer: it tests nothing");
++        assert!(is_in.is_some() && again.is_empty(), "the crate was back at {:?}", again.first());
++        assert_eq!(has, [false; 3]);
++        assert!(sims.iter().all(|s| s.returned().joined > 0));
++    }
++
+     /// The first of these players pushes a crate into the next place, loses something, and goes over. Then everything is alike in all of their games.
+     #[track_caller]
+     fn moved_on_alone(along: &[f64]) {
+diff --git a/crates/pe-app/src/walking.rs b/crates/pe-app/src/walking.rs
+index 333a1708c570ae72acd22c8b8caa7e458f54e051..fb3e64f614da8780ba50ef0c939412a9042a3146 100644
+--- a/crates/pe-app/src/walking.rs
++++ b/crates/pe-app/src/walking.rs
+@@ -653,6 +653,9 @@ pub struct Walking {
+     came_guessed: BTreeMap<CellKey, (HostTime, Frame, bool)>,
+     /// This player is about to leave ([`Walking::is_leaving`]).
+     leaves: bool,
++    /// Whoever asks for exactly this is given what is here, also if it is the world of before.
++    #[cfg(test)]
++    pub gives_the_old: Option<Zone>,
+     /// What each said of places that this player asked for though they aren't there.
+     #[cfg(test)]
+     pub far_said: Vec<(MemberKey, CellKey, Says)>,
+@@ -768,6 +771,8 @@ pub trait Elsewhere: Send {
+         let _ = cell;
+         false
+     }
++    /// Whatever was wanted so far no longer is, and nothing goes in that is on its way ([`Walking::forget_asked`]).
++    fn forget_wanted(&mut self) {}
+     /// Whether a cell was asked for there and isn't here yet.
+     fn is_coming(&self, cell: &CellKey) -> bool;
+     /// From when the copy there is, of a cell in which others were in this session: their last frame that is in it. `None` if it can't be
+@@ -1363,6 +1368,32 @@ impl Walking {
+         (self.waits, self.next, self.round) = (on, None, None);
+     }
+ 
++    /// The world of a return has just taken this one's place. Whatever was asked before that no longer counts, whatever frame it is as of: whoever gave it may not have had their own return in, and in
++    /// their world of before is what was deleted meanwhile (case 4, `l4-753d`; @engine-architect). That goes for answers that wait here, for those still on their way, and for older copies that are read or
++    /// stepped beside the game. What is lacking in this world is looked for and asked for anew.
++    pub fn forget_asked(&mut self, cells: &mut Cells) {
++        cells.forget_asked();
++        self.held = Held::default();
++        self.handed.forget();
++        self.words.clear();
++        if let Some(e) = &mut self.elsewhere {
++            e.forget_wanted();
++        }
++        (self.next, self.round) = (None, None);
++    }
++
++    /// For tests: whatever comes from now on waits as if its frame were stepped again, or no longer.
++    #[cfg(test)]
++    pub(crate) fn keeps_waiting(&mut self, on: bool) {
++        self.held.stays = on;
++    }
++
++    /// Whether what somebody gave of this cell waits to go in.
++    #[cfg(test)]
++    pub(crate) fn has_waiting(&self, cell: CellKey) -> bool {
++        self.held.has(&CellAsk { cell, within: false, have: None })
++    }
++
+     /// Who was where, as far as this player was there.
+     pub fn trail(&self) -> Option<&Trail> {
+         self.trail.as_ref()
+@@ -2519,6 +2550,8 @@ impl Walking {
+         let as_guess = !all.only_hashes
+             && self.has_the_world_of_before(s, &all.asker)
+             && !all.cells.iter().any(|a| a.cell == EVERYTHING);
++        #[cfg(test)]
++        let as_guess = as_guess && self.gives_the_old.as_ref() != Some(all.zone);
+         // The first of them are what matters most to whoever asks. What there is no time for has no room, and is asked for again at once.
+         let n = if all.only_hashes { all.cells.len() } else { self.at_once(all.cells.len()) };
+         // What this player's return is about to fetch whoever has a version of their own is to keep: it may be the right one.
+@@ -5542,6 +5575,27 @@ mod tests {
+         assert_eq!([old(true, true, &[]), old(false, true, &[B])], [[false; 2]; 2], "nobody could ask them later");
+     }
+ 
++    /// (Case 4, `l4-753d`, @engine-architect) A return is in: the older copies that were looked for, and those already on their way in, were for the world of before, as was what is asked for with
++    /// them. Red with those left on their way.
++    #[test]
++    fn once_a_return_is_in_nothing_is_looked_for_that_was_before() {
++        let (mut w, mut cells) = (Walking::default(), Cells::default());
++        w.nobody_has(cell(1), HostTime(0));
++        w.keeps_waiting(true);
++        let zone = Zone { centres: Centres::of(at(16.0), ORDINARY).expect("a place"), cells: 2 };
++        let ask = CellAsk { cell: cell(2), within: false, have: None };
++        let got = vec![(ask, Says::Here(Hash([1; 32])))];
++        let (line, proof, arrival, changed) = (LineId(Hash([0; 32])), None, bytes::Bytes::new(), BTreeSet::new());
++        let a = Answer { line, from: A, at: Frame(120), zone: zone.clone(), cells: got, proof, arrival, changed };
++        assert!(w.held.put(a, HostTime(0)).is_none());
++        cells.ask_as_of(line, A, (Frame(120), &zone), &[ask], HostTime(0));
++        assert!(w.is_looked_for(&cell(1)) && w.has_waiting(cell(2)) && cells.under_way().len() == 1);
++        w.forget_asked(&mut cells);
++        assert!(!w.is_looked_for(&cell(1)) && !w.has_waiting(cell(2)) && cells.under_way().is_empty());
++        w.keeps_waiting(false);
++        assert!(w.held.take(line).is_empty());
++    }
++
+     /// (Case 44, @engine-architect) What was given with all around it counts as given place by place: whoever gave it works each of them out. Red with only the larger one noted.
+     #[test]
+     fn a_place_given_in_a_larger_one_is_one_of_those_given() {
+diff --git a/crates/pe-app/src/walking/handed.rs b/crates/pe-app/src/walking/handed.rs
+index 91e5ebec18326cba17f57c5a860eb87746b9819c..c5095084eb62b0c5271dd264edc61188430b0f46 100644
+--- a/crates/pe-app/src/walking/handed.rs
++++ b/crates/pe-app/src/walking/handed.rs
+@@ -429,6 +429,13 @@ impl Handed {
+         }
+     }
+ 
++    /// This machine's world has been replaced by another one ([`super::Walking::forget_asked`]): what is lacking in that one is looked for from the beginning, and nothing goes in that was on its way.
++    pub fn forget(&mut self) {
++        self.wants.clear();
++        self.asked.clear();
++        self.ways.clear();
++    }
++
+     /// The cells that are still looked for.
+     pub fn wanted(&self) -> impl Iterator<Item = &CellKey> {
+         self.wants.keys()
+diff --git a/crates/pe-app/src/walking/held.rs b/crates/pe-app/src/walking/held.rs
+index e894b3aec17cf8157b3ebd63c91695d2b7340d20..bc510bf9293ee88df5a2433c0efb360588961082 100644
+--- a/crates/pe-app/src/walking/held.rs
++++ b/crates/pe-app/src/walking/held.rs
+@@ -63,6 +63,9 @@ pub(super) struct Held {
+     goes_along: bool,
+     /// What wasn't here at all at the last look, and is near the player.
+     near: BTreeSet<CellKey>,
++    /// Whatever comes waits, as if everything were stepped again without end.
++    #[cfg(test)]
++    pub stays: bool,
+ }
+ 
+ impl Held {
+@@ -80,6 +83,10 @@ impl Held {
+ 
+     /// Whether what is asked for as of `at`, or comes as of then, waits.
+     fn waits(&self, at: Frame) -> bool {
++        #[cfg(test)]
++        if self.stays {
++            return true;
++        }
+         self.from.is_some_and(|from| from <= at)
+     }
+ 
+@@ -136,6 +143,8 @@ impl Held {
+     /// Those that don't wait any more, all at once, in the order they came.
+     pub fn take(&mut self, line: LineId) -> Vec<Answer> {
+         let from = self.from.filter(|_| !self.goes_along);
++        #[cfg(test)]
++        let from = if self.stays { Some(Frame(0)) } else { from };
+         let waits = |a: &Answer| from.is_some_and(|from| from <= a.at);
+         let (still, now): (Vec<Answer>, Vec<Answer>) =
+             std::mem::take(&mut self.answers).into_iter().filter(|a| a.line == line).partition(waits);
+diff --git a/crates/pe-diverge/src/cells.rs b/crates/pe-diverge/src/cells.rs
+index ada1327cbb203463dd6e24aa6d3053cbda5dd052..61634b455dae8bdc17c7c1b5bb4fbf3fccc1b340 100644
+--- a/crates/pe-diverge/src/cells.rs
++++ b/crates/pe-diverge/src/cells.rs
+@@ -553,6 +553,33 @@ impl Cells {
+         std::mem::take(&mut self.events)
+     }
+ 
++    /// This member's world has been replaced by another one: whatever was asked for the one from before no longer counts, whatever frame it is as of. An answer that is here and hasn't been
++    /// looked at, or is still on its way, comes to nobody, and who has what is found out anew. What others want of this member stays, and what whoever starts asks for ([`Self::ask_common`],
++    /// [`Self::ask_all`]): that is for no world of this member's.
++    pub fn forget_asked(&mut self) {
++        let starts = |cell: &CellKey| *cell == EVERYTHING;
++        self.events.retain(|e| match e {
++            CellEvent::Came { cells, .. }
++            | CellEvent::Hashes { cells, .. }
++            | CellEvent::Old { cells, .. }
++            | CellEvent::Far { cells, .. } => cells.iter().any(|(a, _)| starts(&a.cell)),
++            CellEvent::Nobody { cell, .. } | CellEvent::TooMuch { cell } => starts(cell),
++            CellEvent::Wanted { .. }
++            | CellEvent::Refused { .. }
++            | CellEvent::Misfit { .. }
++            | CellEvent::LetGo { .. }
++            | CellEvent::Changed { .. } => true,
++        });
++        (self.zone, self.only) = (None, None);
++        self.wants.clear();
++        self.guessed.clear();
++        self.since.clear();
++        self.nobody.clear();
++        self.not_of.clear();
++        self.tried.clear();
++        self.silent.clear();
++    }
++
+     /// These are all there are: nothing is asked any more of anybody else, and what they wanted isn't answered.
+     pub fn only_with(&mut self, members: &[MemberKey]) {
+         self.flights.retain(|_, f| members.contains(&f.to));
+@@ -985,6 +1012,45 @@ mod tests {
+         assert_eq!(stops.all_loads(), None);
+     }
+ 
++    /// (Case 4, `l4-753d`, @engine-architect) The world that it was asked for is gone. The answer that is here comes to nobody any more, nor does the one still on its way, and nobody is asked for what
++    /// was wanted then. Whoever said that they don't have a place is asked for it at once when it is wanted again, and if they still don't, that is said again. What others have asked and what whoever
++    /// starts waits for stays. Red with the answers that are here left there, with those on their way taken, and with what each said before remembered.
++    #[test]
++    fn what_was_asked_for_the_world_before_comes_to_nobody() {
++        let mut c = Cells::default();
++        c.a_cell = Some(1);
++        c.want(F, near(), vec![want(1, &[A]), want(2, &[B]), want(3, &[A])], Vec::new(), s(0.0));
++        let out = asked(&c.tick(LINE, s(0.0)));
++        let of = |out: &[(MemberKey, u32, Frame, Vec<i128>)], who: MemberKey| {
++            out.iter().find(|(to, ..)| *to == who).map(|(_, re, _, cells)| (*re, cells.clone())).expect("it is asked")
++        };
++        let ((of_a, cells), (of_b, _)) = (of(&out, A), of(&out, B));
++        assert_eq!(cells, [1, 3]);
++        assert!(answer(&mut c, A, of_a, vec![Says::Here(hash(1)), Says::NotWhole], 10, s(0.1)));
++        // Nobody has the third one, and that has been said.
++        assert_eq!(asked(&c.tick(LINE, s(0.2))), []);
++        c.on_request(B, (7, F, near()), (vec![CellAsk::COMMON], Vec::new()), (false, false, false), 0);
++        c.ask_all(LINE, A, (F, &near()), s(0.2));
++        let all = c.last_re;
++        c.forget_asked();
++        let events = c.events();
++        assert!(matches!(events[..], [CellEvent::Wanted { asker: B, re: 7, .. }]), "{events:?}");
++        assert!(!answer(&mut c, B, of_b, vec![Says::Here(hash(2))], 10, s(0.3)), "it was asked for before");
++        assert!(c.events().is_empty() && c.under_way().keys().eq([&EVERYTHING]));
++        assert!(answer(&mut c, A, all, vec![Says::Here(hash(9))], 10, s(0.3)), "whoever starts waits for it");
++        assert!(matches!(c.events()[..], [CellEvent::Came { from: A, .. }]));
++        assert_eq!(asked(&c.tick(LINE, s(0.4))), [], "nothing is wanted yet");
++        c.want(F, near(), vec![want(3, &[A])], Vec::new(), s(0.5));
++        let (re, cells) = of(&asked(&c.tick(LINE, s(0.5))), A);
++        assert_eq!(cells, [3], "at once");
++        assert!(answer(&mut c, A, re, vec![Says::NotWhole], 0, s(0.6)));
++        c.tick(LINE, s(0.7));
++        assert!(
++            matches!(&c.events()[..], [CellEvent::Nobody { cell: x, .. }] if *x == cell(3)),
++            "and it is said again"
++        );
++    }
++
+     /// The lane brings the pieces of an answer in any order. Whatever comes first, all of it is put together as it was given, also for whoever named no frame. Red with only the next piece taken: a newcomer got the whole domain seven times and
+     /// threw it away each time (case 26, two real games).
+     #[test]
+diff --git a/crates/pe-diverge/src/exchange.rs b/crates/pe-diverge/src/exchange.rs
+index 08b2cddb610a00c19fe9499defd7f061a0e97555..c7a7b046adbae718fe60e09b6f05d7ec34eb0cb5 100644
+--- a/crates/pe-diverge/src/exchange.rs
++++ b/crates/pe-diverge/src/exchange.rs
+@@ -117,6 +117,12 @@ impl Exchange {
+         each && all && !self.under_way.contains_key(of)
+     }
+ 
++    /// This member's world has been replaced by another one, in which less of the others' may be: the lists that were asked for before that go by more, so they come to nobody. What others have asked
++    /// stays.
++    pub fn forget_asked(&mut self) {
++        self.events.retain(|e| matches!(e, ExchangeEvent::Calls { .. }));
++    }
++
+     /// So much came from `from`.
+     pub fn came(&mut self, from: &MemberKey, bytes: usize, now: HostTime) {
+         self.purses.entry(*from).or_insert_with(|| Purse::new(EACH, now)).spend(bytes, now);
+@@ -607,4 +613,21 @@ mod tests {
+         assert_eq!(a.events(), [ExchangeEvent::Silent { from: B }]);
+         assert!(a.may_ask(&B, s(3.1)));
+     }
++
++    /// (@engine-architect) A return goes in, and with it less of what the others have done may be here than before. The list that was asked for before that goes by more, so it comes to nobody, whether
++    /// it is here already or comes later, and the next one can be asked for at once. Whoever leaves is still to be asked. Red with either of the two lists taken.
++    #[test]
++    fn a_list_asked_for_the_world_before_comes_to_nobody() {
++        let says = || SaysChanged { at: Frame(720), all: false, more: false, cells: Vec::new() };
++        let mut a = Exchange::default();
++        a.ask(LINE, B, (Some(Frame(600)), None), s(0.0));
++        assert!(a.on_says(B, a.last_re, says(), s(0.1)));
++        a.ask(LINE, C, (Some(Frame(600)), None), s(0.1));
++        let late = a.last_re;
++        a.on_call(B);
++        a.forget_asked();
++        assert_eq!(a.events(), [ExchangeEvent::Calls { by: B }]);
++        assert!(!a.on_says(C, late, says(), s(0.2)) && a.events().is_empty());
++        assert!(a.may_ask(&C, s(0.2)));
++    }
+ }
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index a3c5051a607c52029bce15a31ee58efc28c9dad5..9c020c13e093f7f55bfbfd5a21d2fe9dc6030178 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1564,8 +1564,15 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+   since that frame goes, and they are asked for again. Once more (a late word) only those go in which this player has been ever since.
+   - **Also what was said from afar** (`far.rs`, `Shared::leave_out`), and with it everybody's word since that frame: not all of theirs is in any more. So once the return is in, everybody is asked again
+     from where their word stands in this world (`Exchanging::goes_back`; @chunks-reviewer).
++  - **Nothing counts that was asked for before the return was in,** whatever frame it is as of (`Walking::forget_asked`, `Cells::forget_asked`; @engine-architect). Whoever gave it may not have had their own return in,
++    and the frame doesn't show that: an answer about nine places as of a frame long after the return's, asked for before it and let in two seconds after it, brought a deleted tower back (case 4, l4-753d) [V, read in
++    the consoles]. So in the very tick in which the return's world is there, before anything goes into it, all that waits is dropped: answers held back while something is stepped again, those still on their way,
++    lists asked for (`Exchange::forget_asked`), older copies being looked for or stepped beside the game, and those read from the domain's file. What is lacking is asked for anew, which takes one way there and back.
++    Whoever is asked then and isn't done yet says "not yet" or gives a guess (`Walking::has_the_world_of_before`). A place that this machine wakes itself may go on: it only goes in if it is as it was when that began.
+   - **And what comes while its last steps are made** (`ReplicaImpl::leaves_out_now`): it would go into both worlds, and may be from somebody whose own return isn't in yet (@engine-architect).
+-  - Tests: `what_came_before_it_goes_in_the_first_time_doesn_t_count`, `what_was_said_from_afar_of_a_return_s_places_doesn_t_go_in`, `after_a_return_it_is_asked_again_from_before_it` [I: not run yet].
++  - Tests: `what_came_before_it_goes_in_the_first_time_doesn_t_count`, `what_was_said_from_afar_of_a_return_s_places_doesn_t_go_in`, `after_a_return_it_is_asked_again_from_before_it`,
++    `an_answer_that_waited_while_a_return_went_in_brings_nothing_back`, `an_answer_that_comes_after_a_return_to_a_question_from_before_brings_nothing_back`, `what_was_asked_for_the_world_before_comes_to_nobody`,
++    `a_list_asked_for_the_world_before_comes_to_nobody`, `once_a_return_is_in_nothing_is_looked_for_that_was_before` [I: not run yet].
+   - **Known gap** (@chunks-reviewer, @engine-architect; for v0.4.0): single things that are told (4.5) stay, and they go in without a look at the mark of what was deleted. Whoever tells of one and doesn't know
+     of its deletion yet brings it back [V, read in the consoles of g727b, where it was right again at the end].
+ - **Whoever was away once more while it was worked out** stays apart: only what the job was about goes in of theirs, and the rest is a return of its own.
