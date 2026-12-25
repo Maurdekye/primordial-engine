@@ -8,6 +8,9 @@ use crate::space::{OffsetFrom, Pos, Saved};
 /// field type: a saved offset must name its reference, so it is an [`OffsetFrom<Own>`](crate::space::OffsetFrom) or
 /// an `OffsetFrom<Parent>` (logic.md 8).
 pub trait Field: Copy {
+    /// As [`Component::__pe_made`].
+    #[doc(hidden)]
+    fn __pe_made();
     const KIND: FieldKind;
     const COUNT: u32;
     #[doc(hidden)]
@@ -24,6 +27,7 @@ pub trait Field: Copy {
 pub use crate::color::{LinearRgb, LinearRgba};
 
 impl Field for LinearRgb {
+    fn __pe_made() {}
     const KIND: FieldKind = FieldKind::F32;
     const COUNT: u32 = 3;
     const COLOR: Option<ColorSpace> = Some(ColorSpace::LinearSrgb);
@@ -36,6 +40,7 @@ impl Field for LinearRgb {
 }
 
 impl Field for LinearRgba {
+    fn __pe_made() {}
     fn decode(bytes: &[u8]) -> Option<Self> {
         Some(Self(<[f32; 4]>::decode(bytes)?))
     }
@@ -50,6 +55,7 @@ impl Field for LinearRgba {
 /// Three `f32` in the store. The space it is relative to is in the type, so a script reads it back as the
 /// `Offset<Own>` or `Offset<Parent>` it saved.
 impl<S: Saved> Field for OffsetFrom<S> {
+    fn __pe_made() {}
     fn decode(bytes: &[u8]) -> Option<Self> {
         let [x, y, z] = <[f32; 3]>::decode(bytes)?;
         Some(crate::space::Offset::new(x, y, z).into())
@@ -80,12 +86,14 @@ macro_rules! scalar {
     ($($t:ty => $k:ident : $decode:expr, $encode:expr);* $(;)?) => {
         $(
             impl Field for $t {
+                fn __pe_made() {}
                 const KIND: FieldKind = FieldKind::$k;
                 const COUNT: u32 = 1;
                 fn decode(bytes: &[u8]) -> Option<Self> { ($decode)(bytes) }
                 fn encode(&self, out: &mut [u8]) { out.copy_from_slice(&($encode)(*self)) }
             }
             impl<const N: usize> Field for [$t; N] {
+                fn __pe_made() {}
                 const KIND: FieldKind = FieldKind::$k;
                 const COUNT: u32 = N as u32;
                 fn decode(bytes: &[u8]) -> Option<Self> {
@@ -192,8 +200,12 @@ pub fn decode_field<F: Field>(bytes: &[u8], offset: usize) -> Option<F> {
     F::decode(bytes.get(offset..)?.get(..len)?)
 }
 
-/// A component type.
+/// A component type. Only [`component!`](crate::component!) makes one.
 pub trait Component: Copy + 'static {
+    /// Keeps a script from writing one by hand: this name isn't available to it (pe-logic's `own_files`). Such a type could
+    /// hold a reference, and a row's bytes would then say what it points to.
+    #[doc(hidden)]
+    fn __pe_made();
     const NAME: &'static str;
     const FIELDS: &'static [FieldDesc];
     #[doc(hidden)]
@@ -304,6 +316,7 @@ macro_rules! component {
 macro_rules! __pe_component {
     ($name:ident, $named:expr, $($f:ident : $t:ty [$($mode:tt)*])*) => {
         impl $crate::component::Component for $name {
+            fn __pe_made() {}
             fn decode_row(bytes: &[u8]) -> Option<Self> {
                 Some(Self {
                     $($f: $crate::component::decode_field::<$t>(

@@ -26,7 +26,7 @@ const STOPPED: ComponentId = ComponentId(ComponentId::FIRST_USER + 8);
 /// The script's own components, in its manifest's order, then the one for its stops.
 const IDS: [ComponentId; 7] = [PAIR, FEED, WAS, SNEAKY, SCAN, LOOK, STOPPED];
 const ENGINE: &[EngineComponent<'static>] =
-    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true }];
+    &[EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true, tag: None }];
 
 fn big_stack(f: impl FnOnce() + Send + 'static) {
     let s = Settings::default();
