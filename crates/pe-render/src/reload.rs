@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use wgpu::naga;
 
-use crate::shaders::{Layouts, Shaders, Sources, caught};
+use crate::shaders::{Layouts, Shaders, Sources, Variant, caught};
 
 /// Where the shader files of this build are.
 pub const SOURCE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
@@ -161,6 +161,7 @@ impl Files {
             lit: file("lit.wgsl")?,
             scene: file("scene.wgsl")?,
             mapped: file("mapped.wgsl")?,
+            custom: file("custom.wgsl")?,
             skin: file("skin.wgsl")?,
             backdrop: file("backdrop.wgsl")?,
             depth_copy: file("depth_copy.wgsl")?,
@@ -249,21 +250,43 @@ impl Drop for Follower {
     }
 }
 
+/// What a player's text brings to custom.wgsl, as pe-shader writes it out, for checking the engine's half without one.
+const PLAYERS: &str = "\
+struct u_Pixel { place: vec3<f32>, uv: vec2<f32>, normal: vec3<f32>, right: vec3<f32>, up: vec3<f32>, color: vec4<f32>,
+    toward_eye: vec3<f32>, eye_distance: f32, at: vec2<f32>, time: f32 }
+struct u_Surface { color: vec3<f32>, alpha: f32, normal: vec3<f32>, roughness: f32, metalness: f32, occlusion: f32,
+    glow: vec3<f32> }
+struct u_Vertex { place: vec3<f32>, uv: vec2<f32>, normal: vec3<f32>, color: vec4<f32>, time: f32 }
+struct u_Lamp { toward: vec3<f32>, color: vec3<f32> }
+var<private> u_pe_left: u32;
+fn u_pe_load(first: u32) {}
+fn u_surface(p: u_Pixel) -> u_Surface { return u_Surface(p.color.rgb, 1.0, p.normal, 1.0, 0.0, 1.0, p.color.rgb); }
+fn u_moved(v: u_Vertex) -> vec3<f32> { return v.place; }
+fn u_light(p: u_Pixel, s: u_Surface, l: u_Lamp) -> vec3<f32> { return l.color; }";
+
 /// Whether `source` is valid WGSL, in every variant the renderer draws with, and shares with Rust what the built-in
 /// text does. An error's first line is `file:line:column: what`, and the line itself follows.
 pub fn check(source: &Sources) -> Result<(), String> {
     use naga::valid::Capabilities;
     let built = Sources::default();
-    for multiview in [false, true] {
-        let caps = if multiview { Capabilities::MULTIVIEW } else { Capabilities::empty() };
+    let (text, light) = (PLAYERS.to_string(), Some(1));
+    let players =
+        crate::custom::own(&crate::custom::CustomShader { text, words: 0, images: vec![], light, moves: true });
+    for v in Variant::ALL {
+        let caps = if v.multiview { Capabilities::MULTIVIEW } else { Capabilities::empty() };
         let lit = ("lit.wgsl", &*source.lit);
-        let scene = ("scene.wgsl", &*source.scene);
-        let mapped = Checked::new(source.mapped_source(multiview), vec![lit, scene, ("mapped.wgsl", &source.mapped)]);
-        let scene = Checked::new(source.scene_source(multiview), vec![lit, scene]);
-        scene.against(&built.scene_source(multiview), caps)?;
-        mapped.against(&built.mapped_source(multiview), caps)?;
-        let skin = Checked::new(source.skin_source(multiview), vec![lit, ("skin.wgsl", &source.skin)]);
-        skin.against(&built.skin_source(multiview), caps)?;
+        let scene_file = ("scene.wgsl", &*source.scene);
+        let mapped = Checked::new(source.mapped_source(v), vec![lit, scene_file, ("mapped.wgsl", &source.mapped)]);
+        let scene = Checked::new(source.scene_source(v), vec![lit, scene_file]);
+        scene.against(&built.scene_source(v), caps)?;
+        mapped.against(&built.mapped_source(v), caps)?;
+        let custom = ("custom.wgsl", &*source.custom);
+        let files =
+            vec![lit, scene_file, ("a player's shader", &players), custom, ("mapped.wgsl, SHARED", source.shared())];
+        let custom = Checked::new(source.custom_source(&players, v), files);
+        custom.against(&built.custom_source(&players, v), caps)?;
+        let skin = Checked::new(source.skin_source(v.multiview), vec![lit, ("skin.wgsl", &source.skin)]);
+        skin.against(&built.skin_source(v.multiview), caps)?;
     }
     let blur = Checked::new(source.backdrop.to_string(), vec![("backdrop.wgsl", &source.backdrop)]);
     blur.against(&built.backdrop, Capabilities::empty())?;
@@ -381,6 +404,7 @@ mod tests {
             "lit.wgsl" => &mut s.lit,
             "scene.wgsl" => &mut s.scene,
             "mapped.wgsl" => &mut s.mapped,
+            "custom.wgsl" => &mut s.custom,
             "skin.wgsl" => &mut s.skin,
             "backdrop.wgsl" => &mut s.backdrop,
             _ => &mut s.depth_copy,
@@ -411,9 +435,10 @@ mod tests {
         let built = Sources::default();
         // A missing semicolon in the second file of two, a wrong type in the first, and one in each of the others.
         let bad = [
-            ("scene.wgsl", "    o.metal = i.params.x;", "    o.metal = i.params.x", 1),
+            ("scene.wgsl", "    o.metal = i.params.x;", "    o.metal = i.params.x", 2),
             ("lit.wgsl", "    return lit / 9.0;", "    return vec2<f32>(lit);", 0),
             ("mapped.wgsl", "    p.base = i.color * c;", "    p.base = i.colour * c;", 0),
+            ("custom.wgsl", "    p.metal = numbers.z;", "    p.metal = numbers.q;", 0),
             ("skin.wgsl", "    shadow_skip = i.skip;", "    shadow_skip = i.skips;", 0),
             ("backdrop.wgsl", "    let d = s.texel;", "    let d = s.texels;", 0),
             ("depth_copy.wgsl", "    var d = 0.0;", "    var d = nothing;", 0),
@@ -423,17 +448,42 @@ mod tests {
                 "lit.wgsl" => &built.lit,
                 "scene.wgsl" => &built.scene,
                 "mapped.wgsl" => &built.mapped,
+                "custom.wgsl" => &built.custom,
                 "skin.wgsl" => &built.skin,
                 "backdrop.wgsl" => &built.backdrop,
                 _ => &built.depth_copy,
             };
-            let line = line_of(text, from.trim());
+            let line = line_of(text, from);
             let error = check(&edited(file, from, to)).unwrap_err();
             println!("{error}\n");
-            // A missing semicolon is noticed at the next word, here on the next line.
+            // A missing semicolon is noticed at the next word, here two lines on, past a mark.
             let at = format!("{file}:{}:", line + later);
             assert!(error.starts_with(&at), "expected {at} in: {error}");
             assert_eq!(error.lines().count(), 2, "and the line itself: {error}");
+        }
+    }
+
+    /// The stand-in for a player's text has the types and functions that pe-shader writes out.
+    #[test]
+    fn the_stand_in_is_what_a_player_s_text_brings() {
+        let text = "fn surface(p: Pixel) -> Surface { return surface_default(p); }
+            fn moved(v: Vertex) -> vec3<f32> { return v.place; }
+            fn light(p: Pixel, s: Surface, l: Lamp) -> vec3<f32> { return l.color; }";
+        let written = pe_shader::finish(text).unwrap_or_else(|e| panic!("{e}")).text;
+        let parsed =
+            |text: &str| naga::front::wgsl::parse_str(text).unwrap_or_else(|e| panic!("{}", e.emit_to_string(text)));
+        let (stand_in, written) = (parsed(PLAYERS), parsed(&written));
+        let types = |m: &naga::Module, name: &str| {
+            let found = m.types.iter().find(|(_, t)| t.name.as_deref() == Some(name));
+            layout(m, found.unwrap_or_else(|| panic!("no {name}")).0)
+        };
+        for name in ["u_Pixel", "u_Surface", "u_Vertex", "u_Lamp"] {
+            assert_eq!(types(&stand_in, name), types(&written, name), "{name}");
+        }
+        for name in ["u_pe_load", "u_surface", "u_moved", "u_light"] {
+            for m in [&stand_in, &written] {
+                assert!(m.functions.iter().any(|(_, f)| f.name.as_deref() == Some(name)), "{name}");
+            }
         }
     }
 
@@ -491,6 +541,7 @@ mod tests {
                 ("lit", &s.lit),
                 ("scene", &s.scene),
                 ("mapped", &s.mapped),
+                ("custom", &s.custom),
                 ("skin", &s.skin),
                 ("backdrop", &s.backdrop),
                 ("depth_copy", &s.depth_copy),

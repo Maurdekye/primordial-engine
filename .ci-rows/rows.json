@@ -1,0 +1,125 @@
+{
+ "rows": [
+  {
+   "name": "pass 1",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ac72e498f0da7527a8e5576363b39e7500c27a42",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--lib",
+    "--test",
+    "drive",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "pass 2",
+   "kind": "pass",
+   "platform": "linux-x64",
+   "tree": "ac72e498f0da7527a8e5576363b39e7500c27a42",
+   "args": [
+    "test",
+    "-p",
+    "pe-world",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "presence::",
+    "leave::"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0f1614f86b3c43a3b39f196532e5ab524c7873ec",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "drive",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "fails": [
+    "nothing_settles_while_an_end_is_open_that_this_member_has_a_say_in"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "02fe10002ea5804371bc625f20aca3f38d90a9b0",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "node_tests::stating"
+   ],
+   "fails": [
+    "node_tests::stating::what_somebody_has_settled_who_says_nothing_is_named_with_an_end"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "172f0d8a9dbdf87f2f2f180cc0cc72b81c19ab14",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--release",
+    "--lib",
+    "--locked",
+    "--no-fail-fast",
+    "--",
+    "node_tests::stating"
+   ],
+   "fails": [
+    "node_tests::stating::what_somebody_has_settled_who_says_nothing_is_named_with_an_end"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb88fe15c182cc010ac46dc224987300b9e621c2",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--release",
+    "--test",
+    "drive",
+    "--locked",
+    "--no-fail-fast"
+   ],
+   "fails": [
+    "an_end_that_is_too_low_shows_though_it_goes_back_in_the_same_tick"
+   ],
+   "patch": "t5.patch"
+  }
+ ]
+}
