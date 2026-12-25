@@ -1,0 +1,135 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ab45749f6070d2f81be135665092d2b8c7c48936",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "fails": [
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "2187d390d783a804a9929a2b5c178bcc7148a019",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "fails": [
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7d607298587f6ff6114bb718935d5aa052957a8b",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "fails": [
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0a66b65ae1f1b63dbd1b82fd62e105e2de3aca5a",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "fails": [
+    "what_stood_still_goes_on_as_if_nothing_had_been"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e80980d6668d0c2ac1bfe56178b3659d0f740dc7",
+   "args": [
+    "test",
+    "--locked",
+    "--release",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_stands_is_shared_between_states"
+   ],
+   "fails": [
+    "what_stands_is_shared_between_states"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f1811af30eeb0c5329de54c417054bfa038584b7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-physics",
+    "--test",
+    "standing",
+    "--",
+    "--exact",
+    "what_is_touched_goes_on_with_its_speed"
+   ],
+   "fails": [
+    "what_is_touched_goes_on_with_its_speed"
+   ],
+   "patch": "t6.patch"
+  }
+ ]
+}

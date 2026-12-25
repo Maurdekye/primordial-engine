@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/id_free.rs b/crates/box3d-fork/src/id_free.rs
+index f07f4eb0a4fc610bfa4c507fc320ae9caab882a9..3523f54b41e62e5c02b163c867d88bb7bbb2fd3a 100644
+--- a/crates/box3d-fork/src/id_free.rs
++++ b/crates/box3d-fork/src/id_free.rs
+@@ -225,7 +225,7 @@ pub fn encode(world: &World, keys: &Keys<'_>, drop: &[Class]) -> Result<Encoding
+             } = island;
+             let Some(&first) = bodies.first() else { continue };
+             let g = group_of[first as usize];
+-            let awake = *set_index == AWAKE_SET || world.stood.contains_key(set_index);
++            let awake = *set_index == AWAKE_SET;
+             records[g].push(island_record(*constraint_remove_count, awake));
+         }
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/box3d-fork/src/solver_set/stand.rs b/crates/box3d-fork/src/solver_set/stand.rs
+index 58f5c7a7ff68aee06d67de0263600b3a18496324..26855f010c12179e422817952f911278372a2cd2 100644
+--- a/crates/box3d-fork/src/solver_set/stand.rs
++++ b/crates/box3d-fork/src/solver_set/stand.rs
+@@ -108,7 +108,6 @@ pub fn stand_still(world: &mut World, island_id: i32) -> Option<i32> {
+                 let tree = &mut world.broad_phase.trees[proxy_type(shape.proxy_key) as usize];
+                 if tree.is_proxy_moved(proxy_id(shape.proxy_key)) {
+                     tree.unmark_proxy(proxy_id(shape.proxy_key));
+-                    marks.push(s);
+                 }
+             }
+             s = shape.next_shape_id;

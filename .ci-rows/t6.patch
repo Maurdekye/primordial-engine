@@ -1,0 +1,13 @@
+diff --git a/crates/box3d-fork/src/solver_set/stand.rs b/crates/box3d-fork/src/solver_set/stand.rs
+index 58f5c7a7ff68aee06d67de0263600b3a18496324..0383445db116f434d1856a59a4313b42f4db89cf 100644
+--- a/crates/box3d-fork/src/solver_set/stand.rs
++++ b/crates/box3d-fork/src/solver_set/stand.rs
+@@ -138,7 +138,7 @@ pub(super) fn take_stood(world: &mut World, set_index: i32) -> Option<(SavedColo
+     let marks: Vec<i32> = stood.marks.iter().copied().filter(its).collect();
+     match &mut world.marks_due {
+         // Touched in a step, it is after this one's pair update: the marks are for the next.
+-        Some(due) => due.extend(marks),
++        Some(_) => put_marks(world, marks),
+         None => put_marks(world, marks),
+     }
+     let set = &mut world.solver_sets[set_index as usize];

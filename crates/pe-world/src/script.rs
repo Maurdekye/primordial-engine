@@ -12,7 +12,7 @@ use pe_seams::{Reason, Version};
 use pe_sim::{ComponentDesc, ComponentId, FieldDesc, RowVersion, SimStore};
 
 use crate::apply::Footprint;
-use crate::components::{BlobRef, Light, RigidBody, SimSize, Sound, ids};
+use crate::components::{Active, BlobRef, Light, RigidBody, SimSize, Sound, ids};
 use crate::world::{TOMBSTONE_SECONDS, World};
 
 pub use crate::source::{
@@ -245,10 +245,34 @@ impl ModuleRow {
     }
 }
 
+/// What a script asset is. The number is its byte in a saved domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind {
+    /// Every machine runs it, on the same data.
+    #[default]
+    Shared = 0,
+    /// Each player's own machine runs it for that player (logic.md 7.5).
+    Local = 1,
+    /// A player's shader ([`crate::shader`]; 7.9c). Nothing runs: it only ever has an [`IdleScript`], never a
+    /// [`ModuleRow`] or a [`PendingCommit`], so nobody builds it or waits for it.
+    Shader = 2,
+}
+
+impl Kind {
+    pub(crate) fn from_code(c: u8) -> Option<Kind> {
+        [Kind::Shared, Kind::Local, Kind::Shader].into_iter().find(|k| *k as u8 == c)
+    }
+
+    /// `local`: a build's or a commit's word for it.
+    pub fn of(local: bool) -> Kind {
+        if local { Kind::Local } else { Kind::Shared }
+    }
+}
+
 /// A script with data and no running version (logic.md 6.2c): one of a domain that was just opened, until it is built
 /// here, or a new one whose first version waits for its builds or failed. Its components can be put on objects and
 /// edited, and a commit of the asset moves their rows as it would a running version's. The asset has no [`ModuleRow`]
-/// while it has one of these, and the activation that writes the row takes it away.
+/// while it has one of these, and the activation that writes the row takes it away. A shader never has anything else.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdleScript {
     /// The commit that made it; the genesis version for one a saved domain brought.
@@ -259,8 +283,8 @@ pub struct IdleScript {
     pub components: Vec<ComponentId>,
     /// When it ran before, in the domain's steps; `None` for a script that never has.
     pub ran: Option<Ran>,
-    /// A local script (logic.md 7.5), in the table's flags byte as a row's is.
-    pub local: bool,
+    /// In the table's flags byte, as a row's `local` is.
+    pub kind: Kind,
     pub by: Author,
 }
 
@@ -331,7 +355,7 @@ impl IdleScript {
         };
         let by = Author::from(r.arr()?)?;
         let version = Version { entry, op };
-        r.0.is_empty().then_some(IdleScript { version, source, components, ran, local: false, by })
+        r.0.is_empty().then_some(IdleScript { version, source, components, ran, kind: Kind::Shared, by })
     }
 }
 
@@ -639,14 +663,16 @@ pub(crate) struct TableValue<'a> {
 
 /// The modules table's value for one asset (6.6, logic.md 6.2a and 6.2c). `flags u8` (bit 0: a current row, bit 1: a
 /// pending commit, bit 3: an idle entry; at least one, and never both a row and an idle entry; bit 2: the row or the
-/// entry is a local script's, logic.md 7.5), then `u32 len ‖ row or entry` if present, then the pending commit if
+/// entry is a local script's, logic.md 7.5; bit 4: the entry is a shader's, alone and not local), then `u32 len ‖ row or entry` if present, then the pending commit if
 /// present. Strict: anything else does not decode.
 pub(crate) fn modules_value(v: TableValue) -> Vec<u8> {
     let TableValue { current, idle, pending } = v;
     debug_assert!(current.is_none() || idle.is_none(), "an asset with a version has no idle entry");
-    let local = current.map_or_else(|| idle.is_some_and(|i| i.local), |m| m.local);
+    let local = current.map_or_else(|| idle.is_some_and(|i| i.kind == Kind::Local), |m| m.local);
     let bit = |on: bool, at: u8| u8::from(on) << at;
+    let shader = idle.is_some_and(|i| i.kind == Kind::Shader);
     let flags = bit(current.is_some(), 0) | bit(pending.is_some(), 1) | bit(local, 2) | bit(idle.is_some(), 3);
+    let flags = flags | bit(shader, 4);
     let mut b = vec![flags];
     if let Some(row) = current.map(ModuleRow::to_bytes).or_else(|| idle.map(IdleScript::to_bytes)) {
         b.extend_from_slice(&(row.len() as u32).to_le_bytes());
@@ -665,7 +691,8 @@ pub(crate) fn modules_value_from(b: &[u8]) -> Option<(Option<ModuleRow>, Option<
     let flags = r.arr::<1>()?[0];
     let (has_row, has_pending, local, has_idle) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
     let none = !has_row && !has_pending && !has_idle;
-    if none || flags > 15 || (has_row && has_idle) || (local && !has_row && !has_idle) {
+    let shader = flags & 16 != 0;
+    if none || flags > 31 || (has_row && has_idle) || (local && !has_row && !has_idle) || (shader && flags != 24) {
         return None;
     }
     let (mut current, mut idle) = (None, None);
@@ -676,7 +703,10 @@ pub(crate) fn modules_value_from(b: &[u8]) -> Option<(Option<ModuleRow>, Option<
         if has_row {
             current = Some(ModuleRow { local, ..ModuleRow::from_bytes(row)? });
         } else {
-            idle = Some(IdleScript { local, ..IdleScript::from_bytes(row)? });
+            idle = Some(IdleScript {
+                kind: if shader { Kind::Shader } else { Kind::of(local) },
+                ..IdleScript::from_bytes(row)?
+            });
         }
     }
     let pending = if has_pending { Some(PendingCommit::read(&mut r)?) } else { None };
@@ -732,11 +762,12 @@ pub struct EngineComponent {
     pub scripts_may_write: bool,
 }
 
-/// The engine components a script may name (3.2): read any, write only those marked.
+/// The engine components a script may name (3.2): read any, write only those marked, and of some only a part
+/// ([`writable_fields`]).
 pub const ENGINE_COMPONENTS: [EngineComponent; 14] = [
     EngineComponent { name: "pe.Transform", id: ComponentId::TRANSFORM, scripts_may_write: true },
     EngineComponent { name: "pe.Light", id: ids::LIGHT, scripts_may_write: true },
-    EngineComponent { name: "pe.Renderer", id: ids::RENDERER, scripts_may_write: false },
+    EngineComponent { name: "pe.Renderer", id: ids::RENDERER, scripts_may_write: true },
     EngineComponent { name: "pe.Material", id: ids::MATERIAL, scripts_may_write: true },
     EngineComponent { name: "pe.Standard", id: ids::STANDARD, scripts_may_write: true },
     EngineComponent { name: "pe.Sound", id: ids::SOUND, scripts_may_write: true },
@@ -749,6 +780,12 @@ pub const ENGINE_COMPONENTS: [EngineComponent; 14] = [
     EngineComponent { name: "pe.SimSize", id: ids::SIM_SIZE, scripts_may_write: false },
     EngineComponent { name: "pe.Protection", id: ids::PROTECTION, scripts_may_write: false },
 ];
+
+/// The only fields of engine component `c` that scripts may write, if they may write it at all but not whole. The rest of a
+/// `Renderer` is links, for which scripts have no rules yet, and what goes with the mesh.
+pub fn writable_fields(c: ComponentId) -> Option<&'static [&'static str]> {
+    (c == ids::RENDERER).then_some(&["active"])
+}
 
 /// What a logic stage's runner reported (9.2a), in plain types.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -777,8 +814,7 @@ pub struct LogicReport {
 
 /// Adds to each of `report.scripts`' reads what [`World::after_logic`] reads for the script's commands, from the
 /// stage-start store `start` and the store after the stage `end`: the ancestors of each spawner of an object it
-/// created (the new object's `SimSize`), and the stage-start parent of each object it removed, with that parent's
-/// children (the tombstone's place); and the ancestors of each object it gave a velocity or placed (whether it is
+/// created (the new object's `SimSize`), and the stage-start parent of each object it removed; and the ancestors of each object it gave a velocity or placed (whether it is
 /// inert, a template's, 7.9). Then each script's reads are sorted, deduplicated and kept apart from its touched
 /// objects.
 pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
@@ -804,13 +840,7 @@ pub fn stage_reads(start: &SimStore, end: &SimStore, report: &mut LogicReport) {
                 }
             }
         }
-        // Each parent's children once, however many of them went.
-        let parents: BTreeSet<ObjectId> =
-            report.removed.iter().filter(|d| has(d)).filter_map(|&d| start.parent(d)).collect();
-        for p in parents {
-            reads.insert(p);
-            reads.extend(start.children(p));
-        }
+        reads.extend(report.removed.iter().filter(|d| has(d)).filter_map(|&d| start.parent(d)));
         t.reads = reads.into_iter().filter(|o| !has(o)).collect();
     }
 }
@@ -917,12 +947,28 @@ impl Move {
         let (object, live) = (self.object, !self.stone);
         [Some(self.from), to].into_iter().flatten().filter(move |_| live).map(move |c| (object, c))
     }
+
+    /// Its object, unless that is a tombstone.
+    pub(crate) fn live(&self) -> Option<ObjectId> {
+        (!self.stone).then_some(self.object)
+    }
+}
+
+/// The component of the new version `new` that takes the rows of the old version's `old`: the one of its name. A shader has
+/// one component in each version and no tag, so its takes them whatever its author calls it now.
+pub fn heir<'a>(old: &ComponentDesc, new: &'a [ComponentDesc]) -> Option<&'a ComponentDesc> {
+    let alone = || match new {
+        [d] if d.name() != TAG_NAME && old.name() != TAG_NAME => Some(d),
+        _ => None,
+    };
+    new.iter().find(|d| d.name() == old.name()).or_else(alone)
 }
 
 /// Maps `row` of `old` onto `new` (7.9): a field with the same name, kind, count, unit and link type copies; anything
-/// else starts at zero, so a link whose type changed is empty. Returns the new row and the losses: a non-zero field zeroed or dropped. Padding is never a loss.
+/// else starts at its default, zero for most, so a link whose type changed is empty. Returns the new row and the losses:
+/// a field that wasn't at its old default and is reset or dropped. Padding is never a loss.
 fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Vec<Loss>) {
-    let mut out = vec![0u8; new.size()];
+    let (mut out, was) = (new.new_row(), old.new_row());
     let mut losses = Vec::new();
     for f in old.fields().iter().filter(|f| !f.name.starts_with('_')) {
         let at = f.offset as usize;
@@ -933,7 +979,7 @@ fn map_row(old: &ComponentDesc, new: &ComponentDesc, row: &[u8]) -> (Vec<u8>, Ve
             Some(g) if g.carries(f) => {
                 out[g.offset as usize..g.offset as usize + len].copy_from_slice(bytes);
             }
-            Some(_) | None if bytes.iter().all(|&b| b == 0) => {}
+            Some(_) | None if *bytes == was[at..at + len] => {}
             Some(_) => losses.push(Loss { component: old.name().into(), field: Some(f.name.clone()), zeroed: true }),
             None => losses.push(Loss { component: old.name().into(), field: Some(f.name.clone()), zeroed: false }),
         }
@@ -1028,7 +1074,7 @@ impl World {
         &mut self,
         asset: AssetId,
         source: BlobRef,
-        local: bool,
+        kind: Kind,
         components: &[ComponentDesc],
         modes: &[crate::per_player::Declared],
         ran: Option<Ran>,
@@ -1040,21 +1086,29 @@ impl World {
         if !self.script_fits(None) {
             return Err(Reason::TooManyScripts { limit: MAX_SCRIPTS as u32 });
         }
-        self.register_script(&asset, &Hash(source.hash), components)?;
+        if kind == Kind::Shader {
+            // What it takes, by its own block: a home's file can say anything.
+            let own = self.blobs().get(&source).and_then(|b| crate::shader::Shader::read(&b).ok());
+            let own = own.map(|s| s.component(&asset, &Hash(source.hash)));
+            if ran.is_some() || !modes.is_empty() || own.is_none() || components.first() != own.as_ref() {
+                return Err(Reason::Invalid { field: None });
+            }
+        }
+        self.register_script(&asset, &Hash(source.hash), components, kind)?;
         let mut ids: Vec<ComponentId> = components.iter().map(|d| d.id()).collect();
         ids.sort();
         self.set_declared(&ids, modes);
-        let entry = IdleScript { version: crate::world::GENESIS, source, components: ids, ran, local, by };
+        let entry = IdleScript { version: crate::world::GENESIS, source, components: ids, ran, kind, by };
         Arc::make_mut(&mut self.idle).insert(asset, entry);
         Ok(())
     }
 
     /// Takes away the idle entry of `a` if a commit made it, it never ran and nothing holds its data: otherwise every
     /// failed try of someone writing a script would stay in the world and count toward [`MAX_SCRIPTS`]. One that a saved
-    /// domain brought stays.
+    /// domain brought stays, and so does a shader, which a material names only once it's there.
     pub(crate) fn drop_unused_idle(&mut self, a: &AssetId) {
         let Some(i) = self.idle_of(a) else { return };
-        if i.version == crate::world::GENESIS || i.ran.is_some() {
+        if i.version == crate::world::GENESIS || i.ran.is_some() || i.kind == Kind::Shader {
             return;
         }
         let ours = i.components.clone();
@@ -1100,18 +1154,23 @@ impl World {
     }
 
     /// Registers `components` for asset `asset` at version `v` (7.9's `Register`): every id derived from `v`, none
-    /// in engine space, exactly one tag; the same description and asset again is a no-op, one whose script was removed
+    /// in engine space, exactly one tag, or for a shader one component and no tag; the same description and asset again is a no-op, one whose script was removed
     /// goes to this asset, and anything else under a registered id is a collision. `Invalid` otherwise, with nothing changed.
     pub(crate) fn register_script(
         &mut self,
         asset: &AssetId,
         v: &Hash,
         components: &[ComponentDesc],
+        kind: Kind,
     ) -> Result<(), Reason> {
         let invalid = || Reason::Invalid { field: None };
-        if components.iter().filter(|d| d.name() == TAG_NAME).count() != 1 {
+        let tags = components.iter().filter(|d| d.name() == TAG_NAME).count();
+        let right = if kind == Kind::Shader { (tags, components.len()) == (0, 1) } else { tags == 1 };
+        if !right {
             return Err(invalid());
         }
+        // What their ids are made from.
+        let v = &if kind == Kind::Shader { crate::shader::of_asset(asset, v) } else { *v };
         for d in components {
             let want = script_component_id(v, d.name(), d.fields().to_vec()).ok_or_else(invalid)?;
             // No `.` outside the tag and the marks, so no script component can pose as an engine one (`pe.X`,
@@ -1157,14 +1216,13 @@ impl World {
         let reg = self.store.registry();
         // A new version starts on every object, also where the old one was stopped (logic.md 3.6).
         let kept = |od: &ComponentDesc| od.name() != STOPS_NAME;
-        let map = |od: &ComponentDesc, row: &[u8]| match new.iter().filter(|_| kept(od)).find(|d| d.name() == od.name())
-        {
+        let map = |od: &ComponentDesc, row: &[u8]| match heir(od, new).filter(|_| kept(od)) {
             Some(nd) => {
                 let (b, l) = map_row(od, nd, row);
                 (Some((nd.id(), b)), if od.name() == MARKS_NAME { Vec::new() } else { l })
             }
             // Marks are never the author's data.
-            None if is_kept_for_it(od.name()) || row.iter().all(|&b| b == 0) => (None, Vec::new()),
+            None if is_kept_for_it(od.name()) || *row == od.new_row() => (None, Vec::new()),
             None => (None, vec![Loss { component: od.name().into(), field: None, zeroed: false }]),
         };
         for &o in old {
@@ -1225,10 +1283,7 @@ impl World {
         }
         for (k, r) in self.cycle_pins.iter() {
             let Some(od) = old_of(k) else { continue };
-            let to = new
-                .iter()
-                .find(|d| d.name() == od.name())
-                .map(|nd| crate::cycle_pins::PinKey { component: nd.id(), ..k.clone() });
+            let to = heir(od, new).map(|nd| crate::cycle_pins::PinKey { component: nd.id(), ..k.clone() });
             match to {
                 Some(to) if !pins.contains_key(&to) => {
                     pins.insert(to, *r);
@@ -1265,8 +1320,7 @@ impl World {
         // `None`: not an old component, untouched. `Some(Err)`: dropped, with its component's and field's names.
         let remap = |c: ComponentId, field: u16| -> Option<Result<(ComponentId, u16), (String, String)>> {
             let od = old.contains(&c).then(|| reg.get(c)).flatten()?;
-            let to = (new.iter().find(|d| d.name() == od.name()))
-                .and_then(|nd| map_field(od, nd, field).map(|j| (nd.id(), j)));
+            let to = heir(od, new).and_then(|nd| map_field(od, nd, field).map(|j| (nd.id(), j)));
             let name = od.fields().get(usize::from(field)).map_or_else(String::new, |f| f.name.clone());
             Some(to.ok_or_else(|| (od.name().to_string(), name)))
         };
@@ -1374,18 +1428,38 @@ impl World {
         self.claim_of(obj).is_none_or(|c| c.member == who) && self.protected_by(obj).is_none_or(|o| o == who)
     }
 
-    /// The owner whose protection (7.8) covered a deleted object: its tombstone's own `Protection` row, else its
-    /// nearest ancestor's, live or tombstoned.
+    /// The owner whose protection (7.8) covered a deleted object when it was deleted.
     pub(crate) fn stone_protected_by(&self, obj: ObjectId) -> Option<MemberKey> {
-        let mut at = obj;
-        for _ in 0..=crate::world::DEPTH_LIMIT_MAX {
-            let Some(stone) = self.tombstone(at) else { return self.protected_by(at) };
-            if let Some((_, row, _)) = stone.rows.iter().find(|(c, _, _)| *c == ids::PROTECTION) {
-                return Some(MemberKey(row[..32].try_into().ok()?));
-            }
-            at = stone.parent?;
+        self.tombstone(obj)?.owner
+    }
+
+    /// Puts the components of `new` in the place of those of `old` they take over from ([`heir`]) in every [`Active`]'s list of
+    /// what is off (3.2c), a tombstone's too; one that has no successor drops out. Returns the live objects it changed. Call it
+    /// before the rows move: a tombstone is found by them.
+    pub(crate) fn relist_off(&mut self, old: &[ComponentId], new: &[ComponentDesc]) -> Vec<ObjectId> {
+        let reg = Arc::clone(self.store.registry());
+        let next = |c: ComponentId| match reg.get(c).filter(|_| old.contains(&c)) {
+            Some(od) => heir(od, new).map(|d| d.id()),
+            None => Some(c),
+        };
+        let relisted = |a: &Active| {
+            let changes = a.listed().any(|c| next(c) != Some(c));
+            changes.then(|| a.listing(a.listed().filter_map(next)).expect("no more than there were"))
+        };
+        let live: Vec<_> = self.store.iter::<Active>().filter_map(|(o, a)| Some((o, relisted(a)?))).collect();
+        for &(o, a) in &live {
+            self.store.insert(o, a).expect("a row of its component");
         }
-        None
+        let gone: Vec<ObjectId> = self.tombstones.with(old).map(|t| t.0).collect();
+        for o in gone {
+            let had = self.tombstone(o).map(|t| t.active()).and_then(|a| relisted(&a));
+            let Some(a) = had else { continue };
+            Arc::make_mut(&mut self.tombstones).change(&o, |stone| {
+                let row = stone.rows.iter_mut().find(|r| r.0 == ids::ACTIVE).expect("it lists something");
+                row.1 = bytemuck::bytes_of(&a).to_vec();
+            });
+        }
+        live.into_iter().map(|(o, _)| o).collect()
     }
 
     /// Applies `moves` as op `op` of entry `entry`: each moved row takes the commit as its row version and keeps its
@@ -1412,7 +1486,7 @@ impl World {
                 self.store.insert_raw(to, m.object, &bytes).map_err(|_| Reason::Invalid { field: None })?;
                 self.store.set_row_version(to, m.object, RowVersion { tag, ..v });
             }
-            self.touch(m.object, Version { entry, op }, false);
+            self.touch(m.object, Version { entry, op });
         }
         Ok(())
     }
@@ -1476,6 +1550,7 @@ impl World {
             guests: Arc::clone(&self.guests),
             guest_limits: self.guest_limits(),
             guest_scripts: self.modules.iter().filter(|(_, m)| m.by.guest).map(|(a, m)| (*a, m.by.key)).collect(),
+            steps_before: self.steps_before,
         };
         let guard: StageGuard = Arc::new(move |o: ObjectId| held.contains(&o));
         let faulted: BTreeSet<AssetId> =
@@ -1490,32 +1565,17 @@ impl World {
         // Without `logic_stage` first there is no stage-start state and the removed objects would leave no tombstones:
         // a wiring slip, loud in debug builds (@chunks-reviewer's code Low 2).
         debug_assert!(self.stage_start.is_some(), "after_logic without logic_stage");
-        let mut start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
+        let start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
         let mut fp = Footprint::default();
         let expires =
             Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));
         let removed: BTreeSet<ObjectId> = report.removed.iter().copied().collect();
-        let mut places: BTreeMap<ObjectId, u32> = BTreeMap::new();
         let mut stones = Vec::new();
         for &d in &report.removed {
             // An object created and removed in this stage has no stage-start record and leaves no tombstone.
-            if !start.exists(d) {
-                continue;
+            if start.exists(d) {
+                stones.push((d, crate::apply::tombstone_of(&start, d, EntryRef(Hash::ZERO), frame, expires)));
             }
-            let up = start.parent(d);
-            let place = match up {
-                Some(p) if !removed.contains(&p) => {
-                    start.list_places(p);
-                    start.index_in(p, d).unwrap_or(0) as u32
-                }
-                Some(p) => {
-                    let n = places.entry(p).or_insert(0);
-                    *n += 1;
-                    *n - 1
-                }
-                None => 0,
-            };
-            stones.push((d, crate::apply::tombstone_of(&start, d, EntryRef(Hash::ZERO), frame, expires, up, place)));
         }
         crate::per_player::bury(&mut self.per_player, &mut stones);
         if !stones.is_empty() {
@@ -1574,6 +1634,10 @@ impl World {
         for &o in &report.orphaned {
             fp.reparented.push((o, true));
         }
+        // What a destroy left behind may have come out of a folder, or from under something that is off, and so into play.
+        if !report.orphaned.is_empty() {
+            fp.rows.extend(self.settle_switched(&start, frame));
+        }
         // A set, since scripts can write thousands of rows in a step, some more than once.
         let mut moved = BTreeSet::new();
         for &(c, o) in &report.written {
@@ -1590,10 +1654,10 @@ mod tests {
     use super::*;
 
     /// `stage_reads` adds what `after_logic` reads for a script's commands: the spawner's ancestors (the created
-    /// object's `SimSize`) and the removed object's stage-start parent and siblings (the tombstone's place), keeps them
+    /// object's `SimSize`) and the removed object's stage-start parent, keeps them
     /// apart from the touched objects, and adds nothing to a script that neither created nor removed.
     #[test]
-    fn stage_reads_add_the_spawners_ancestors_and_the_tombstones_neighbours() {
+    fn stage_reads_add_the_spawners_ancestors_and_the_tombstones_parent() {
         let o = ObjectId::from_u128;
         let mut start = SimStore::new(Arc::new(pe_sim::Registry::new()), 1);
         for k in 1..=6 {
@@ -1619,7 +1683,7 @@ mod tests {
             ..LogicReport::default()
         };
         stage_reads(&start, &end, &mut report);
-        assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(6), o(9)]);
+        assert_eq!(report.scripts[0].reads, [o(1), o(2), o(4), o(9)]);
         assert_eq!(report.scripts[1].reads, []);
     }
 
@@ -1749,15 +1813,15 @@ mod tests {
             source: BlobRef { hash: [5; 32], len: 64 },
             components: vec![ComponentId(1 << 40), ComponentId(1 << 41)],
             ran: Some(Ran { born: 4, changed: 9 }),
-            local: false,
+            kind: Kind::Shared,
             by: Author { key: MemberKey([7; 32]), guest: true },
         };
         let p = pending();
-        for (local, ran) in [(false, entry.ran), (true, None)] {
-            let i = IdleScript { local, ran, ..entry.clone() };
+        for (kind, ran) in [(Kind::Shared, entry.ran), (Kind::Local, None)] {
+            let i = IdleScript { kind, ran, ..entry.clone() };
             for with in [None, Some(&p)] {
                 let b = modules_value(TableValue { idle: Some(&i), pending: with, ..Default::default() });
-                assert_eq!(b[0], 8 | (u8::from(with.is_some()) << 1) | (u8::from(local) << 2));
+                assert_eq!(b[0], 8 | (u8::from(with.is_some()) << 1) | ((kind as u8) << 2));
                 assert_eq!(modules_value_from(&b), Some((None, Some(i.clone()), with.cloned())));
             }
         }

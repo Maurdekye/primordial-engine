@@ -6768,7 +6768,7 @@ impl Sim {
                 let shown = self.local.as_ref().filter(|_| self.present);
                 // What the player's own values are drawn over, in the domain shown.
                 if let Some(l) = shown {
-                    crate::own_looks::show(l.chain.me(), &l.own.values, s.per_player_shared());
+                    crate::own_looks::show(l.chain.me(), &l.own.values, &s);
                 }
                 // The newest predicted state for this machine's local scripts.
                 if let Some(t) = &self.local_scripts {
@@ -7083,6 +7083,9 @@ impl Sim {
                 shared.index_edit(r.entry, Arc::new(tx), e.entry.payload.len());
             }
         }
+        use pe_api::api::WorldSource;
+        let source = crate::api::ApiWorld(shared.clone());
+        api.ports.log.place(&source.latest(), &|e| source.edit(e));
     }
 
     fn count_hold(&mut self, caught_up: bool) {

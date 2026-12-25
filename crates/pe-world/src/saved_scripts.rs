@@ -22,7 +22,7 @@ use crate::per_player::{
     Declared, MAX_DECLARED, MAX_PER_OBJECT, Mode, ModeKey, ModeRow, Selector, declared_bytes, declared_canonical,
     declared_from,
 };
-use crate::script::{AssetId, Author, MAX_SCRIPTS, Ran, declared_fit, is_kept_for_it, script_component_id};
+use crate::script::{AssetId, Author, Kind, MAX_SCRIPTS, Ran, declared_fit, is_kept_for_it, script_component_id};
 use crate::world::World;
 
 /// The most components one saved script may declare, its tag among them.
@@ -34,7 +34,7 @@ pub struct SavedScript {
     pub asset: AssetId,
     /// The source archive of the version that ran; its bytes are among the content's blobs.
     pub source: BlobRef,
-    pub local: bool,
+    pub kind: Kind,
     /// Its components, in id order, its tag among them.
     pub components: Vec<ComponentDesc>,
     /// The modes its version declares for its components' fields, in (component, field) order.
@@ -93,17 +93,16 @@ impl Kept {
 /// script could never be built again.
 pub(crate) fn scripts_of(world: &World) -> BTreeMap<AssetId, SavedScript> {
     let registry = world.store().registry();
-    let running = world
-        .modules()
-        .iter()
-        .map(|(a, m)| (a, m.source, m.local, &m.components, Some(Ran { born: m.born, changed: m.changed }), m.by));
-    let idle = world.idle_scripts().iter().map(|(a, i)| (a, i.source, i.local, &i.components, i.ran, i.by));
+    let running = world.modules().iter().map(|(a, m)| {
+        (a, m.source, Kind::of(m.local), &m.components, Some(Ran { born: m.born, changed: m.changed }), m.by)
+    });
+    let idle = world.idle_scripts().iter().map(|(a, i)| (a, i.source, i.kind, &i.components, i.ran, i.by));
     (running.chain(idle))
         .filter(|(_, source, ..)| world.blobs().get(source).is_some())
-        .map(|(&asset, source, local, ids, ran, by)| {
+        .map(|(&asset, source, kind, ids, ran, by)| {
             let components = ids.iter().filter_map(|&c| registry.get(c).cloned()).collect();
             let declared = world.per_player().declared_of(ids);
-            (asset, SavedScript { asset, source, local, components, declared, ran, by })
+            (asset, SavedScript { asset, source, kind, components, declared, ran, by })
         })
         .collect()
 }
@@ -220,7 +219,7 @@ impl Scripts {
     pub(crate) fn put_into(&self, w: &mut World, real: impl Fn(u32) -> Option<ObjectId>) -> Vec<AssetId> {
         let mut refused = Vec::new();
         for s in &self.scripts {
-            if w.add_idle_script(s.asset, s.source, s.local, &s.components, &s.declared, s.ran, s.by).is_err() {
+            if w.add_idle_script(s.asset, s.source, s.kind, &s.components, &s.declared, s.ran, s.by).is_err() {
                 refused.push(s.asset);
             }
         }
@@ -298,7 +297,7 @@ impl Scripts {
         w.extend_from_slice(&s.asset);
         w.extend_from_slice(&s.source.hash);
         w.extend_from_slice(&s.source.len.to_le_bytes());
-        w.push(u8::from(s.local));
+        w.push(s.kind as u8);
         count(&mut w, s.components.len());
         for d in &s.components {
             w.extend_from_slice(&d.id().0.to_le_bytes());
@@ -379,16 +378,20 @@ impl Scripts {
         let mut r = Rd(bytes);
         let asset: AssetId = r.arr()?;
         let source = BlobRef { hash: r.arr()?, len: u64::from_le_bytes(r.arr()?) };
-        let local = r.flag()?;
+        let kind = Kind::from_code(r.arr::<1>()?[0])?;
         if source.len > u64::from(crate::source::MAX_SOURCE_BYTES) || !has(&source) {
             return None;
         }
+        let v = Hash(source.hash);
+        let v = if kind == Kind::Shader { crate::shader::of_asset(&asset, &v) } else { v };
         let mut components: Vec<ComponentDesc> = Vec::new();
         for _ in 0..r.count(MAX_COMPONENTS)? {
             let id = ComponentId(u128::from_le_bytes(r.arr()?));
             let d = crate::import::decode_desc(id, r.lp()?)?;
-            let derived = script_component_id(&Hash(source.hash), d.name(), d.fields().to_vec());
-            if derived != Some(id) || components.last().is_some_and(|l| l.id() >= id) {
+            let derived = script_component_id(&v, d.name(), d.fields().to_vec());
+            // Only a shader's has defaults: no commit makes a script's with one.
+            let default = kind != Kind::Shader && d.default_row().is_some();
+            if default || derived != Some(id) || components.last().is_some_and(|l| l.id() >= id) {
                 return None;
             }
             components.push(d);
@@ -430,8 +433,12 @@ impl Scripts {
         if !sorted || !pins.keys().all(|k| k.script == asset) || !r.0.is_empty() {
             return None;
         }
+        // A shader has its one component and never ran (7.9c).
+        if kind == Kind::Shader && (components.len(), declared.len(), pins.len(), ran) != (1, 0, 0, None) {
+            return None;
+        }
         Some(Scripts {
-            scripts: vec![SavedScript { asset, source, local, components, declared, ran, by: Author::LOGIC }],
+            scripts: vec![SavedScript { asset, source, kind, components, declared, ran, by: Author::LOGIC }],
             rows,
             modes,
             pins,
@@ -441,14 +448,15 @@ impl Scripts {
     /// These scripts joined by `other`, whose items were appended after `base` others: a script both
     /// have in the same version stays as these have it. One they have in another version is left out with its rows, which
     /// are counted. One whose source another script here has joins that script, under its id: a component's id follows
-    /// from the source alone, so a second script of the same source couldn't hold its own rows. One that is new here has
-    /// never run here: the steps it ran at were another domain's.
+    /// from the source alone, so a second script of the same source couldn't hold its own rows. (A shader's follows from its
+    /// own id too, so it stays one of its own.) One that is new here has never run here: the steps it ran at were another domain's.
     pub(crate) fn appended(&mut self, other: &Scripts, base: u32) -> usize {
         let mut lost = 0;
         // `other`'s scripts that are here now, each with its id here.
         let mut taken: BTreeMap<AssetId, AssetId> = BTreeMap::new();
         for s in &other.scripts {
-            if let Some(m) = self.scripts.iter().find(|m| m.source == s.source) {
+            let same = |m: &&SavedScript| m.source == s.source && (m.asset == s.asset || s.kind != Kind::Shader);
+            if let Some(m) = self.scripts.iter().find(same) {
                 taken.insert(s.asset, m.asset);
             } else if let Err(i) = self.scripts.binary_search_by_key(&s.asset, |m| m.asset) {
                 self.scripts.insert(i, SavedScript { ran: None, by: Author::LOGIC, ..s.clone() });

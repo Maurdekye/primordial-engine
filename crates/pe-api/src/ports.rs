@@ -42,6 +42,10 @@ pub trait Snapshot: Send + Sync {
     }
     /// Children in their order.
     fn children(&self, id: ObjectId) -> Vec<ObjectId>;
+    /// A mark of which children it has, whatever their order (`pe_world::WorldSnapshot::children_mark`).
+    fn children_mark(&self, _id: ObjectId) -> u128 {
+        0
+    }
     /// One component's fields as JSON, positions given relative to `frame` (`"parent"`, an object, `"me"`,
     /// `"world_origin"`; a root's default is its exact `"pos"`, api.md 4.4).
     fn fields(&self, id: ObjectId, component: &str, frame: &ObjRef) -> Option<BTreeMap<String, Json>>;
