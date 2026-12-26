@@ -131,7 +131,7 @@ def test_args(argv, kind):
 def check_args(crates, features):
     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
         raise Bad("a check row names its crates: `crates pe-app pe-world`")
-    args = ["check", "--locked", "--all-targets"]
+    args = ["check", "--locked", "--all-targets", "--keep-going"]
     for c in crates:
         args += ["-p", c]
     return args + (["--features", ",".join(features)] if features else [])
