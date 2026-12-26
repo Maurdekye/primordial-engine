@@ -1,0 +1,537 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "da1ccb24a5d2267a23d95a16e9da524c8df47276",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "a_picture_says_nothing_once_it_is_stored",
+    "--exact"
+   ],
+   "fails": [
+    "a_picture_says_nothing_once_it_is_stored"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c6ea171cdf0dde9c72377ce8127a8335d827f79d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "the_picture_itself_is_the_same",
+    "--exact"
+   ],
+   "fails": [
+    "the_picture_itself_is_the_same"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c4e3ef767ae5324cb04776941d2113662cae791c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "a_picture_says_nothing_once_it_is_stored",
+    "--exact"
+   ],
+   "fails": [
+    "a_picture_says_nothing_once_it_is_stored"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5c85066248bf824b5f38443272ebbc5f5d6328bb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "an_iphone_s_photograph_is_overwritten_where_it_says_something",
+    "--exact"
+   ],
+   "fails": [
+    "an_iphone_s_photograph_is_overwritten_where_it_says_something"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "68336830b5bbe98540daac98cf8ae2a867293ecb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "an_iphone_s_photograph_is_overwritten_where_it_says_something",
+    "--exact"
+   ],
+   "fails": [
+    "an_iphone_s_photograph_is_overwritten_where_it_says_something"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f855421efc10cd29fd7979a9895759a46f83b0b6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e6da458be26124328b2d33fa52d91cb0edb69af7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "628d227132ef3afa33beb0962fa7b70304546ca9",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f678d7f6c091672069bb3cc282d03a0fad34fdb2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b6aaac671cd4096e88061fbc5ebbc9d9c8dc06b2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f99ef6469c90be7cba2241c77f26326061f5268c",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "23890f3869cab67633b48f26d4834a8dfe5baa94",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid",
+    "--exact"
+   ],
+   "fails": [
+    "nothing_is_left_in_an_iphone_s_photograph_unsaid"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "25529c4b4944d5478c3b9f110b2f7ee2cf74ae14",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "half_a_photograph_is_shared_and_its_notes_alone_are_not",
+    "--exact"
+   ],
+   "fails": [
+    "half_a_photograph_is_shared_and_its_notes_alone_are_not"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b7a6cfde97e732f84b1d22ce6ff4ba6bb2d000de",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "185d20382bec585c1dbdff6c54baee1b0ace8c94",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::subtitles_stay_unless_they_are_the_route",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::subtitles_stay_unless_they_are_the_route"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e0af7867070fae50013ccfdf36d927f076acd561",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::subtitles_stay_unless_they_are_the_route",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::subtitles_stay_unless_they_are_the_route"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "11c8d9b5ec45cadcc48e358bab31c43acfd8aee6",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_song_keeps_what_makes_it_a_song",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_song_keeps_what_makes_it_a_song"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "09f20a052ba109250ceacce7464ae848cad0cdc7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_song_keeps_what_makes_it_a_song",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_song_keeps_what_makes_it_a_song"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7f863345e869055e40cc56712226e14aaba396c8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_song_keeps_what_makes_it_a_song",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_song_keeps_what_makes_it_a_song"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b728a0b956f1b2b323ee900f4fd84ea74ffd6d2d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_cannot_be_followed_is_left_alone",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_cannot_be_followed_is_left_alone"
+   ],
+   "patch": "t20.patch"
+  },
+  {
+   "name": "red 21",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "a61cbdc85f031bc1524c23066923139ef5bff729",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_cannot_be_followed_is_left_alone",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_cannot_be_followed_is_left_alone"
+   ],
+   "patch": "t21.patch"
+  },
+  {
+   "name": "red 22",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "9beae2de2cd86a26fc1b357f41980d7006a44360",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_cannot_be_followed_is_left_alone",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_cannot_be_followed_is_left_alone"
+   ],
+   "patch": "t22.patch"
+  },
+  {
+   "name": "red 23",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "1d2a527a50c97c6ea731db5d57ae6eed360009e8",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::no_broken_film_is_too_much",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::no_broken_film_is_too_much"
+   ],
+   "patch": "t23.patch"
+  },
+  {
+   "name": "red 24",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7bad93dff2a7f2d44e60ab4604ba99f9220dddeb",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_film_can_t_ask_for_work_without_end",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_film_can_t_ask_for_work_without_end"
+   ],
+   "patch": "t24.patch"
+  },
+  {
+   "name": "red 25",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d099dcdcb6861b5e4d3c03a8e1034b1f420a2f23",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_film_can_t_ask_for_work_without_end",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_film_can_t_ask_for_work_without_end"
+   ],
+   "patch": "t25.patch"
+  },
+  {
+   "name": "red 26",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "3441d4dd3fcdb2972e18b21dc495ba43efe778d5",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_cannot_be_followed_is_left_alone",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_cannot_be_followed_is_left_alone"
+   ],
+   "patch": "t26.patch"
+  }
+ ]
+}

@@ -2062,7 +2062,8 @@ panel sits to the right of the menu's, turned 20 degrees toward the head, and is
 An artifact (the user's artifacts principle; @coordinator-opus's D1 to D5): a small slab named `Archive` (a placeholder
 name), one of the built-ins, as the Index is, so it is taken out or added to My Domain like any of them (crate::archive).
 
-- **Its panel** shows beside the hand that holds it, only on this machine. The other hand's trigger clicks it, or the
+- **Its panel** shows beside the hand that holds it, only on this machine; in the window it is in the picture, right of
+  its middle, as is the Index's and a held file's (`artifact::place`). The other hand's trigger clicks it, or the
   mouse in the window. It starts with the folders the player allowed, then their home folder and drives (`/` on Linux)
   to look for others, and lists folders and the files something in the game can use, 8 to a page, saying how many
   others it left out. Hidden files and folders are never listed.
@@ -2826,6 +2827,11 @@ as a new device / object automstically"). `crate::media` makes the object:
   in front of the player, facing them. Copies are saved where the Archive saves, in the Gnosarium folder.
 - **What a file is** comes from its first bytes, never from its name. One that says it is a sound or a picture and doesn't
   decode is a card. The game never runs a file, and opens none but with its decoders.
+- **What it says about whoever made it** (where, when, with what) is taken out before it is stored (blobs.md 2a). A damaged
+  picture isn't shared. Nothing asks before a file is shared (the user's ruling, 2026-12-25). Below the
+  files of a folder stands "Files you choose are shared with everyone here, with their names.", and after sharing one that may still
+  say it, also one of a kind that nobody looks into yet (FLAC, Ogg and WAV sounds, 3D files, documents, archives), the player
+  reads "This file may still say where and when it was made."
 - **Its bytes** go into this machine's store in chunks before the edit is made, and the others fetch them (blobs.md 2a). A
   card shows how much has come.
 - **The buttons on a sound** (`crate::mediaui`): aim within 5 m and press. A press is an ordinary edit of the `Playback`, so

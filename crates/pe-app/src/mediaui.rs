@@ -166,9 +166,9 @@ impl MediaUi {
         let spec = PanelSpec { left: true, title: Some(name.to_string()), buttons: Vec::new(), lines };
         let scale = PANEL_SCALE * input.scale;
         let aside = if hand == 0 { -ASIDE } else { ASIDE };
-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
+        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
+        (p.spec, p.scale) = (spec, scale);
+        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
         out.overlays.push(p.overlay(None, None));
     }
 }
