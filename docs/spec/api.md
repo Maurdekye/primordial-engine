@@ -615,7 +615,9 @@ field; `add` is `SetRow` (with a row `Version` precondition unless `replace`); `
   - a drawn mesh (`Renderer.mesh`) also takes a built-in one by name, `"box"`, `"sphere"`, `"capsule"` or `"flat"`,
     and a query shows it so;
   - a field that takes a file (`Standard`'s maps, `Sound.asset`, `File.content`) takes the file's own bytes, at most 16
-    MiB: they go into the store as its manifest and chunks (blobs.md 2a), and a query shows the manifest's hash;
+    MiB: they go into the store as its manifest and chunks (blobs.md 2a), and a query shows the manifest's hash. What the
+    file says about whoever took it is taken out first (blobs.md 2a), so it may come out shorter, and a picture that
+    can't be followed is refused `invalid`. A file that may still say it goes through with a note;
   - **the author's machine checks what a file is** (`x-link`, 5.6; world-model.md 3.6a), by its first bytes: one of the
     wrong kind is refused `invalid` with what it is and what the field takes ("Standard.color_map takes a Texture2D, and
     this is a sound."). If this machine has a file's manifest but not its bytes, the change goes through with a note

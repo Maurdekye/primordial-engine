@@ -765,7 +765,7 @@ pub(crate) fn bytes_text(len: u64) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use pe_world::file::{CHUNK, take_in};
+    use pe_world::file::{CHUNK, store_as_it_is, take_in};
 
     /// A `w` x `h` PNG, red on its left half and blue on its right.
     pub(crate) fn png(w: u32, h: u32) -> Vec<u8> {
@@ -1376,7 +1376,7 @@ pub(crate) mod tests {
     #[test]
     fn a_file_that_isn_t_a_picture_says_so() {
         let here = BlobStore::default();
-        let (r, _) = take_in(&mut &b"\x89PNG\r\n\x1a\n and nonsense"[..], &here).unwrap();
+        let (r, _) = store_as_it_is(b"\x89PNG\r\n\x1a\n and nonsense", &here);
         let store = MeshStore::default();
         store.follow(&here);
         let faces = Faces::new(store, Hidden::new(crate::settings::Settings::in_memory()));
