@@ -450,6 +450,7 @@ fn ui_input(
         camera_parent: false,
         parent: pe_render::pose::WorldPose { pos: rig.pos, rot: pe_render::pose::quat(rig.rotation) },
         scale: f64::from(rig.scale),
+        aspect: 1.0,
         rays,
         toggled: frame.menu_toggled,
         wrist: frame.hands[0].map(|h| pe_render::pose::rig_to_world(rig, &h)),

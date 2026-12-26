@@ -4656,6 +4656,7 @@ mod tests {
             now: HostTime(0),
             head,
             scale: 1.0,
+            aspect: 16.0 / 9.0,
             rays,
             toggled,
             wrist: wrist.then(|| pe_render::pose::rig_to_world(&rig, &grip)),

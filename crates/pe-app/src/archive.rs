@@ -1736,6 +1736,7 @@ f 5 6 12 11\nf 6 1 7 12\n";
                 now: pe_seams::HostTime(0),
                 head,
                 scale: 1.0,
+                aspect: 16.0 / 9.0,
                 rays: vec![ray],
                 toggled: false,
                 wrist: None,

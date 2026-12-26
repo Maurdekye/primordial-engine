@@ -568,6 +568,8 @@ pub struct UiInput {
     pub head: WorldPose,
     /// The rig's scale: panels are sized by it.
     pub scale: f64,
+    /// The width of the window's picture against its height; nothing reads it in VR.
+    pub aspect: f64,
     pub rays: Vec<UiRay>,
     /// The menu was toggled since the last frame (a controller's menu button, the window's key).
     pub toggled: bool,

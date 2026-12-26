@@ -151,6 +151,7 @@ fn main() {
         now: HostTime(2_000_000_000),
         head,
         scale: 1.0,
+        aspect: 16.0 / 9.0,
         rays: vec![UiRay { pointer: 1, origin: hand_at, dir: aim, pressed: false, clicks: 0 }],
         toggled: false,
         wrist: None,

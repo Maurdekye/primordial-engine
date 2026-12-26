@@ -85,25 +85,31 @@ pub fn place(panel: &mut MenuPanel, hand: Pos, input: &UiInput, above: f64, asid
     panel.pose = if input.draw_rays {
         beside_hand(hand, &input.head, above, aside, input.scale)
     } else {
-        in_view(&input.head, panel.size()[1], input.scale)
+        in_view(&input.head, panel.size(), input.aspect, input.scale)
     };
 }
 
-/// A panel's pose in the window's picture: flat to it, to the right of the middle, going with the camera so that the mouse
-/// can reach it. As near as `height` (metres) lets it be seen whole.
-fn in_view(camera: &WorldPose, height: f64, scale: f64) -> WorldPose {
-    let ahead = (height / 2.0 / (IN_PICTURE * HALF_PICTURE)).max(NEAREST * scale);
-    camera.moved(camera.rot * DVec3::new(ahead * RIGHT, 0.0, -ahead)).with_rot(camera.rot)
+/// A panel's pose in the window's picture, which is `aspect` times as wide as high: flat to it, to the right of the middle,
+/// going with the camera so that the mouse can reach it. As near as its `size` (metres) lets it be seen whole, and in a
+/// narrow window nearer to the middle.
+fn in_view(camera: &WorldPose, size: [f64; 2], aspect: f64, scale: f64) -> WorldPose {
+    let half = [HALF_PICTURE * aspect, HALF_PICTURE];
+    let fits = |i: usize| size[i] / 2.0 / (IN_PICTURE * half[i]);
+    let ahead = fits(0).max(fits(1)).max(NEAREST * scale);
+    let right = RIGHT.min(half[0] * TO_THE_EDGE - size[0] / 2.0 / ahead);
+    camera.moved(camera.rot * DVec3::new(ahead * right, 0.0, -ahead)).with_rot(camera.rot)
 }
 
 /// Half the window's picture, up from its middle, a metre ahead: its field of view is 1 radian high.
 const HALF_PICTURE: f64 = 0.546;
-/// How much of that height a panel takes at most.
+/// How much of the picture a panel takes at most, across and up.
 const IN_PICTURE: f64 = 0.85;
 /// The nearest a panel comes to the camera, m at scale 1.
 const NEAREST: f64 = 0.45;
-/// How far to the right of the middle it is, against its distance.
+/// How far to the right of the middle it is, against its distance, where the window is wide enough.
 const RIGHT: f64 = 0.5;
+/// How far towards the picture's edge its outer side goes at most.
+const TO_THE_EDGE: f64 = 0.97;
 
 /// A panel's pose by `hand`, upright, facing `head`: `above` it and `aside` to the right as the head sees it (negative:
 /// the left), both in metres at a rig scale of 1. An artifact's panel goes to its hand's outer side, so what the hand
@@ -122,7 +128,8 @@ pub fn beside_hand(hand: Pos, head: &WorldPose, above: f64, aside: f64, scale: f
 mod tests {
     use super::*;
 
-    /// In the window a panel is whole in the picture, however tall it is and wherever the player looks.
+    /// In the window a panel is whole in the picture, however tall it is, wherever the player looks and however narrow the
+    /// window is. It leaves the middle free where there is room for that.
     #[test]
     fn in_the_window_a_panel_is_whole_in_the_picture() {
         for scale in [0.5, 1.0, 3.0] {
@@ -130,19 +137,21 @@ mod tests {
                 let rot = DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch);
                 let camera = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }.moved(DVec3::new(900.0, 2.0, -7.0));
                 let camera = camera.with_rot(rot);
-                for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
-                    let p = in_view(&camera, size[1], scale);
-                    for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
-                        let corner = p.moved(p.rot * DVec3::new(x * size[0], y * size[1], 0.0)).pos;
-                        let seen = rot.inverse() * offset_vec(corner - camera.pos);
-                        let (across, up) = (seen.x / -seen.z, seen.y / -seen.z);
-                        // Also in a picture of 4 to 3.
-                        let half = (0.5f64).tan();
-                        assert!(
-                            seen.z < 0.0 && up.abs() < half && across.abs() < half * 4.0 / 3.0,
-                            "{size:?} {seen:?}"
-                        );
-                        assert!(across > 0.0, "beside the middle, which stays free: {size:?} {seen:?}");
+                // The last two are half and a quarter of an ordinary screen, side by side.
+                for aspect in [21.0 / 9.0, 16.0 / 9.0, 4.0 / 3.0, 960.0 / 1080.0, 480.0 / 1080.0] {
+                    for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
+                        let p = in_view(&camera, size, aspect, scale);
+                        for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
+                            let corner = p.moved(p.rot * DVec3::new(x * size[0], y * size[1], 0.0)).pos;
+                            let seen = rot.inverse() * offset_vec(corner - camera.pos);
+                            let (across, up) = (seen.x / -seen.z, seen.y / -seen.z);
+                            let half = (0.5f64).tan();
+                            assert!(
+                                seen.z < 0.0 && up.abs() < half && across.abs() < half * aspect,
+                                "{aspect} {size:?} {seen:?}"
+                            );
+                            assert!(across > 0.0 || aspect < 0.8, "beside the middle: {aspect} {size:?} {seen:?}");
+                        }
                     }
                 }
             }

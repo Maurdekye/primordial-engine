@@ -335,6 +335,7 @@ mod tests {
             now,
             head: WorldPose { pos: Pos::ORIGIN.checked_add(Offset([0.0, 1.6, 0.0])).unwrap(), rot: DQuat::IDENTITY },
             scale: 1.0,
+            aspect: 16.0 / 9.0,
             rays: Vec::new(),
             toggled: false,
             wrist,

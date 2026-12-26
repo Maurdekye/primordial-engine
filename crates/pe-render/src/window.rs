@@ -751,6 +751,7 @@ impl DesktopView {
                     camera.pose
                 },
                 scale: f64::from(rig.scale),
+                aspect: f64::from(aspect),
                 rays: vec![crate::menu::UiRay {
                     pointer: 2,
                     origin: camera.pose.pos,
