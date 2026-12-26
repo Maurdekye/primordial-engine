@@ -137,8 +137,8 @@ mod tests {
                 let rot = DQuat::from_rotation_y(yaw) * DQuat::from_rotation_x(pitch);
                 let camera = WorldPose { pos: Pos::ORIGIN, rot: DQuat::IDENTITY }.moved(DVec3::new(900.0, 2.0, -7.0));
                 let camera = camera.with_rot(rot);
-                // The last two are half and a quarter of an ordinary screen, side by side.
-                for aspect in [21.0 / 9.0, 16.0 / 9.0, 4.0 / 3.0, 960.0 / 1080.0, 480.0 / 1080.0] {
+                // The last three are a half, a quarter and less of an ordinary screen, side by side.
+                for aspect in [21.0 / 9.0, 16.0 / 9.0, 4.0 / 3.0, 960.0 / 1080.0, 480.0 / 1080.0, 360.0 / 1080.0] {
                     for size in [[0.2, 0.05], [0.2, 0.6], [0.2, 0.9]].map(|s| s.map(|m| m * scale)) {
                         let p = in_view(&camera, size, aspect, scale);
                         for (x, y) in [(-0.5, -0.5), (-0.5, 0.5), (0.5, -0.5), (0.5, 0.5)] {
