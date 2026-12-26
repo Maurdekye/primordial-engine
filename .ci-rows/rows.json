@@ -1,0 +1,404 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "7f513183bd884226d7bfd6c9af02ee7231384def",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e1970b8cb7305565b66262a1c65155a8772bfa7d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-api",
+    "--lib",
+    "--",
+    "edit::tests::a_link_refuses_the_wrong_kind_of_file_and_says_when_it_can_t_tell",
+    "--exact"
+   ],
+   "fails": [
+    "edit::tests::a_link_refuses_the_wrong_kind_of_file_and_says_when_it_can_t_tell"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "25529c4b4944d5478c3b9f110b2f7ee2cf74ae14",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "media::tests::a_damaged_picture_isn_t_shared_with_what_it_says",
+    "--exact"
+   ],
+   "fails": [
+    "media::tests::a_damaged_picture_isn_t_shared_with_what_it_says"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "eb777ac9733f07acc52cc7b671550257e27f9437",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "media::tests::a_file_that_may_still_say_where_waits_for_a_second_choice",
+    "--exact"
+   ],
+   "fails": [
+    "media::tests::a_file_that_may_still_say_where_waits_for_a_second_choice"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4ba91797553904489df9d56beea1d18336be9b71",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "media::tests::a_file_that_may_still_say_where_waits_for_a_second_choice",
+    "--exact"
+   ],
+   "fails": [
+    "media::tests::a_file_that_may_still_say_where_waits_for_a_second_choice"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8807042197dee3b81560d829d21ba989ed987f09",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::films_that_another_program_made_say_nothing_any_more",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::films_that_another_program_made_say_nothing_any_more"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "29f48c4d67a2f11c39fa70439c92b40aeb15cab7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_no_track_has_goes_too",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_no_track_has_goes_too"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e1c2af7af7c80253550e85d6bfffb4b6ce76cca2",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::what_no_track_has_goes_too",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::what_no_track_has_goes_too"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c3d938ba593465f5bf3fe660b19330dd6f62c509",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_says_nothing_of_its_maker"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f9fa544bc4482b466dac2e65d67e82aece39d17f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_says_nothing_of_its_maker"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d4310fe5b0132ae9f38ee23811813ecde861a199",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_says_nothing_of_its_maker"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "d3e8aeac88c50ea63903f951684eaf27b9de4477",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_that_was_written_as_it_went",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_that_was_written_as_it_went"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ea945c443199761f6e7152677b1432d09c11e34e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::what_cannot_be_followed_is_left_alone",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::what_cannot_be_followed_is_left_alone"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6fe8e97783c7085b3a2abf14f6eeedc6e766b6c0",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_void_fits",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_void_fits"
+   ],
+   "patch": "t14.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ae150bba86ba8c9c043af54f19e99ab10dba15df",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_that_was_written_as_it_went",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_that_was_written_as_it_went"
+   ],
+   "patch": "t15.patch"
+  },
+  {
+   "name": "red 16",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "51fa8763c0151361f3524421ad13e6fb39fcc36b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::matroska::tests::a_film_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::matroska::tests::a_film_says_nothing_of_its_maker"
+   ],
+   "patch": "t16.patch"
+  },
+  {
+   "name": "red 17",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "06c43bdd05e74c12092581a3b746eacd8381250d",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::song::tests::the_lists_behind_a_song_are_cleaned_too",
+    "--exact"
+   ],
+   "fails": [
+    "private::song::tests::the_lists_behind_a_song_are_cleaned_too"
+   ],
+   "patch": "t17.patch"
+  },
+  {
+   "name": "red 18",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "c912df6cac216cce0357d0b540a4f19273753e7f",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::song::tests::a_song_keeps_what_makes_it_a_song",
+    "--exact"
+   ],
+   "fails": [
+    "private::song::tests::a_song_keeps_what_makes_it_a_song"
+   ],
+   "patch": "t18.patch"
+  },
+  {
+   "name": "red 19",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "e02bbb64401d65c912bca1c781d9aeea418f42b7",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::song::tests::a_song_keeps_what_makes_it_a_song",
+    "--exact"
+   ],
+   "fails": [
+    "private::song::tests::a_song_keeps_what_makes_it_a_song"
+   ],
+   "patch": "t19.patch"
+  },
+  {
+   "name": "red 20",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "05dcc9f4224ecdad886af4a52f35bac400444bdd",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::song::tests::the_lists_behind_a_song_are_cleaned_too",
+    "--exact"
+   ],
+   "fails": [
+    "private::song::tests::the_lists_behind_a_song_are_cleaned_too"
+   ],
+   "patch": "t20.patch"
+  }
+ ]
+}

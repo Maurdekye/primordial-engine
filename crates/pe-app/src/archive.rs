@@ -6,7 +6,8 @@
 //!   taken out or added to My Domain like any of them. Any object of its name is an Archive, as any named `Index` is an
 //!   Index ([`crate::index`]).
 //! - **While a local hand holds it** ([`crate::artifact::held`]), its panel floats beside that hand, facing the head,
-//!   and the OTHER hand's pointer clicks it (in the window, the mouse). It lists the places to start, then folders and
+//!   and the OTHER hand's pointer clicks it. In the window the mouse does, so there it stays in the hand without the button,
+//!   and a click beside the panel puts it down ([`UiOutput::stays`]). It lists the places to start, then folders and
 //!   the files something in the game can use, a page at a time ([`pe_import::browse`]).
 //! - **Files only in folders the player allowed** ([`crate::folders`]). Anywhere else it shows folder names alone, with
 //!   "Allow this folder"; an allowed folder has "Stop allowing".
@@ -311,6 +312,9 @@ impl Browser {
                     b.push(Button::new(OBJECTS, "Show its objects"));
                     lines.push("This folder holds a saved domain".into());
                 }
+                if files_shown(*standing) && listing.entries.iter().any(|e| e.kind == EntryKind::File) {
+                    lines.push(EVERYONE.into());
+                }
                 for (i, e) in listing.entries.iter().enumerate().skip(page * PAGE).take(PAGE) {
                     let label = match (e.kind, e.bytes) {
                         (EntryKind::Folder, _) => format!("{}/", e.name),
@@ -377,9 +381,7 @@ impl Browser {
                 }
             }
         }
-        if !self.status.is_empty() {
-            lines.push(self.status.clone());
-        }
+        lines.extend(self.status.lines().map(String::from));
         PanelSpec { left: true, title: Some(title), buttons: b, lines }
     }
 
@@ -492,6 +494,9 @@ impl Browser {
         }
     }
 }
+
+/// What stands below a folder's files. Choosing one asks nothing more.
+const EVERYONE: &str = "Files you choose are shared with everyone here, with their names.";
 
 /// Whether the files of a folder standing so may be shown.
 fn files_shown(standing: Standing) -> bool {
@@ -1192,9 +1197,14 @@ impl Worker {
         let file = self.folders().open(path)?;
         let sink = self.sinks.iter_mut().find(|s| s.takes(&ext)).ok_or("nothing in the game uses it")?;
         let line = sink.picked(vec![file], &self.here, from).pop().unwrap_or(Err("nothing took it".into()))?;
-        Ok(self.queued(line, String::new()))
+        // Below the line, and below the result that takes its place.
+        let below = sink.still_tells().map(|t| format!("\n{t}")).unwrap_or_default();
+        Ok(self.queued(line, below.clone()) + &below)
     }
 }
+
+/// The panel's last line in the window, where the button that took the Archive presses its panel too.
+const PUT_DOWN: &str = "To put it down, click beside this panel";
 
 /// The menu (or nothing) with the Archive: its panel, clicked by the other hand, while a local hand holds one.
 pub struct ArchiveUi {
@@ -1216,15 +1226,30 @@ impl Ui for ArchiveUi {
             self.panel = None;
             return out;
         };
-        let Some((held, hand)) = crate::artifact::held(view, &archive.archives(view)) else {
+        let Some(held) = crate::artifact::held(view, &archive.archives(view)) else {
             self.panel = None;
             return out;
         };
+        self.held(&archive, held, view, input, &mut out);
+        out
+    }
+}
+
+impl ArchiveUi {
+    /// The panel of the Archive `held` by the hand with the pointer `hand`.
+    fn held(
+        &mut self,
+        archive: &Archive,
+        (held, hand): (ObjectId, usize),
+        view: &FrameView,
+        input: &UiInput,
+        out: &mut UiOutput,
+    ) {
         // The holding hand's place: its own pointer's origin, or (in the window) the mouse's.
         let of = |p: usize| input.rays.iter().find(|r| r.pointer == p);
-        let Some(own) = of(hand).or_else(|| of(2)) else { return out };
+        let Some(own) = of(hand).or_else(|| of(2)) else { return };
+        out.stays |= !input.draw_rays;
         let aside = if hand == 0 { -ASIDE } else { ASIDE };
-        let pose = crate::artifact::beside_hand(own.origin, &input.head, ABOVE_HAND, aside, input.scale);
         // Just taken, or held as the player arrived in this domain.
         if self.panel.is_none() || !archive.opened.load(Ordering::Relaxed) {
             archive.open();
@@ -1233,20 +1258,30 @@ impl Ui for ArchiveUi {
         if !shown.brings.is_empty() && !May::here(crate::mydomain::installed().and_then(|s| s.me())).bring {
             shown.not_here();
         }
+        if !input.draw_rays {
+            shown.spec.lines.push(PUT_DOWN.into());
+        }
         let scale = PANEL_SCALE * input.scale;
-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), pose, scale));
-        (p.spec, p.pose, p.scale) = (shown.spec, pose, scale);
+        let p = self.panel.get_or_insert_with(|| MenuPanel::new(shown.spec.clone(), input.head, scale));
+        (p.spec, p.scale) = (shown.spec, scale);
+        crate::artifact::place(p, own.origin, input, ABOVE_HAND, aside);
         // The clicking pointer: the other hand in VR, the mouse in the window. A press the menu took isn't the panel's.
         let clicker = if input.draw_rays { of(1 - hand) } else { of(2) };
         let mut hover = None;
+        let clicker = clicker.filter(|r| !out.took[r.pointer]);
+        // The whole panel takes its presses, also between its buttons, and nothing behind it is pointed at.
+        let on_panel = clicker.filter(|r| p.hit(r.origin, r.dir).is_some());
+        if let Some(r) = on_panel {
+            out.took[r.pointer] = r.clicks > 0 || r.pressed;
+            out.over |= !input.draw_rays;
+        }
         // What it points at: a button, or, while the panel waits for one, the nearest object.
-        let aimed = clicker.filter(|r| !out.took[r.pointer]).and_then(|r| {
+        let aimed = clicker.and_then(|r| {
             let button = p.aimed(r.origin, r.dir).map(|(id, hit)| (r, On::Button(id), hit.distance));
             button.or_else(|| {
                 let reach = crate::index::REACH * input.scale;
                 let markers = pe_render::markers::shown().load(Ordering::Relaxed);
-                let hit = shown
-                    .picking
+                let hit = (shown.picking && on_panel.is_none())
                     .then(|| crate::index::pick(&mut self.near, view, r.origin, r.dir, reach, held, markers))?;
                 hit.map(|(id, at)| (r, On::Object(id), at))
             })
@@ -1274,7 +1309,6 @@ impl Ui for ArchiveUi {
             }
         }
         out.overlays.push(p.overlay(hover, None));
-        out
     }
 }
 
@@ -1399,11 +1433,14 @@ f 5 6 12 11\nf 6 1 7 12\n";
         let mut out = shown(Standing::Outside, false);
         assert_eq!(labels(&out.spec())[4..], ["Allow this folder"]);
         assert!(out.spec().lines.iter().any(|l| l.contains("until you allow it")), "{:?}", out.spec().lines);
+        let says_who = |b: &Browser| b.spec().lines.iter().any(|l| l == EVERYONE);
+        assert!(!says_who(&out) && !says_who(&shown(Standing::Allowed, false)), "no file to choose");
         assert_eq!(out.press(FORGET), None);
         assert_eq!(out.press(ALLOW), Some(Effect::Allow(models.clone())));
         let mut on = shown(Standing::Allowed, true);
         assert_eq!(labels(&on.spec())[4], "Stop allowing this folder");
         assert_eq!(labels(&on.spec()).len(), 8, "with Save an object here, and its two files");
+        assert!(says_who(&on) && says_who(&shown(Standing::Inside, true)));
         assert_eq!(on.press(ALLOW), None);
         assert_eq!(on.press(FORGET), Some(Effect::Forget(models)));
         let _ = std::fs::remove_dir_all(&d);
@@ -1656,9 +1693,8 @@ f 5 6 12 11\nf 6 1 7 12\n";
         assert_eq!(object_name(Path::new("/x/.obj")), ".obj");
     }
 
-    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
-    #[test]
-    fn a_click_on_an_older_panel_is_dropped() {
+    /// The worker over the plane's world, that world's ports, and the test's folder.
+    fn started(tag: &str) -> (Arc<Archive>, crate::api::Ports, PathBuf) {
         let snap = crate::serve::tests::plane();
         let me = MemberKey([1; 32]);
         let facts = crate::api::Facts {
@@ -1667,11 +1703,86 @@ f 5 6 12 11\nf 6 1 7 12\n";
             rate: pe_seams::SimRate::DEFAULT,
             me: Some(me),
         };
-        let d = scratch("stale");
+        let d = scratch(tag);
         let ports = crate::api::Ports::new(snap, facts, || {});
         let domain = Service::new(false, crate::home::Store::at(d.clone()), ports.shared.clone(), Vec::new(), Some(me));
         let folders = Arc::new(Mutex::new(Folders::load(&d)));
-        let a = Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started");
+        (Archive::start(ports.api(), me, Arc::new(domain), folders, Vec::new()).expect("started"), ports, d)
+    }
+
+    /// In the window the Archive is taken with the button that presses its panel: it stays in the hand as the button goes up
+    /// and as the pointer crosses the panel, a click on a button presses it, and one beside the panel puts it down.
+    #[test]
+    fn in_the_window_the_panel_is_pressed_while_the_archive_is_held() {
+        let (a, _ports, d) = started("window");
+        let until = Instant::now() + Duration::from_secs(20);
+        let version = |past: u64| {
+            while a.shown().version <= past {
+                assert!(Instant::now() < until, "{:?}", a.shown());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            a.shown().version
+        };
+        let unopened = version(0);
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let view = crate::index::tests::view(Vec::new());
+        let (mut ui, mut grip) = (ArchiveUi::new(None), pe_render::desktop_hand::MouseGrip::default());
+        // One frame with the button `left`, `clicks` times pressed since the last one: whether the hand is closed.
+        let mut frame = |ui: &mut ArchiveUi, dir: glam::DVec3, left: bool, clicks: u32| {
+            let ray = pe_render::menu::UiRay { pointer: 2, origin: head.pos, dir, pressed: left, clicks };
+            let input = UiInput {
+                parent: head,
+                camera_parent: true,
+                now: pe_seams::HostTime(0),
+                head,
+                scale: 1.0,
+                rays: vec![ray],
+                toggled: false,
+                wrist: None,
+                draw_rays: false,
+                view: None,
+                turns: 0,
+                typed: Vec::new(),
+                keyboard: true,
+            };
+            let mut out = UiOutput::default();
+            ui.held(&a, (ObjectId::from_u128(5), 1), &view, &input, &mut out);
+            // The hand stays where it was while the pointer is on the panel, or what it holds would lie over the buttons.
+            assert_eq!(out.over, ui.panel.as_ref().is_some_and(|p| p.hit(head.pos, dir).is_some()));
+            grip.closed(left, clicks, Some(&out))
+        };
+        let ahead = glam::DVec3::NEG_Z;
+        // Just taken, which opens it.
+        assert!(frame(&mut ui, ahead, true, 0));
+        let first = version(unopened);
+        assert!(frame(&mut ui, ahead, true, 0));
+        let panel = ui.panel.as_ref().expect("its panel");
+        assert_eq!(panel.spec.lines.last().map(String::as_str), Some(PUT_DOWN));
+        let at = |k: i32| f64::from(k) * 0.01;
+        let mut rays =
+            (-150..150).flat_map(|x| (-150..150).map(move |y| glam::DVec3::new(at(x), at(y), -1.0).normalize()));
+        let aimed = |d: &glam::DVec3| panel.aimed(head.pos, *d).map(|(id, _)| id);
+        let save = rays.clone().find(|d| aimed(d) == Some(SAVE)).expect("the button can be aimed at");
+        let between = rays.clone().find(|d| aimed(d).is_none() && panel.hit(head.pos, *d).is_some()).expect("its edge");
+        let beside = rays.find(|d| panel.hit(head.pos, *d).is_none()).expect("somewhere beside it");
+        assert!(frame(&mut ui, save, true, 0), "the pointer crosses the panel");
+        assert!(frame(&mut ui, save, false, 0), "the button goes up");
+        assert!(!a.shown().picking, "nothing was pressed yet");
+        assert!(frame(&mut ui, between, true, 1), "a click between its buttons");
+        assert!(frame(&mut ui, save, false, 0));
+        assert!(frame(&mut ui, save, true, 1), "a click on the panel");
+        version(first);
+        assert!(a.shown().picking, "\"Save an object\" was pressed: {:?}", a.shown());
+        assert!(frame(&mut ui, beside, false, 0));
+        assert!(!frame(&mut ui, beside, true, 1), "a click beside it puts it down");
+        assert!(a.stop(Duration::from_secs(5)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A click made on a panel that has changed since does nothing: its button may stand for another file by now.
+    #[test]
+    fn a_click_on_an_older_panel_is_dropped() {
+        let (a, _ports, d) = started("stale");
         let until = Instant::now() + Duration::from_secs(20);
         let wait = |want: &dyn Fn(&Shown) -> bool| {
             while !want(&a.shown()) {
@@ -1853,6 +1964,48 @@ f 5 6 12 11\nf 6 1 7 12\n";
         );
         let last = b.spec().buttons.last().unwrap().id;
         assert_eq!(b.press(last), Some(Effect::TakeOut(domain, PAGE + 2)));
+    }
+
+    /// Choosing a file shares it, whatever it may still say of whoever made it. If it may, that is said afterwards, also once
+    /// the change is through.
+    #[test]
+    fn a_file_is_shared_at_once_and_what_it_may_still_say_is_told_after() {
+        let _slot = crate::spawn::test_slot::checks_the_slot();
+        let d = scratch("at-once");
+        let me = MemberKey([1; 32]);
+        let s = session(&d, me, 1);
+        let models = std::fs::canonicalize(d.join("models")).unwrap();
+        std::fs::write(models.join("sea.dng"), b"II*\0 and the rest of a camera's raw file").unwrap();
+        std::fs::write(models.join("sea.jpg"), include_bytes!("../../pe-world/testdata/told/photo.jpg")).unwrap();
+        let mut folders = Folders::load(&d.join("data"));
+        folders.allow(&d.join("models")).unwrap();
+        crate::mydomain::put(&s.1);
+        let mut w = Worker {
+            api: s.0.api(),
+            member: me,
+            here: Here::new(s.1.clone(), Arc::default()),
+            folders: Arc::new(Mutex::new(folders)),
+            sinks: vec![Box::new(crate::media::Bring::default())],
+            st: Arc::default(),
+            browser: Browser::new(Vec::new()),
+            parsed: None,
+            follow: None,
+        };
+        let head = pe_render::pose::WorldPose { pos: Pos::ORIGIN, rot: glam::DQuat::IDENTITY };
+        let from = TakeOutPose { head, floor_y: None };
+        for (name, below) in [("sea.dng", Some(crate::media::ONE_TELLS)), ("sea.jpg", None)] {
+            w.carry_out(Effect::Hand(models.join(name)), from);
+            // Only a change that was queued says this.
+            let lines: Vec<String> =
+                [format!("Sharing with everyone here: {name}…")].into_iter().chain(below.map(String::from)).collect();
+            assert!(w.browser.spec().lines.ends_with(&lines), "{name}: {:?}", w.browser.spec().lines);
+            assert_eq!(w.browser.status.lines().count(), lines.len(), "{name}");
+            assert_eq!(w.follow.as_ref().map(|f| f.2.trim_start()), Some(below.unwrap_or_default()), "{name}");
+        }
+        crate::mydomain::uninstall_if(&s.1);
+        s.0.close();
+        s.2.stop(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Two sessions in one process: the player travels to the other while a file is being brought in. Neither domain gets
