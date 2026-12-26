@@ -1421,6 +1421,8 @@ B has no headset (plan M1, demo step 4: "B's desktop hand, a mouse ray, does the
 - **Grab:** the left button closes the hand (`closed = true`, `grip = 1`). While closed, the ray's depth is locked at
   the grab distance, so the held object moves in the plane facing the camera. The wheel changes the depth. Releasing
   the button opens the hand; the hand's velocity at release throws.
+  **What has a panel with buttons** (the Archive) stays in the hand as the button goes up (`UiOutput::stays`), because the
+  same button presses the panel. A click that neither the panel nor a menu took puts it down.
 - **Push (deliberate, review L3):** holding Shift drives the hand along the ray, 10 cm past the surface it hovers
   over, at about 1 m/s, and moving the cursor then sweeps it through what it touches. The hand is a physical body in
   the simulation, as tracked hands are; only Shift or a grab puts it into contact.
