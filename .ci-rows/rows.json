@@ -1,0 +1,19 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "07d0fbdd8daac0dc9eddd3d8bc167f093992cac0",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "looked::tests::the_log_says_how_long_a_player_stands_at_a_place_that_is_waking"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
