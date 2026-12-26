@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "99a1b70056dd9423fd102488f19c12269dd424d9",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--locked",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::what_was_left_to_somebody_who_drops_out_is_worked_out_by_the_others"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
