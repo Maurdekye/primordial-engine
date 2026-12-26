@@ -176,7 +176,8 @@ impl On<'_> {
 }
 
 /// A blob field's value (see [`set_field`]): its reference, with its bytes put in `carry`, or why not. The bytes given
-/// for a field that takes a file are the file's own: they go in as its manifest and its chunks (`pe_world::file`).
+/// for a field that takes a file are the file's own: they go in as its manifest and its chunks (`pe_world::file`), without
+/// what a picture says about whoever took it (`pe_world::private`).
 fn blob_value(
     snap: &WorldSnapshot,
     key: &str,
@@ -185,6 +186,7 @@ fn blob_value(
     carry: &mut Carry,
 ) -> Result<BlobRef, String> {
     use pe_world::file::{self, MAX_FILE, Manifest};
+    use pe_world::private::Told;
     let forms = || format!("{key} takes {}.", links::blob_forms(f));
     // A drawn mesh may be a built-in one, by name.
     if let Some(name) = v.as_str().filter(|_| f.link == Some(LinkType::Mesh)) {
@@ -219,7 +221,16 @@ fn blob_value(
                 return Ok(r);
             }
             let parts = pe_world::BlobStore::default();
-            let (r, _) = file::take_in(&mut &bytes[..], &parts).map_err(|_| forms())?;
+            let (r, _, told) = file::take_in_told(&mut &bytes[..], &parts).map_err(|e| match e {
+                file::FileError::Unclear => format!(
+                    "{key}: that picture can't be read to its end, so what it may say about where and by whom it was made \
+                     can't be taken out. Save it anew and give that."
+                ),
+                _ => forms(),
+            })?;
+            if matches!(told, Told::MayTell | Told::Unlooked) {
+                carry.may_tell.push(key.to_string());
+            }
             let manifest = parts.get(&r).expect("just made");
             let m = Manifest::decode(&manifest, MAX_FILE).expect("just made");
             carry.chunks.extend(m.chunks().map(|c| parts.get(&c).expect("just made").to_vec()));
@@ -317,6 +328,8 @@ struct Carry {
     chunks: Vec<Vec<u8>>,
     /// The fields given a file this machine hasn't got the bytes of, so nobody checked what kind it is.
     unchecked: Vec<String>,
+    /// The fields given a file that may still say who made it, when and where.
+    may_tell: Vec<String>,
     /// The links set to an object that must have a component when the change is done.
     needs: Vec<Need>,
 }
@@ -1982,6 +1995,12 @@ pub fn to_world_built(
     notes.extend(carry.unchecked.iter().map(|key| {
         format!("This machine doesn't have the bytes of the file given for {key} yet, so its type wasn't checked.")
     }));
+    notes.extend(
+        carry
+            .may_tell
+            .iter()
+            .map(|key| format!("The file given for {key} is shared as it is. It may say who made it, when and where.")),
+    );
     let inline = inline_with(&carry.bytes, &carry.sim);
     let Carry { refs, bytes: mut blobs, chunks, .. } = carry;
     blobs.extend(chunks);
@@ -3096,7 +3115,12 @@ mod tests {
     fn file_of(magic: &[u8], n: u32, step: u32) -> Vec<u8> {
         magic.iter().copied().chain((magic.len() as u32..n).map(|i| (i * step % 241) as u8)).collect()
     }
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    /// A PNG's parts with nonsense in them, `n` bytes in all.
+    fn picture_of(n: u32, step: u32) -> Vec<u8> {
+        let part = |kind, n: u32| [&(n - 12).to_be_bytes()[..], &file_of(kind, n - 4, step)].concat();
+        let end = b"\0\0\0\0IEND\xaeB`\x82";
+        [&b"\x89PNG\r\n\x1a\n"[..], &part(b"IHDR", 25), &part(b"IDAT", n - 45), end].concat()
+    }
 
     /// W7 (api.md 5.3, blobs.md): a collision mesh over 256 B given as bytes rides in the entry (carried); a drawn one goes
     /// into the store but not the entry, for the other members to fetch; a picture goes in as a file, its manifest and its
@@ -3108,7 +3132,7 @@ mod tests {
         let (s, v) = world_with(|w| {
             w.blobs().put(&held);
         });
-        let (hull, picture) = (file_of(&pe_mesh::HULL_MAGIC, 776, 3), file_of(PNG, 5000, 7));
+        let (hull, picture) = (file_of(&pe_mesh::HULL_MAGIC, 776, 3), picture_of(5000, 7));
         let ops = json!([
             {"op": "add", "id": "/Table/Ball", "component": "Collider", "fields": {"mesh": {"bytes": b64(&hull)}}},
             {"op": "add", "id": "/Table/Lamp", "component": "Standard", "fields": {"color_map": {"bytes": b64(&picture)}}},
@@ -3167,7 +3191,7 @@ mod tests {
     /// aren't here yet goes through, with a note.
     #[test]
     fn a_link_refuses_the_wrong_kind_of_file_and_says_when_it_can_t_tell() {
-        let (picture, song) = (file_of(PNG, 400, 7), file_of(b"fLaC", 400, 3));
+        let (picture, song) = (picture_of(400, 7), file_of(b"fLaC", 400, 3));
         let (mut held, mut away) = (BlobRef::NONE, BlobRef::NONE);
         let (s, v) = world_with(|w| {
             let take = |store: &BlobStore, f: &[u8]| pe_world::file::take_in(&mut &f[..], store).unwrap().0;
@@ -3211,6 +3235,10 @@ mod tests {
             None,
         );
         assert_eq!(e.unwrap().notes, [""; 0]);
+        // A song's own notes stay in it, and whoever gave it reads so.
+        let e = to_world(&resolved(&v, set("Sound.asset", json!({"bytes": b64(&song)}))), Actor::Person, &s, None);
+        let notes = e.unwrap().notes;
+        assert!(notes.iter().any(|n| n.contains("Sound.asset is shared as it is")), "{notes:?}");
     }
 
     /// `Renderer.material` takes an object with a `Material`, one this change makes or gives one to as well.
@@ -3255,7 +3283,7 @@ mod tests {
         let set = |fields: Json| notes(json!([{"op": "set", "id": "/Table/Lamp", "fields": fields}]));
         let one = |got: Vec<String>, says: &str| assert!(got.len() == 1 && got[0].contains(says), "{says}: {got:?}");
         let none = |got: Vec<String>| assert_eq!(got, [""; 0]);
-        let map = json!({"bytes": b64(&file_of(PNG, 300, 7))});
+        let map = json!({"bytes": b64(&picture_of(300, 7))});
         one(set(json!({"Collider.size": [1, 1, 1]})), "It is still drawn at its old size");
         one(set(json!({"Renderer.size": [1, 1, 1]})), "It is still solid at its old size");
         none(set(json!({"Renderer.size": [1, 1, 1], "Collider.size": [1, 1, 1]})));
