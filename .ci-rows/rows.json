@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "2cda700fa7a11ab194c04622d0f6c8b1fe5ee7c9",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--test",
+    "telling",
+    "--",
+    "a_place_that_nobody_knew_to_stand_is_woken_once_somebody_says_so"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
