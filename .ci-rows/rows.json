@@ -1,0 +1,21 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "9af2ec0a1f06d5f8e06b154abe1594f7ce810a88",
+   "args": [
+    "test",
+    "--release",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "sim::tests::a_box_of_two_kilometres_pushes_what_nobody_sees",
+    "--nocapture"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
