@@ -1,0 +1,28 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "f6e9d4f566e43b05d17c4df5dec250a164221e9d",
+   "crates": [
+    "pe-replica",
+    "pe-app"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "fda1f915eef652c22bc14f041205f9f808a94f9b",
+   "crates": [
+    "pe-replica",
+    "pe-app"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  }
+ ]
+}
