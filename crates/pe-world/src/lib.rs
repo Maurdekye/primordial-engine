@@ -50,6 +50,7 @@ pub mod places;
 pub mod player;
 pub mod presence;
 pub mod preset;
+pub mod private;
 pub mod putback;
 mod read;
 pub mod removal;

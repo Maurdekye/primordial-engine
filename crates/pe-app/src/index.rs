@@ -542,9 +542,9 @@ impl Ui for IndexUi {
         };
         let scale = PANEL_SCALE * input.scale;
         let aside = if hand == 0 { -ASIDE } else { ASIDE };
-        let pose = crate::artifact::beside_hand(ray.origin, &input.head, ABOVE_HAND, aside, input.scale);
-        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), pose, scale));
-        (p.spec, p.pose, p.scale) = (spec, pose, scale);
+        let p = self.panel.get_or_insert_with(|| MenuPanel::new(spec.clone(), input.head, scale));
+        (p.spec, p.scale) = (spec, scale);
+        crate::artifact::place(p, ray.origin, input, ABOVE_HAND, aside);
         out.overlays.push(p.overlay(None, None));
         let eye = input.head.pos;
         let end = ray.at(hit.map_or(reach, |h| h.1));
@@ -561,7 +561,7 @@ impl Ui for IndexUi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use glam::DQuat;
     use pe_render::pose::WorldPose;
@@ -764,7 +764,7 @@ mod tests {
         }
     }
 
-    fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
+    pub(crate) fn view(objects: Vec<pe_seams::ViewObject>) -> FrameView {
         FrameView {
             frame: pe_seams::Frame(1),
             domain: pe_seams::DomainId(0),
