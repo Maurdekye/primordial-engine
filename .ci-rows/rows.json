@@ -1,0 +1,294 @@
+{
+ "rows": [
+  {
+   "name": "red 1",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "ea145473b11679fa4ae96c71cf8540ba4a078738",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "what_has_a_panel_stays_in_the_hand_until_a_click_beside_it"
+   ],
+   "fails": [
+    "what_has_a_panel_stays_in_the_hand_until_a_click_beside_it"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "red 2",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "716f159591a455cc84eec779c4f6aaa59884e8c1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "fails": [
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "red 3",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "8bb2bd998343e753cccfc5daaf6d6ea195b0824f",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "fails": [
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "red 4",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "0f4afcc7ba960776221569e9c78c55c0e3c2a49a",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "in_the_window_a_panel_is_whole_in_the_picture"
+   ],
+   "fails": [
+    "in_the_window_a_panel_is_whole_in_the_picture"
+   ],
+   "patch": "t4.patch"
+  },
+  {
+   "name": "red 5",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f55b38337ad883acd5d39cbc4cd0f25e0ae695a8",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "in_the_window_a_panel_is_whole_in_the_picture"
+   ],
+   "fails": [
+    "in_the_window_a_panel_is_whole_in_the_picture"
+   ],
+   "patch": "t5.patch"
+  },
+  {
+   "name": "red 6",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "69579c633f190f0aa53efde5d1a5f1b171ba21f7",
+   "args": [
+    "test",
+    "-p",
+    "pe-render",
+    "--lib",
+    "--",
+    "what_has_a_panel_stays_in_the_hand_until_a_click_beside_it"
+   ],
+   "fails": [
+    "what_has_a_panel_stays_in_the_hand_until_a_click_beside_it"
+   ],
+   "patch": "t6.patch"
+  },
+  {
+   "name": "red 7",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "622e0e76fd3d243c3634eaecc164c2e88da37e43",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "fails": [
+    "in_the_window_the_panel_is_pressed_while_the_archive_is_held"
+   ],
+   "patch": "t7.patch"
+  },
+  {
+   "name": "red 8",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "5f0b38afba6c526cb5c8eb861be369ff696ffc2b",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker"
+   ],
+   "patch": "t8.patch"
+  },
+  {
+   "name": "red 9",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "4c659364e05d7bdc069bb2a14af9d65deef15e2a",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--lib",
+    "--",
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker",
+    "--exact"
+   ],
+   "fails": [
+    "private::film::tests::a_phone_s_film_is_the_same_film_and_says_nothing_of_its_maker"
+   ],
+   "patch": "t9.patch"
+  },
+  {
+   "name": "red 10",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "434790e0ea2f194d0ee7feab89713d28f9f2c086",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "a_picture_says_nothing_once_it_is_stored",
+    "--exact"
+   ],
+   "fails": [
+    "a_picture_says_nothing_once_it_is_stored"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 11",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "434790e0ea2f194d0ee7feab89713d28f9f2c086",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "media::tests::a_photograph_doesn_t_say_where_it_was_taken",
+    "--exact"
+   ],
+   "fails": [
+    "media::tests::a_photograph_doesn_t_say_where_it_was_taken"
+   ],
+   "patch": "t10.patch"
+  },
+  {
+   "name": "red 12",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "b5bdf93a7005d57b6d539491dd9186b2a930e3e4",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "a_picture_says_nothing_once_it_is_stored",
+    "--exact"
+   ],
+   "fails": [
+    "a_picture_says_nothing_once_it_is_stored"
+   ],
+   "patch": "t11.patch"
+  },
+  {
+   "name": "red 13",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "f21f89470df0731f036d939ccf8468208f4d5ece",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "the_small_pictures_inside_go",
+    "--exact"
+   ],
+   "fails": [
+    "the_small_pictures_inside_go"
+   ],
+   "patch": "t12.patch"
+  },
+  {
+   "name": "red 14",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a1bbab1cc68692905c47d5a0418fbda5e41156e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-world",
+    "--test",
+    "private",
+    "--",
+    "which_way_up_it_is_stays",
+    "--exact"
+   ],
+   "fails": [
+    "which_way_up_it_is_stays"
+   ],
+   "patch": "t13.patch"
+  },
+  {
+   "name": "red 15",
+   "kind": "red",
+   "platform": "linux-x64",
+   "tree": "6a1bbab1cc68692905c47d5a0418fbda5e41156e",
+   "args": [
+    "test",
+    "--locked",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "media::tests::a_photograph_doesn_t_say_where_it_was_taken",
+    "--exact"
+   ],
+   "fails": [
+    "media::tests::a_photograph_doesn_t_say_where_it_was_taken"
+   ],
+   "patch": "t13.patch"
+  }
+ ]
+}

@@ -1195,7 +1195,7 @@ pub fn start_with(
                 me,
                 d.clone(),
                 folders,
-                vec![Box::new(crate::media::Bring)],
+                vec![Box::new(crate::media::Bring::default())],
             );
         }
         let access = crate::address::make_access(ports.api(), me, home_reach);
