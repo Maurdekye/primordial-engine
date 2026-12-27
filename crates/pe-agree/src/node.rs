@@ -22,6 +22,7 @@ use bytes::Bytes;
 use pe_log::{ChainKey, ChainLog, Inserted, Rejected};
 use pe_seams::GovTable;
 use pe_seams::agree::{AgreeCounts, AgreeEvent, AgreeStats, Agreement, Cut, CutRef, Outgoing, Rebased, SubmitError};
+use pe_seams::statement::KeptAside;
 use pe_seams::tie_rank;
 use pe_seams::told::AboutActs;
 use pe_seams::{
@@ -33,6 +34,7 @@ use crate::codec::{self, MAX_FETCH, Wire};
 use crate::core::{self, Timing};
 use crate::mutants::Mutation;
 
+mod for_all;
 mod gaps;
 mod holding;
 /// What the log on disk is kept for, and what goes when its drive is nearly full (M3 A8 1f).
@@ -41,6 +43,7 @@ pub(crate) mod log_keep;
 pub(crate) mod numbers;
 /// An author's announcements before the newest one, while an entry that only the newest names is missing.
 mod promises;
+mod pruned;
 mod stating;
 mod telling;
 use log_keep::{Moved, PastHead};
@@ -53,6 +56,10 @@ impl Verifier for AcceptAll {
         true
     }
 }
+
+/// [`Node::with_spoilt_statements`].
+#[cfg(any(test, feature = "test-util"))]
+pub type Spoils = Box<dyn FnMut(&mut pe_seams::statement::Stated) -> bool + Send>;
 
 /// [`NodeConfig::first_phase`]'s default: an `Input` entry applies first, as in pe-replica's mock world.
 pub fn input_class_first(e: &SignedEntry) -> bool {
@@ -121,7 +128,8 @@ pub struct NodeConfig {
     /// (Row 5's tick budget, @engine-architect) The host time a tick may spend taking in received entries (their
     /// checks, holds and links), ns; the rest wait, in order, for the next tick. A relink's range answers arrive in
     /// bursts, and the serve budget sets its rate anyway, so spreading them costs no drain time. Local. Unlimited by
-    /// default; pe-app's nodes take 4 ms ([`INGEST_BUDGET_NS`], its `world_node`).
+    /// default; pe-app's nodes take 4 ms ([`INGEST_BUDGET_NS`], its `world_node`). That is for a tick of a 60th of a second:
+    /// one that comes later has as much more ([`budget_after`]).
     pub ingest_budget_ns: i64,
     /// The time cap on final entries kept behind the final frame: `T_diverge` plus `T_keep`, seconds.
     pub keep_s: f64,
@@ -579,13 +587,18 @@ const UNCHECKED_BYTES: usize = 4 << 20;
 
 /// The longest prefix of `es` within [`ENTRIES_MSG_BYTES`], and at least its first entry. What is cut off is asked for
 /// again: the range refetch asks from the first seq it lacks, and a fetch by name keeps the rest wanted.
-fn within_msg_bytes(mut es: Vec<SignedEntry>) -> Vec<SignedEntry> {
+fn within_msg_bytes(es: Vec<SignedEntry>) -> Vec<SignedEntry> {
+    within_bytes(es, ENTRIES_MSG_BYTES)
+}
+
+/// The same within `most`.
+fn within_bytes(mut es: Vec<SignedEntry>, most: usize) -> Vec<SignedEntry> {
     let mut total = 0;
     let keep = es
         .iter()
         .position(|e| {
             total += entry_bytes(e);
-            total > ENTRIES_MSG_BYTES
+            total > most
         })
         .unwrap_or(es.len())
         .max(1);
@@ -676,6 +689,8 @@ pub struct Node {
     fast_checked: BTreeMap<(PeerId, MemberKey), u64>,
     /// The same for serving: per asker, the entries it may still be served at that rate, every author's over its silence.
     fast_serves: BTreeMap<PeerId, u64>,
+    /// Who got that for what is from before they were let in, and for which time they were ([`Node::is_from_before_they_came`]).
+    served_anew: BTreeMap<PeerId, Frame>,
     /// Entries shed past a sender's unchecked bound (unverified, so no hole is recorded: a real author's chain still
     /// shows its hole through its head announcements and the range refetch). A diagnostic.
     unchecked_shed: u64,
@@ -775,9 +790,14 @@ pub struct Node {
     /// path's entry at s" in one lookup ([`Node::on_path`], [`Node::path_at`]); a stale slot would answer "unchanged"
     /// after the path moved, which notes too little. A debug assert checks each answer against `on_linked_path`, and
     /// the test Sim checks the whole map after every run (`check_path_slots`).
+    ///
+    /// (Case 27, @chunks-reviewer) A slot also stands at the last place of what was passed over ([`gaps::Skip`]), with the id that the next entry names. That entry may be here
+    /// all the same, kept without effect (`Node::fill`). It isn't on the path then: whoever asks for one that is here asks [`Self::gaps`] too.
     path_high: BTreeMap<ChainKey, BTreeMap<u64, (pe_seams::EntryRef, Frame)>>,
     /// (Regions, step 5) What linking went past, since it concerns others or is still to come.
     gaps: gaps::Gaps,
+    /// What was done before a newcomer's start: this member's own, for them, and what it asks for itself.
+    before_starts: for_all::BeforeStarts,
     /// (Regions, step 4) What is here of somebody who is apart from this member, and has no effect yet.
     holding: holding::Holding,
     /// (Tests) To whom an own entry goes ([`Node::goes_to`]).
@@ -800,6 +820,8 @@ pub struct Node {
     /// (M3 A8 1f) What the log on disk is kept for.
     log_keep: log_keep::LogKeep,
     changed_from: Option<Frame>,
+    /// ([`EntrySource::take_changed_before`])
+    changed_before: Option<Frame>,
     /// (M3 A8, 1c-1) The lowest frame whose membership entries changed since [`EntrySource::take_members_from`] was read.
     members_from: Option<Frame>,
     kept_from: Frame,
@@ -856,6 +878,8 @@ pub struct Node {
     base: Option<Frame>,
     /// The frame a joiner's node first started from.
     first_base: Option<Frame>,
+    /// ([`Node::let_in_the_old`])
+    old_due: bool,
     below_base: BTreeMap<ChainKey, Frame>,
     /// (M3 A8, 1c-4) The chains nothing is asked for of ([`Agreement::hold_fetch`]).
     unasked: BTreeSet<ChainId>,
@@ -911,6 +935,8 @@ pub struct Node {
     /// (M2 F6 E, `EntrySource::voided_on`) Per chain, the seqs this node declared void and never serves (back-stamped),
     /// so the replica counts them as filled places in the chain, not holes. Few: one per bad entry.
     void_seqs: BTreeMap<pe_seams::ChainId, BTreeSet<u64>>,
+    /// (Regions, step 4) What was read back from disk to see where a chain stood at some frame ([`pruned`]).
+    stretches: pruned::Read,
     /// (The full review's recovery finding 1; `EntrySource::held_on`) Per chain, the seqs of the entries on its linked
     /// path the member filter holds as last judged (an author not a member at the entry's place), so the replica counts
     /// them as filled places, not holes, under the chain's later served entries (a readmitted member's). Set and
@@ -927,6 +953,8 @@ pub struct Node {
     /// Cleared with the fold at a re-base, which judges every frame linked past the base's heads again. Ranges, so its
     /// size and a count go by the times an author was out, not by what it wrote meanwhile.
     held_seqs: std::cell::RefCell<BTreeMap<pe_seams::ChainId, SeqRanges>>,
+    /// How often one of them was served after all ([`EntrySource::places_back`]).
+    held_back: std::cell::Cell<u64>,
     /// (Row 5's tick budget) Received entries past this tick's ingest budget, in arrival order, with their sender
     /// and arrival time: taken in first at the next tick, under its budget.
     /// (M3 A8, 1d; @diverge-eng) Two of them: what is new, taken first, and an absence's backlog, so an action that comes
@@ -954,9 +982,14 @@ pub struct Node {
     rejudging: bool,
     /// (Row 5's tick budget, @engine-architect: one budget for the tick) Host time spent since the last tick ended on
     /// verifying and linking entries, wherever it ran: received entries, the unchecked and waiting queues, the queue
-    /// of entries a budget left, and `repredict`'s chunks. Against `NodeConfig::ingest_budget_ns`, and set to 0 as
+    /// of entries a budget left, and `repredict`'s chunks. Against [`Node::work_budget_ns`], and set to 0 as
     /// [`Agreement::tick`] ends, so pe-app's messages in (step 1) and its agreement tick (step 3) share one budget.
     work_spent_ns: i64,
+    /// What may be spent until the next tick ends: [`budget_after`] the time between the last two.
+    work_budget_ns: i64,
+    /// (Tests) Every entry taken in costs so much of the budget, whatever it takes here.
+    #[cfg(test)]
+    an_entry_costs: Option<i64>,
     /// The outermost budgeted section running now ([`Node::work_begin`]): one nested in it (linking inside an admitted
     /// entry) is timed by it, not twice.
     work_open: Option<std::time::Instant>,
@@ -989,6 +1022,8 @@ pub struct Node {
     sigs: crate::sigs::Sigs,
     /// (Regions, step 3d) Where members state their parts of the world (`node/stating.rs`).
     stating: Option<stating::Stating>,
+    #[cfg(any(test, feature = "test-util"))]
+    spoils: Option<Spoils>,
     telling: telling::Telling,
     numbers: numbers::Numbers,
     /// (v0.1.3 P2-3) Each other member's latest verified head announcement, its next-stamp frame and its chains' heads,
@@ -1078,6 +1113,15 @@ pub struct Node {
     /// the tokens refill over it), at most the pending cap. So a member that goes quiet and then floods gets no more
     /// than it could have sent at its rate meanwhile, however often it does it.
     outage_allow: BTreeMap<MemberKey, u64>,
+    /// What came from before the settled frame and changes nothing ([`Node::fill`]), by whose it is and who sent it, since it was last asked for.
+    kept_aside: BTreeMap<(MemberKey, PeerId), KeptAside>,
+    /// The same ones by their stamp, with who sent each: they go in if what had settled has to settle again ([`Node::fill_again`]).
+    kept_at: BTreeMap<Frame, Vec<(ChainKey, EntryRef, PeerId)>>,
+    /// The highest frame that had settled when it last went back, in this world.
+    had_settled: Option<Frame>,
+    /// What stays aside only because it had settled and is older than every state ([`Node::fill`]), and since when there is some ([`Node::let_the_old_in`]).
+    old_aside: Vec<(Frame, ChainKey, EntryRef, PeerId)>,
+    old_aside_at: Option<Frame>,
     /// The other members' latest reports on this member's own chains: per reporter, the (epoch, view) of the vote or
     /// timeout that carried it (views restart in each epoch), the chain, frames and seq.
     reported: BTreeMap<MemberKey, ((u64, u64), ChainKey, i64, u64)>,
@@ -1211,6 +1255,10 @@ const LEAVE_SETTLE_LIMIT_NS: i64 = 5_000_000_000;
 /// How long nothing has come from a member, forwarded or not, who no longer limits the frame a merged world is asked at
 /// ([`Agreement::horizon_but_held`]).
 const AWAY_NS: i64 = 3_000_000_000;
+/// (Regions, step 4) The same for everybody as long as somebody who was away is heard again and nothing has settled with their return in it ([`Node::is_away`]). While a return is worked out a slow machine
+/// stands still for some seconds, also one that never was away and only takes in what the others joined. Counted as another time apart, one return became six, each over a longer history (case 45, 892),
+/// and all that hadn't settled since a return was stepped again, for two minutes each time (case 46, `l46-1001b`).
+const BACK_NS: i64 = 15_000_000_000;
 /// (Regions, step 5) After so long without a word from somebody, the others look whether they left an action that somebody lacks: so long
 /// before [`AWAY_NS`] that it is there before anybody settles without them.
 const QUIET_NS: i64 = 1_500_000_000;
@@ -1270,6 +1318,19 @@ const OWN_ADMITS: usize = pe_seams::MAX_MEMBERS;
 /// about a quarter of a 60 Hz tick, 4 ms, in a release build. The debug value (40 ms) exists only for the test rows'
 /// pace: a debug build checks entries about ten times slower, and at 4 ms a debug pe-app session row's join slipped.
 pub const INGEST_BUDGET_NS: i64 = if cfg!(debug_assertions) { 40_000_000 } else { 4_000_000 };
+/// The time between ticks that [`NodeConfig::ingest_budget_ns`] is meant for, ns.
+const A_TICK: i64 = 1_000_000_000 / 60;
+/// The most a late tick has, in budgets: 100 ms at 4 ms.
+const MOST_BUDGETS: i64 = 25;
+
+/// What a tick may spend on received entries when the last one was `since` ns ago: the same share of the time, however rarely the
+/// ticks come. With the same time for every tick, a slow player took in less than came once their ticks were slow; what waited came in ever later,
+/// so more was stepped again, and the ticks stayed slow.
+pub(crate) fn budget_after(budget: i64, since: i64) -> i64 {
+    let most = budget.saturating_mul(MOST_BUDGETS);
+    let share = i128::from(budget) * i128::from(since.max(0)) / i128::from(A_TICK);
+    i64::try_from(share).unwrap_or(i64::MAX).clamp(budget, most.max(budget))
+}
 /// (Join alignment C3) At most this many closing entries sent to a folded-out key at once.
 const MAX_CLOSING: usize = 32;
 /// (Row 5; @engine-architect's M1 on 33f98dd8e) A relink with no chain advancing for this long is reported stalled
@@ -1306,6 +1367,9 @@ const RELAY_SERVE_MAX: usize = 16;
 /// more than one cut interval (0.1 s), so a gap between its votes doesn't, and less than `outage_silence_s` (0.3 s), so
 /// an outage's first entries aren't cut past (measured at n = 3: 38 of them void as late with 0.3 s).
 const RELAY_QUIET_NS: i64 = 120_000_000;
+/// The same for an author who sends this member nothing but the word they give everybody every 250 ms, as somebody far away does where members send each other only what concerns
+/// them: four of those. One that comes late is no reason to ask.
+const RELAY_FAR_NS: i64 = 1_000_000_000;
 /// (B): a requester repeats its `RelayFor{on}` this often while it holds the relay (it is idempotent).
 const RELAY_RESEND_NS: i64 = 1_000_000_000;
 /// (B): the direct link must deliver cleanly (heard, no gap) this long before the relay is turned off.
@@ -1317,6 +1381,9 @@ const RELAY_GRACE_NS: i64 = 1_000_000_000;
 const RELAY_TRAIL_MIN_NS: i64 = 500_000_000;
 /// (B): a peer that refused, or was left for trailing, isn't asked again for that author for this long.
 const RELAY_AVOID_NS: i64 = 10_000_000_000;
+/// The same where members send each other only what concerns them: whoever isn't heard at all for [`AWAY_NS`] is gone on without there, and with three players there is no
+/// other to ask.
+const RELAY_AVOID_PARTS_NS: i64 = 1_000_000_000;
 /// (Dead-pair item) A forwarder silent here this long is left for the next best: four of its head announcements'
 /// periods ([`HEADS_EVERY_NS`]).
 const RELAY_PEER_SILENT_NS: i64 = 1_000_000_000;
@@ -1375,14 +1442,15 @@ impl Node {
     /// The lowest, over every chain of member `m` held here, of the stamp its contiguous prefix reaches, as
     /// [`EntrySource::horizon`] takes it (the horizon is the lowest of these over the present members, held from going
     /// back): this member can count every entry `m` stamped below it as held, and as in effect.
-    fn member_horizon(&self, m: &MemberKey) -> Frame {
+    pub(crate) fn member_horizon(&self, m: &MemberKey) -> Frame {
         let here = self.member_horizon_but(m, &BTreeSet::new());
         self.holding.first(m).map_or(here, |f| here.min(f))
     }
 
-    /// Whether nothing has come from `m` for [`AWAY_NS`], by whomever.
+    /// Whether nothing has come from `m`, by whomever, for long enough to go on without them: for [`AWAY_NS`], or for [`BACK_NS`] while somebody's return is on its way. What settles, what is stepped again and
+    /// what is held back all go by this one: with two times it was settled without somebody of whom nothing was held back (@chunks-reviewer).
     fn is_away(&self, m: &MemberKey) -> bool {
-        self.unheard_ns(m) > AWAY_NS
+        self.unheard_ns(m) > if self.holding.may_pause(m) { BACK_NS } else { AWAY_NS }
     }
 
     /// For how long nothing has come from `m`, by whomever.
@@ -1631,6 +1699,8 @@ impl Node {
         let before = if self.awaiting { members.clone() } else { self.cfg.members.clone() };
         if self.awaiting {
             self.first_base = Some(base.frame);
+            self.before_starts.begin_anew();
+            self.old_due = true;
             self.openings_base = base.frame;
             // The welcome's members were kept until now. One the base's table lacks has left, by a kick the inviter hadn't
             // heard of yet, say, and may have played on: what it did past that had no effect, so the base's heads don't name
@@ -1652,6 +1722,7 @@ impl Node {
         self.range_jobs.clear();
         self.held_at.clear();
         self.held_seqs.get_mut().clear();
+        self.held_back.set(self.held_back.get() + 1);
         self.mark_held_back();
         self.rejudge_from = None;
         let served = std::mem::take(&mut self.view_by_frame);
@@ -1730,6 +1801,9 @@ impl Node {
             }
         }
         self.started_at = base.frame;
+        // It is another world from here on.
+        self.is_another_world_from(base.frame);
+        self.had_settled = None;
         if on_disk.is_empty() {
             self.kept_from = base.frame;
         }
@@ -1752,6 +1826,9 @@ impl Node {
             self.announced_sigs.clear();
             self.older.clear();
             self.announced_opened.clear();
+            // Of whoever came in while it waited nothing was taken: until now it didn't know them ([`NodeConfig::members`]). Nobody has been silent for longer than since they are known, or they'd be held back at once, as if
+            // they had been apart, and this member would plan a return from before its own start, for good ([`Node::unheard_ns`]; batch 1105).
+            self.started = Some(self.now.0);
         }
         self.awaiting = false;
         self.rebases += 1;
@@ -1887,6 +1964,7 @@ impl Node {
         self.cfg.genesis = cut.clone();
         self.final_heads = cut.clone();
         self.base = Some(base.frame);
+        self.is_another_world_from(base.frame);
         self.log_keep.rerun = Some(base.frame);
         self.horizon_high.set(None);
         self.sigs.restart_pairs_of(self.me, base.frame);
@@ -1946,7 +2024,7 @@ impl Node {
     /// a joiner whose `Admit` is void at the new base (its admitter's late kick, stamped below its old base) is told so
     /// here, from its own fold.
     fn end_relink(&mut self, before: Vec<MemberKey>) {
-        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+        let now = self.members_after(&before);
         self.report_present(&before, &now);
         let returned = self.report_returns(&before, &now);
         self.report_roles(&before);
@@ -2015,6 +2093,7 @@ impl Node {
             fast_checks: BTreeMap::new(),
             fast_checked: BTreeMap::new(),
             fast_serves: BTreeMap::new(),
+            served_anew: BTreeMap::new(),
             unchecked_shed: 0,
             past_forks: BTreeMap::new(),
             past_fork_copies: 0,
@@ -2049,6 +2128,7 @@ impl Node {
             pred_high: BTreeMap::new(),
             path_high: BTreeMap::new(),
             gaps: gaps::Gaps::default(),
+            before_starts: for_all::BeforeStarts::default(),
             holding: holding::Holding::default(),
             #[cfg(test)]
             goes_for_test: None,
@@ -2063,6 +2143,7 @@ impl Node {
             keep_tail: None,
             log_keep: Default::default(),
             changed_from: None,
+            changed_before: None,
             members_from: None,
             kept_from: start,
             started_at: start,
@@ -2082,6 +2163,7 @@ impl Node {
             awaiting: false,
             base: None,
             first_base: None,
+            old_due: false,
             below_base: BTreeMap::new(),
             unasked: BTreeSet::new(),
             rebases: 0,
@@ -2096,7 +2178,9 @@ impl Node {
             quiet_present: false,
             relinking: None,
             void_seqs: BTreeMap::new(),
+            stretches: Default::default(),
             held_seqs: std::cell::RefCell::default(),
+            held_back: std::cell::Cell::default(),
             ingest_queue: std::collections::VecDeque::new(),
             ingest_backlog: std::collections::VecDeque::new(),
             ingest_chains: BTreeMap::new(),
@@ -2106,6 +2190,9 @@ impl Node {
             rejudge_from: None,
             rejudging: false,
             work_spent_ns: 0,
+            work_budget_ns: cfg.ingest_budget_ns,
+            #[cfg(test)]
+            an_entry_costs: None,
             work_open: None,
             last_heard: BTreeMap::new(),
             stranger_admits: BTreeMap::new(),
@@ -2126,6 +2213,8 @@ impl Node {
             // holds until the first tick sets the session's.
             sigs: crate::sigs::Sigs::new(pe_seams::sig_interval(cfg.sig_every, cfg.cut_every(60))),
             stating: stating::Stating::new(&cfg, me),
+            #[cfg(any(test, feature = "test-util"))]
+            spoils: None,
             telling: telling::Telling::default(),
             numbers: numbers::Numbers::default(),
             announced: BTreeMap::new(),
@@ -2162,6 +2251,11 @@ impl Node {
             relaying: None,
             outage_mark: BTreeMap::new(),
             outage_allow: BTreeMap::new(),
+            kept_aside: BTreeMap::new(),
+            kept_at: BTreeMap::new(),
+            had_settled: None,
+            old_aside: Vec::new(),
+            old_aside_at: None,
             implausible: BTreeMap::new(),
             implausible_at: BTreeMap::new(),
             rate_anchor: BTreeMap::new(),
@@ -2310,6 +2404,10 @@ impl Node {
 
     /// Hold an entry. Returns whether it is new.
     fn hold(&mut self, e: SignedEntry, from: PeerId, at: HostTime) -> Result<bool, Fault> {
+        #[cfg(test)]
+        if let Some(ns) = self.an_entry_costs {
+            self.work_spent_ns = self.work_spent_ns.saturating_add(ns);
+        }
         self.hold_with(e, from, at, false)
     }
 
@@ -2558,23 +2656,30 @@ impl Node {
 
     /// Closes the section `work_begin` opened (nothing for a nested one), adding its time to the tick's.
     fn work_end(&mut self, token: Option<std::time::Instant>) {
-        if let Some(t) = token {
-            self.work_spent_ns = self.work_spent_ns.saturating_add(nanos_since(t) as i64);
+        if token.is_some() {
+            self.work_spent_ns = self.work_so_far();
             self.work_open = None;
         }
     }
 
-    /// Whether the tick's budget is spent, the open section's time so far included.
+    /// What of the tick's budget is spent, the open section's time so far included.
+    fn work_so_far(&self) -> i64 {
+        #[cfg(test)]
+        if self.an_entry_costs.is_some() {
+            return self.work_spent_ns;
+        }
+        self.work_spent_ns.saturating_add(self.work_open.map_or(0, |t| nanos_since(t) as i64))
+    }
+
+    /// Whether the tick's budget is spent.
     fn work_over(&self) -> bool {
-        let open = self.work_open.map_or(0, |t| nanos_since(t) as i64);
-        self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns
+        self.work_so_far() > self.work_budget_ns
     }
 
     /// Whether an absence's backlog has had its share of the budget between ticks: half. What it leaves, the next tick has
     /// for the new entries that came meanwhile: they go first there, but a budget already spent takes only one of them.
     fn backlog_over(&self) -> bool {
-        let open = self.work_open.map_or(0, |t| nanos_since(t) as i64);
-        self.work_spent_ns.saturating_add(open) > self.cfg.ingest_budget_ns / 2
+        self.work_so_far() > self.work_budget_ns / 2
     }
 
     /// Whether `e` is part of an absence's backlog: stamped below its author's outage mark.
@@ -2886,6 +2991,12 @@ impl Node {
         self.range_asked.contains_key(chain)
     }
 
+    /// (Tests) Whether the fold holds the `Admit` stamped `at` that lets this game in.
+    #[cfg(test)]
+    pub(crate) fn lets_in_for_test(&self, at: Frame) -> bool {
+        self.fold.let_in_at(&self.me, at).is_some()
+    }
+
     /// The stamp of the `Admit` or `Return` that last opened `k`'s membership.
     #[cfg(test)]
     pub(crate) fn opening_admit_for_test(&self, k: &MemberKey) -> Option<Frame> {
@@ -2963,7 +3074,8 @@ impl Node {
     fn on_path(&self, e: &SignedEntry) -> bool {
         let key = ChainKey::of(e);
         match self.path_high.get(&key).and_then(|m| m.get(&e.entry.seq)) {
-            Some((id, _)) => *id == e.id(),
+            // Kept, and passed over all the same: no re-run may step it, as the live line didn't.
+            Some((id, _)) => *id == e.id() && self.gaps.at(&key, e.entry.seq).is_none(),
             None => self.on_linked_path(e),
         }
     }
@@ -2977,6 +3089,9 @@ impl Node {
             return PathAt::Start;
         }
         if let Some((id, _)) = self.path_high.get(key).and_then(|m| m.get(&seq)) {
+            if self.gaps.at(key, seq).is_some() && self.log.get(key, id).is_some() {
+                return PathAt::Unknown;
+            }
             // The base's head is on the path by the base's word: the chain of someone who had left by then isn't predicted
             // from there ([`Node::repredict`]), though a joiner whose welcome still named them can hold that entry.
             let named =
@@ -3014,14 +3129,15 @@ impl Node {
     }
 
     /// (Part 2, tests) The invariant `path_high` rests on: every entry the log holds above its chain's floor and base
-    /// head has a slot with its id exactly when `on_linked_path` says it is on the path. The first entry that breaks it.
+    /// head has a slot with its id, and wasn't passed over, exactly when `on_linked_path` says it is on the path. The first entry that breaks it.
     #[cfg(test)]
     pub(crate) fn check_path_slots(&self) -> Result<(), String> {
         for key in self.log.keys() {
             let base = self.base_seq(&key).max(self.log.floor(&key));
             for (seq, es) in self.log.after_by_seq(&key, base) {
                 for e in es {
-                    let slot = self.path_high.get(&key).and_then(|m| m.get(&seq)).is_some_and(|(id, _)| *id == e.id());
+                    let slot = self.path_high.get(&key).and_then(|m| m.get(&seq)).is_some_and(|(id, _)| *id == e.id())
+                        && self.gaps.at(&key, seq).is_none();
                     let on = self.on_linked_path(e);
                     if slot != on {
                         return Err(format!("chain {key:?} seq {seq}: slot {slot}, on the path {on}"));
@@ -3054,7 +3170,13 @@ impl Node {
 
     /// An entry this member just held first-hand from its author: forward it to the members it relays that author
     /// for ((B)), or to everyone with the old relay on.
+    ///
+    /// Where members send each other only what concerns them, nobody passes on what they were sent themselves: whoever asked got all of it, and stepped back for each, though its author is
+    /// far away from them (`h45-2`: 98 % of W's steps back). The author sends what is for them this way too ([`Node::sends_around`]), and that is passed on ([`Node::take_numbered`]).
     fn relay_entry(&mut self, e: SignedEntry, from: MemberKey) {
+        if self.by_parts() {
+            return;
+        }
         if self.cfg.relay {
             self.send_all(Lane::Action, &Wire::Entries(vec![e]), &[from]);
             return;
@@ -3077,9 +3199,37 @@ impl Node {
         self.silent_ns(m) > outage_silence_ns(self.cfg.outage_silence_s)
     }
 
+    /// Whether `m` sends this member something about every step, as whoever is near does: then a short silence is a loss. Of somebody far away only a short word comes now and then.
+    fn sends_often(&self, m: &MemberKey) -> bool {
+        !self.by_parts() || self.numbers.sends_often(m, self.now.0)
+    }
+
+    /// [`Node::link_silent`] by how often `m` sends.
+    fn is_unheard(&self, m: &MemberKey) -> bool {
+        if self.sends_often(m) { self.link_silent(m) } else { self.silent_ns(m) > RELAY_FAR_NS }
+    }
+
+    /// Whether what goes to `m` goes to the others as well, who may pass it on: `m` asked for this member's messages by somebody else, so theirs don't get there directly, or nothing
+    /// has come from `m`, for as short as has `m` ask.
+    fn sends_around(&self, m: &MemberKey) -> bool {
+        let is_quiet = self.by_parts() && self.sends_often(m) && self.silent_ns(m) > RELAY_QUIET_NS;
+        is_quiet || self.link_silent(m) || self.numbers.is_asked_around(m, self.now.0)
+    }
+
     /// (A'): whether `author`'s link to this member is silent or lossy, so a hole in its chain is a loss.
     fn degraded(&self, author: &MemberKey) -> bool {
         self.link_silent(author) || self.lossy_until.get(author).is_some_and(|t| *t > self.now.0)
+    }
+
+    /// Whether what follows on the part of `key` linked so far was done before this member was let in: its author numbers
+    /// only what it stamps from then on.
+    fn is_from_before_start(&self, key: &ChainKey) -> bool {
+        key.author != self.me && self.is_newcomer() && self.goes_over(key) && !self.asks_by_number(key)
+    }
+
+    /// Whether this member's world began with a start somebody gave it, and stands on that start still.
+    fn is_newcomer(&self) -> bool {
+        self.by_parts() && self.base.is_some() && self.base == self.first_base
     }
 
     /// The wait before a gap is asked for: short when the author's link is degraded, or when only a vote claims the
@@ -3157,7 +3307,9 @@ impl Node {
     /// vote's heads did before F6.
     fn claim_from_receipt(&mut self, holder: MemberKey, key: ChainKey, seq: u64) {
         let checked = self.seen_high.get(&key).copied().unwrap_or(0);
-        if holder == self.me || seq <= checked {
+        // What the start already names tells nothing new, and takes no place from what does: whoever was here more than [`MAX_VOTE_CHAINS`] times has as many chains that ended. With all places taken by those they
+        // never heard of the last one, and so not that they had left: they kept the body of that visit, and nobody else had one of theirs.
+        if holder == self.me || seq <= checked.max(self.linked_seq(&key)) {
             return;
         }
         match self.vote_ignored.get(&(key, holder)) {
@@ -3207,6 +3359,10 @@ impl Node {
 
     /// (B), the forwarder's side: `from` asks this member to forward `author`'s messages to it, or to stop.
     fn serve_relay(&mut self, from: MemberKey, author: MemberKey, on: bool) {
+        if author == self.me && self.by_parts() {
+            self.numbers.asks_around(from, on.then_some(self.now.0));
+            return;
+        }
         if !on {
             if let Some(s) = self.relay_subs.get_mut(&author) {
                 s.remove(&from);
@@ -3221,7 +3377,7 @@ impl Node {
         let ok = author != from
             && author != self.me
             && self.cfg.members.contains(&author)
-            && !self.link_silent(&author)
+            && !self.is_unheard(&author)
             && total < RELAY_SERVE_MAX;
         if ok {
             self.relay_subs.entry(author).or_default().insert(from);
@@ -3233,7 +3389,22 @@ impl Node {
 
     fn send_relay_for(&mut self, to: MemberKey, author: MemberKey, on: bool) {
         let b = Bytes::from(codec::encode(&Wire::RelayFor { author, on }));
-        self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b });
+        // The author too, in case only what they send is lost: they can't know.
+        let author = self.by_parts().then_some(author);
+        for to in [to].into_iter().chain(author) {
+            self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: b.clone() });
+        }
+    }
+
+    fn relay_avoid_ns(&self) -> i64 {
+        if self.by_parts() { RELAY_AVOID_PARTS_NS } else { RELAY_AVOID_NS }
+    }
+
+    /// Whom this member asked to pass on whose messages, and whom it doesn't ask for now.
+    #[cfg(test)]
+    pub(crate) fn relays_for_test(&self) -> String {
+        let asks: Vec<_> = self.relay_asks.iter().map(|(a, r)| (a.0[0], r.peer.0[0], r.waiting.is_some())).collect();
+        format!("{asks:?}, avoided {:?}", self.relay_avoid.keys().map(|(a, p)| (a.0[0], p.0[0])).collect::<Vec<_>>())
     }
 
     /// (B), each tick: keep this member's relays, as forwarder and as requester.
@@ -3242,11 +3413,15 @@ impl Node {
         self.started.get_or_insert(now);
         let members = self.cfg.members.clone();
         self.relay_avoid.retain(|_, t| *t > now);
+        let avoided = now.saturating_add(self.relay_avoid_ns());
         // Forwarder, in either relay mode (a requester may ask one with the old relay on, and it forwards head
         // announcements to its subscribers then too, @neon-reviewer): stop for an author this member no longer hears
         // itself, or one that left, and say so.
+        // Where only what concerns somebody is sent, somebody who left is still passed on for as long as they are heard: they end their game for each of the others by itself, and that may come here
+        // after they left for this member. Whoever has no link to them would wait for it until they count as silent.
+        let is_over = |a: &MemberKey| !members.contains(a) && !self.by_parts();
         let stale: Vec<MemberKey> =
-            self.relay_subs.keys().filter(|a| !members.contains(a) || self.link_silent(a)).copied().collect();
+            self.relay_subs.keys().filter(|a| is_over(a) || self.is_unheard(a)).copied().collect();
         for a in stale {
             for c in self.relay_subs.remove(&a).unwrap_or_default() {
                 if members.contains(&c) {
@@ -3267,10 +3442,11 @@ impl Node {
         let lag_ns = (self.cut_lag_frames() as i64).saturating_mul(1_000_000_000) / i64::from(self.rate_hz.max(1));
         let me = self.me;
         for a in members.iter().copied().filter(|a| *a != me) {
-            let silent = self.link_silent(&a);
+            let silent = self.is_unheard(&a);
+            let quiet_ns = if self.sends_often(&a) { RELAY_QUIET_NS } else { RELAY_FAR_NS };
             // Only an author that is quiet here, or already relayed, is looked at further: the claims scan is over
             // every voter's heads, so doing it for every author each tick cost O(n³) (measured at n = 32).
-            if !self.relay_asks.contains_key(&a) && self.silent_ns(&a) <= RELAY_QUIET_NS {
+            if !self.relay_asks.contains_key(&a) && self.silent_ns(&a) <= quiet_ns {
                 continue;
             }
             let ahead = self.claimed_ahead(a);
@@ -3279,8 +3455,12 @@ impl Node {
                 // A forwarder this member no longer hears can't forward, and can't say it won't: leave it for the next
                 // best (@neon-reviewer's Low; an idle author's ask has no trailing check to do it). Well above
                 // `HEADS_EVERY_NS`, so an idle forwarder's jitter doesn't flap it.
-                if self.silent_ns(&r.peer) > RELAY_PEER_SILENT_NS {
-                    self.relay_avoid.insert((a, r.peer), now.saturating_add(RELAY_AVOID_NS));
+                // Where only what concerns somebody is sent, only if there's another one: whoever has nobody to ask goes on without the author soon.
+                let others = members.iter().filter(|p| **p != me && **p != a && **p != r.peer);
+                let is_there = |p: &MemberKey| !self.relay_avoid.contains_key(&(a, *p)) && !self.link_silent(p);
+                let may_leave = !self.by_parts() || others.copied().any(|p| is_there(&p));
+                if may_leave && self.silent_ns(&r.peer) > RELAY_PEER_SILENT_NS {
+                    self.relay_avoid.insert((a, r.peer), avoided);
                     self.send_relay_for(r.peer, a, false);
                     continue;
                 }
@@ -3298,11 +3478,14 @@ impl Node {
                 if reached || !silent {
                     r.waiting = None;
                 }
-                if let Some((_, _, since)) = r.waiting
-                    && now.saturating_sub(r.began) > RELAY_GRACE_NS
-                    && now.saturating_sub(since) > lag_ns.max(RELAY_TRAIL_MIN_NS)
-                {
-                    self.relay_avoid.insert((a, r.peer), now.saturating_add(RELAY_AVOID_NS));
+                // Where only what concerns this member comes, others have much of the author's that never will: there it is slow if nothing at all comes by it, not even
+                // the word four times a second that they are there.
+                let slow = match self.by_parts() {
+                    true => silent && self.unheard_ns(&a) > RELAY_PEER_SILENT_NS,
+                    false => r.waiting.is_some_and(|(.., t)| now.saturating_sub(t) > lag_ns.max(RELAY_TRAIL_MIN_NS)),
+                };
+                if slow && may_leave && now.saturating_sub(r.began) > RELAY_GRACE_NS {
+                    self.relay_avoid.insert((a, r.peer), avoided);
                     self.send_relay_for(r.peer, a, false);
                     continue;
                 }
@@ -3321,7 +3504,7 @@ impl Node {
             // (Dead-pair item) Or, with nothing of it moving, its link here is silent: an idle author's head
             // announcements then reach this member only forwarded, and without them its horizon holds at the last one.
             // Asked of the best-linked member; one that doesn't hear the author either refuses, and is avoided a while.
-            let quiet = silent || self.silent_ns(&a) > RELAY_QUIET_NS;
+            let quiet = silent || self.silent_ns(&a) > quiet_ns;
             if !quiet || (ahead.is_none() && !silent) || self.relay_asks.len() >= members.len().saturating_sub(1) {
                 continue;
             }
@@ -3365,14 +3548,21 @@ impl Node {
             .chain(announced)
             .collect();
         // Nor for the chain of someone not kept, whose entries are refused.
-        for key in keys.iter().filter(|k| !self.unasked.contains(&k.chain) && self.kept.contains(&k.author)) {
+        let asked = |k: &ChainKey| !self.unasked.contains(&k.chain) && self.kept.contains(&k.author);
+        let keys: Vec<ChainKey> = keys.into_iter().filter(asked).collect();
+        for key in &keys {
             // (M3 A8, own-chain) Its own chains too: a re-base below what left memory leaves a gap in them, and a key
             // back in a new process holds its old chain only as far as its base names it. In play they have none.
             let checked = self.seen_high.get(key).copied().unwrap_or(0);
             let high = self.range_high(key);
-            let next = self.linked_seq(key) + 1;
-            if high < next || self.asks_by_number(key) {
+            let mut next = self.linked_seq(key) + 1;
+            let for_own_end = self.asks_for_own_end(key);
+            if high < next || self.asks_by_number(key) && !for_own_end || self.asks_for_all(key) {
                 continue;
+            }
+            if for_own_end {
+                // The leaving is the last one there, however much is missing before it.
+                next = next.max((high + 1).saturating_sub(MAX_FETCH as u64));
             }
             // Only votes claim the gap: no entry checked beyond it, and its author didn't announce it (P2-3). A gap the
             // author signed for is asked for until it fills.
@@ -3427,6 +3617,8 @@ impl Node {
                     }
                     t + 1
                 }
+                // What was done before a newcomer came was sent to whom it concerned long ago: it isn't on its way.
+                _ if self.is_from_before_start(key) => 0,
                 _ => match self.gap_since.get(key) {
                     Some(&(f, since))
                         if f == next && now.saturating_sub(since) >= self.gap_wait_ns(key.author, vote_only) =>
@@ -3457,8 +3649,9 @@ impl Node {
             self.gap_since.insert(key, (next, now));
         }
         for (key, next, count, tries, vote_only) in asks {
-            // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1).
-            if key.author != self.me {
+            // A gap that needed asking for: this author's link to this member drops entries ((A'), scale fix 5.1). Not what a newcomer lacks from before they came, which never was on its way: with that taken for a bad link
+            // every player was asked for everybody's, so each piece came three times among four, and what is done now came twice, as somebody was asked to pass it on, too.
+            if key.author != self.me && !self.is_from_before_start(&key) {
                 self.lossy_until.insert(key.author, now.saturating_add(LOSSY_NS));
             }
             self.gap_since.remove(&key);
@@ -3675,6 +3868,22 @@ impl Node {
         n
     }
 
+    /// Whether something stamped `s` is from before `to` was let in. For them that is a backlog too, as what somebody missed while they were away is, and each time they are let in they may be served as much of it at
+    /// that rate as all can have done since the world began, as they let it in themselves ([`Node::let_in_the_old`]). At the ordinary rate they got half an answer to each question, and slowly caught up with those who
+    /// went on meanwhile: 120 to 380 actions a second of a player who does a hundred (`l46-1116a`, `l45-1107d`).
+    fn is_from_before_they_came(&mut self, to: PeerId, s: Frame) -> bool {
+        let Some(came) = self.fold.opening(&to).map(|o| o.at.0).filter(|came| self.by_parts() && s < *came) else {
+            return false;
+        };
+        if self.served_anew.insert(to, came) != Some(came) {
+            let each = self.cfg.rate_budget(self.rate_hz).per_s * came.0 as f64 / f64::from(self.rate_hz.max(1));
+            let all = (each * self.cfg.members.len().max(1) as f64).ceil() as u64;
+            let g = self.fast_serves.entry(to).or_insert(0);
+            *g = g.saturating_add(all);
+        }
+        true
+    }
+
     /// Insert an entry that passed every check and the budget. `at` is when it arrived from the network, which the
     /// lateness sample and `arrived_at` record, even when it waited in its author's queue since.
     /// Takes in an entry that passed `hold_with`'s checks. `verified`: its signature was verified there (or before it
@@ -3840,7 +4049,8 @@ impl Node {
                 if over {
                     self.signed_twice(key, e_seq, id);
                 }
-                if !self.fill(key, id) {
+                let last = over && self.pass_over_the_last(&key, id);
+                if !self.fill(key, id, from) || last {
                     self.repredict(key);
                 }
                 // The allowance starts from the author's linked head, not the newest entry held: a flush arrives out of
@@ -4022,8 +4232,11 @@ impl Node {
             // base: its held places are marked now, by the fold (below the base, the base's own table).
             let (served, held) = members_only(&self.fold, self.cfg.first_phase, f, v);
             self.note_held(&served, &held);
+            // Of what others did before a newcomer's start the newcomer's world only notes that it isn't in it.
+            let only_noted = !folded && self.is_newcomer() && self.base.is_some_and(|b| f < b);
+            let to = if only_noted { &mut self.changed_before } else { &mut self.changed_from };
             if changed || folded {
-                self.changed_from = Some(self.changed_from.map_or(f, |c| c.min(f)));
+                *to = Some(to.map_or(f, |c| c.min(f)));
             }
             if folded {
                 self.rejudge_above(f);
@@ -4065,7 +4278,7 @@ impl Node {
         if self.membership_unknown() {
             return;
         }
-        let now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+        let now = self.members_after(&self.cfg.members);
         let old = std::mem::take(&mut self.cfg.members);
         let mut news = now != old;
         if !self.quiet_present {
@@ -4079,9 +4292,39 @@ impl Node {
         self.present_changes += u64::from(news);
     }
 
+    /// Who is a member by the fold, in order, where `old` were before. This game itself stays one while only the end of this player's last
+    /// game is here and not yet the entry that let this one in ([`Node::begins_before_own_end`]): that end says nothing of this game (case 26).
+    fn members_after(&self, old: &[MemberKey]) -> Vec<MemberKey> {
+        let mut now: Vec<MemberKey> = self.fold.table_at(Frame(u64::MAX)).into_keys().collect();
+        if let Err(i) = now.binary_search(&self.me)
+            && old.contains(&self.me)
+            && self.only_the_last_game_ended()
+        {
+            now.insert(i, self.me);
+        }
+        now
+    }
+
+    /// Whether this player's membership in the fold ended before this game was let in, and what let it in isn't here yet. Once it is, the
+    /// fold says all of it, also that it was void.
+    fn only_the_last_game_ended(&self) -> bool {
+        use pe_seams::GovOp::{Admit, Return};
+        let lets_in = |op: &pe_seams::GovOp| match op {
+            Admit { key, .. } | Return { key, .. } => *key == self.me,
+            _ => false,
+        };
+        self.fold.base() < self.came_in
+            && !self.fold.is_member_at(&self.me, self.came_in)
+            && !self.fold.ops().any(|(p, op)| p.0 == self.came_in && lets_in(op))
+    }
+
     /// The `RoleChanged` events for the members that were in `old` too, and what they hold is kept as told.
     fn report_roles(&mut self, old: &[MemberKey]) {
-        let now = roles_held(self.fold.gov_at(Frame(u64::MAX)));
+        let mut now = roles_held(self.fold.gov_at(Frame(u64::MAX)));
+        // Between the end of this player's last game and what let this one in, the fold has none for it.
+        if let Some(mine) = self.roles_told.get(&self.me).filter(|_| self.only_the_last_game_ended()) {
+            now.entry(self.me).or_insert(*mine);
+        }
         let was = std::mem::replace(&mut self.roles_told, now);
         for (member, (held, rights)) in &self.roles_told {
             if old.contains(member) && was.get(member).is_some_and(|w| *w != (*held, *rights)) {
@@ -4146,6 +4389,14 @@ impl Node {
                 self.acting.insert(*k, present);
                 self.heard_new.insert(*k, present);
             }
+            if !*undone
+                && *k != self.me
+                && let Some(s) = &mut self.stating
+            {
+                s.part_ends(*k, p.0);
+                // Nobody saw them go, so nobody has passed those on yet, unless they had fallen silent here. Not at once: whom it goes to is being worked out.
+                s.pass_on.insert(*k);
+            }
         }
         !raised.is_empty()
     }
@@ -4202,6 +4453,27 @@ impl Node {
             }
         }
         self.came_in_by.get().unwrap_or(told)
+    }
+
+    /// Whether this player still has to hear of their own leaving, though what was missing before it on that chain is passed over: somebody has the leaving, or they wouldn't have been let in anew. Until it is
+    /// here they are in this world from their last visit, without a body (`Sim::in_the_last_visit` in pe-app), so it is asked for without end.
+    fn asks_for_own_end(&self, key: &ChainKey) -> bool {
+        key.author == self.me
+            && self.gaps.is_given_up(key)
+            && self.begins_before_own_end()
+            && self.fold.is_member_at(&self.me, self.came_in)
+    }
+
+    /// Whether this game's world is from before the end of this player's last one: they are a member in it, or came for that one only after it, and were let in later.
+    /// While nothing settles whoever leaves and is back at once gets a start from long ago, even from before they came the first time (case 45, 890): without the old
+    /// chain they never heard that they had left, stayed a player of that visit without a body, and counted for themselves alone.
+    fn begins_before_own_end(&self) -> bool {
+        use pe_seams::GovOp::{Admit, Return};
+        let base = self.fold.base();
+        let lets_in = |op: &pe_seams::GovOp| matches!(op, Admit { key, .. } | Return { key, .. } if *key == self.me);
+        base < self.came_in
+            && (self.fold.is_member_at(&self.me, base)
+                || self.fold.ops().any(|(p, op)| p.0 >= base && p.0 < self.came_in && lets_in(op)))
     }
 
     /// (M3 A8, 1i) This node's game came in by the `Return` stamped `at` that `by` wrote, as its admitter told it. Its own
@@ -4525,6 +4797,7 @@ impl Node {
             }
             if let Some(b) = self.base
                 && stamp < b
+                && self.is_for_all(&e)
                 && self.below_base.get(&key).is_none_or(|low| stamp < *low)
             {
                 self.below_base.insert(key, stamp);
@@ -4648,6 +4921,9 @@ impl Node {
         }
         for e in served {
             if let Some(r) = seqs.get_mut(&e.entry.chain) {
+                if r.contains(e.entry.seq) {
+                    self.held_back.set(self.held_back.get() + 1);
+                }
                 r.remove(e.entry.seq);
                 if r.is_empty() {
                     seqs.remove(&e.entry.chain);
@@ -4968,6 +5244,7 @@ impl Node {
         // stamp; the entry stays predicted, so after a re-base below it it is served at its stamp.
         if let Some(b) = self.base
             && e.entry.stamp < b
+            && self.is_for_all(&e)
             && self.below_base.get(&key).is_none_or(|low| e.entry.stamp < *low)
         {
             self.below_base.insert(key, e.entry.stamp);
@@ -5015,6 +5292,10 @@ impl Node {
     fn same_membership(&self, author: &MemberKey, back: Frame, named: &[pe_seams::ChainHead]) -> bool {
         if self.awaiting {
             return true;
+        }
+        // The entry that opens it is here, and held back.
+        if let Some(by) = self.let_in_there(author) {
+            return by.values().any(|at| *at == back);
         }
         let base = self.fold.base();
         match self.fold.opening(author) {
@@ -5457,6 +5738,7 @@ impl Node {
                 self.kept_places.entry(key).or_default().insert(e.entry.seq, id);
                 continue;
             }
+            self.is_pruned_at(&key, e.entry.seq);
             if !self.log.prune(&key, &id) {
                 continue;
             }
@@ -5575,6 +5857,38 @@ impl Node {
             *mark = (*mark).max(p);
             self.grant_fast_checks(m, i64::try_from(ns).unwrap_or(i64::MAX));
         }
+    }
+
+    /// (Case 27) Once, after a start somebody gave this member, where only parts are sent. Whoever gave it may have known a
+    /// player far away only up to long before it, so a newcomer lacks minutes of what that one did, and states nothing
+    /// before it has it: 23 s at the rate at which anybody may act. So what is stamped before now is a backlog, as after an
+    /// outage, and each may have as much of it let in at once as they can have done since the world began.
+    fn let_in_the_old(&mut self) {
+        let Some(p) = self.present.filter(|_| self.old_due) else { return };
+        self.old_due = false;
+        if !self.is_newcomer() {
+            return;
+        }
+        let all = self.cfg.rate_budget(self.rate_hz).per_s * p.0 as f64 / f64::from(self.rate_hz.max(1));
+        let others: Vec<MemberKey> = self.cfg.members.iter().filter(|m| **m != self.me).copied().collect();
+        for m in others {
+            let mark = self.outage_mark.entry(m).or_insert(p);
+            *mark = (*mark).max(p);
+            self.set_outage_allow(m, all as u64);
+        }
+    }
+
+    /// (`1343p4`) This member came to where `of` is and asked for `most` of their entries stamped in these frames ([`pe_seams::told::Carries::let_in_soon`]). At the rate at which anybody may act they took 8 s while `of` went on
+    /// acting, and were seen late for as long. So they are a backlog, as after an outage: as many as were asked for, on top of what is still open of an earlier ask, but never more than `of` may have made meanwhile.
+    fn let_in_soon(&mut self, of: &MemberKey, most: u64, (from, to): (Frame, Frame)) {
+        let Some(p) = self.present.filter(|_| *of != self.me) else { return };
+        let b = self.cfg.rate_budget(self.rate_hz);
+        let frames = to.min(p).0.saturating_sub(from.0);
+        let made = (b.per_s * frames as f64 / f64::from(self.rate_hz.max(1))).ceil() as u64 + u64::from(b.burst);
+        let mark = self.outage_mark.entry(*of).or_insert(to.min(p));
+        *mark = (*mark).max(to.min(p));
+        let open = self.outage_allow.get(of).copied().unwrap_or(0);
+        self.set_outage_allow(*of, open.saturating_add(most).min(made));
     }
 
     /// This member's stepped frame as `Progress` reports it: the driver's, or the present if the driver never says.
@@ -5814,7 +6128,7 @@ impl Node {
         // a step forward stops a forwarder replaying the last one to keep a gone author looking current. A forwarder
         // can only delay an announcement, as a slow link can.
         let forwarded = h.author != from;
-        if h.author == self.me || !self.cfg.members.contains(&h.author) {
+        if h.author == self.me || !self.knows_of(&h.author) {
             return Ok(());
         }
         // (M3 A8, 1i; @engine-architect) Another game's of the author's than the one that is a member here: ignored, before
@@ -6359,8 +6673,11 @@ impl Node {
             // receipts also name what the old game signed past the kick, which has no effect, and asked for, it would lie
             // below that base and have the game fetch the history back to the kick. Once a history fetch has based it lower,
             // the old game's work above the new base is missing here, and it asks like any other (@design-reviewer).
+            // Nor on a first base from before that game ended, which whoever is back at once gets (case 26): in that world they
+            // still are who they were, and only the old chain has their `Leave`.
             let own = h.author == self.me;
-            let as_admitted = self.own_return.is_none() && self.base >= self.first_base;
+            let as_admitted =
+                self.own_return.is_none() && self.base >= self.first_base && !self.begins_before_own_end();
             if own && (as_admitted || self.own_signed().any(|(k, _, _)| k == key))
                 || !self.cfg.members.contains(&h.author)
             {
@@ -6497,6 +6814,13 @@ impl Node {
         self
     }
 
+    /// For tests: `spoils` changes each statement of this member's before it is signed; if it says `false` that frame is never stated, and nobody notices here.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_spoilt_statements(mut self, spoils: Option<Spoils>) -> Node {
+        self.spoils = spoils;
+        self
+    }
+
     /// Keep waiting entries on disk past memory in `store` (v0.1.3 P2-2). A local setting: members may differ.
     pub fn with_defer_store(mut self, store: Box<dyn crate::defer_store::DeferStore>) -> Node {
         self.defer_store = Some(store);
@@ -6530,6 +6854,19 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn set_ingest_budget_for_test(&mut self, ns: i64) {
         self.cfg.ingest_budget_ns = ns;
+        self.work_budget_ns = ns;
+    }
+
+    /// (Tests) The last place of `key` that came here.
+    #[cfg(test)]
+    pub(crate) fn newest_seen_for_test(&self, key: &ChainKey) -> u64 {
+        self.seen_high.get(key).copied().unwrap_or(0)
+    }
+
+    /// (Tests) See [`Node::an_entry_costs`].
+    #[cfg(test)]
+    pub(crate) fn an_entry_costs_for_test(&mut self, ns: i64) {
+        self.an_entry_costs = Some(ns);
     }
 
     /// (Row 5's tick budget, tests) Chains whose linking waits for a later tick, and the tick's budget spent so far.
@@ -6807,6 +7144,10 @@ impl EntrySource for Node {
         self.changed_from.take()
     }
 
+    fn take_changed_before(&mut self) -> Option<Frame> {
+        self.changed_before.take()
+    }
+
     fn take_members_from(&mut self) -> Option<Frame> {
         self.members_from.take()
     }
@@ -6986,14 +7327,31 @@ impl EntrySource for Node {
         reads: &[pe_seams::ChainRead],
         below: Frame,
     ) -> Option<Vec<(MemberKey, pe_seams::ChainId, u64, Frame)>> {
-        Some(past_from(
+        let mut past = past_from(
             &self.log,
             reads,
             below,
             |k| self.linked_seq(k),
             |k, s, id| self.path_high_at(k, s, id),
             |e| self.past_keep(e),
-        ))
+        );
+        // As in [`Self::entries_past`]: the one item for what left memory past a read is stamped as low as any of it can be, by up to five seconds too low. The disk says whether any of it is stamped below
+        // `below`; where it doesn't, the item stays.
+        for r in reads {
+            let key = ChainKey { author: r.author, chain: r.chain };
+            let floor = self.log.floor(&key);
+            let is = |(a, c, q, _): &(MemberKey, pe_seams::ChainId, u64, Frame)| {
+                (*a, *c, *q) == (key.author, key.chain, floor)
+            };
+            if r.after < floor
+                && past.iter().any(is)
+                && self.log.after_by_seq(&key, floor - 1).next().is_none_or(|(s, _)| s != floor)
+                && self.none_pruned_below(&key, r.after, below)
+            {
+                past.retain(|x| !is(x));
+            }
+        }
+        Some(past)
     }
 
     /// The reason a final cut voided `entry` for, kept as long as its frame (S2 v1.6). `None` for an entry no final
@@ -7021,6 +7379,10 @@ impl EntrySource for Node {
         // counted by `voided_on`.
         let void = self.void_seqs.get(chain).into_iter().flat_map(|v| v.range(after + 1..=through));
         held.count(after + 1, through) - void.filter(|q| held.contains(**q)).count() as u64
+    }
+
+    fn places_back(&self) -> Option<u64> {
+        Some(self.gaps.back + self.held_back.get())
     }
 
     fn path_id(&self, chain: &pe_seams::ChainId, author: &MemberKey, seq: u64) -> pe_seams::PathAt {
@@ -7067,6 +7429,10 @@ impl Agreement for Node {
 
     fn own_return(&self) -> Option<(Frame, MemberKey)> {
         self.own_return.map(|(at, by, _)| (at, by))
+    }
+
+    fn let_in_anew(&self) -> Option<Frame> {
+        (self.came_in > Frame(0) && self.own_return.is_none()).then(|| self.own_back())
     }
 
     fn implausible_now(&self, author: &MemberKey) -> bool {
@@ -7164,6 +7530,8 @@ impl Agreement for Node {
             self.my_leave = Some((key, e.entry.seq, self.now.0));
         }
         self.note_own(e.entry.seq);
+        self.note_for_all(&e);
+        self.note_unsaid(&e);
         // (Regions, step 5) With `parts_only` one that names where it acts goes to nobody yet: who needs it is said next.
         if self.stating.is_some() {
             let to: Vec<MemberKey> = self.cfg.members.iter().filter(|m| self.goes_to(&e, m)).copied().collect();
@@ -7250,6 +7618,12 @@ impl Agreement for Node {
         // world that is there until they're back. What they did is told of then, like any absence's work.
         let heard = |m: &&MemberKey| **m == self.me || !self.is_away(m);
         let low = self.cfg.members.iter().filter(heard).map(|m| self.member_horizon_but(m, &self.unasked)).min()?;
+        Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
+    }
+
+    fn horizon_without(&self, gone: &BTreeSet<MemberKey>) -> Option<Frame> {
+        let there = self.cfg.members.iter().filter(|m| !gone.contains(m));
+        let low = there.map(|m| self.member_horizon(m)).min()?;
         Some(self.rejudge_from.map_or(low, |r| low.min(Frame(r.0.saturating_sub(1)))))
     }
 
@@ -7385,7 +7759,8 @@ impl Agreement for Node {
         let mut numbered = None;
         let w = match w {
             Wire::Numbered { author, to, pair, entries, named } => {
-                numbered = Some(author);
+                let these = entries.iter().map(|(n, _)| *n).chain(named.iter().take(MAX_FETCH).map(|n| n.number));
+                numbered = Some((author, these.collect::<Vec<_>>()));
                 match self.take_numbered(from, (author, to, pair), entries, named)? {
                     es if es.is_empty() => return Ok(()),
                     es => Wire::Entries(es),
@@ -7403,16 +7778,18 @@ impl Agreement for Node {
             Wire::RelayRefused { author } => {
                 if self.relay_asks.get(&author).is_some_and(|a| a.peer == from) {
                     self.relay_asks.remove(&author);
-                    self.relay_avoid.insert((author, from), self.now.0.saturating_add(RELAY_AVOID_NS));
+                    self.relay_avoid.insert((author, from), self.now.0.saturating_add(self.relay_avoid_ns()));
                 }
                 Ok(())
             }
             Wire::Heads(h) => self.take_heads(from, h, at),
             Wire::FrameSig(f) => self.take_frame_sig(from, f, at),
             Wire::Statement(s) => self.take_statement(from, s, at),
-            Wire::Told { teller, to, anew, told } => self.take_told(from, (teller, to), anew, told, at),
+            Wire::Told { teller, to, anew, part, told } => self.take_told(from, (teller, to), (anew, part), told, at),
             Wire::States(all) => self.take_states(from, all, at),
             Wire::FetchStates(hashes) => self.take_ask(from, hashes, at),
+            Wire::Sought(ids) => self.take_sought(from, ids, at),
+            Wire::Seen(all) => self.take_seen(from, all, at),
             Wire::Counts(c) => self.take_counts(from, c),
             Wire::FetchActs(ask) => self.take_about_acts(from, AboutActs::Asked { by: from, ask }, at),
             Wire::Acts(there) => self.take_about_acts(from, AboutActs::Answered { by: from, there }, at),
@@ -7440,6 +7817,14 @@ impl Agreement for Node {
                 self.send_answer(from, es);
                 Ok(())
             }
+            Wire::FetchForAll { chain, after, before } => {
+                self.tell_for_all(from, chain, after, before);
+                Ok(())
+            }
+            Wire::ForAll(said) => {
+                self.take_for_all(from, said, at);
+                Ok(())
+            }
             Wire::FetchRange { author, chain, from_seq, count } => {
                 let key = ChainKey { author, chain };
                 let below = from_seq <= self.log.floor(&key) && self.log.low_stamp(&key, from_seq).is_some();
@@ -7459,7 +7844,8 @@ impl Agreement for Node {
                     let first = self.by_seq.get(&key).and_then(|m| m.range(from_seq..).next());
                     first.and_then(|(_, id)| self.log.get(&key, id)).map(|e| e.entry.stamp)
                 };
-                let missed = starts.zip(self.outage_mark.get(&from)).is_some_and(|(s, mark)| s < *mark);
+                let missed = starts.zip(self.outage_mark.get(&from)).is_some_and(|(s, mark)| s < *mark)
+                    || starts.is_some_and(|s| self.is_from_before_they_came(from, s));
                 let count = self.may_serve(from, count as usize, missed, at);
                 let es: Vec<SignedEntry> = self
                     .by_seq
@@ -7490,8 +7876,8 @@ impl Agreement for Node {
                 first_err.map_or(Ok(()), Err)
             }
         };
-        if let Some(author) = numbered {
-            self.count_here(&author);
+        if let Some((author, these)) = numbered {
+            self.count_these(&author, &these);
         }
         if !is_entries {
             self.receive_times.other += nanos_since(handling);
@@ -7500,6 +7886,8 @@ impl Agreement for Node {
     }
 
     fn tick(&mut self, now: HostTime, clock: &dyn FrameClock) -> Vec<Outgoing> {
+        let since = if self.ticked { now.0.saturating_sub(self.now.0) } else { 0 };
+        self.work_budget_ns = budget_after(self.cfg.ingest_budget_ns, since);
         self.now = now;
         self.spill_frames_tick = 0;
         self.past_reads.set(PAST_READS);
@@ -7523,11 +7911,13 @@ impl Agreement for Node {
         let present = self.sig_present();
         self.sigs.prune(present);
         if let Some(s) = &mut self.stating {
-            s.tick(pe_seams::sig_interval(self.cfg.state_every, self.cfg.cut_every(rate)), present);
+            let kept = pe_seams::statement::ENDS_KEPT * u64::from(rate);
+            s.tick(pe_seams::sig_interval(self.cfg.state_every, self.cfg.cut_every(rate)), present, kept);
         }
         let (awaiting, members, fold) = (self.awaiting, &self.cfg.members, &self.fold);
         self.sigs.retain_by(members, |k, f| if awaiting { members.contains(k) } else { fold.is_member_at(k, f) });
         self.end_import();
+        self.let_in_the_old();
         self.check_unchecked(now, false, true);
         self.admit_deferred(now, true);
         // (M3 A8, 1d; @world-chunks) The backlogs last, on what is left of the budget: they never hold up what is new.
@@ -7543,6 +7933,7 @@ impl Agreement for Node {
         }
         self.settle_gaps();
         self.run_range_jobs();
+        self.pass_over_what_came();
         self.ask_ranges();
         self.ask_lost();
         self.ask();
@@ -7556,7 +7947,8 @@ impl Agreement for Node {
             self.send_heads(None);
         }
         // A member that left takes its announced chains out of the refetch (@fable-reviewer's Low).
-        let members = &self.cfg.members;
+        let known = self.announced.keys().chain(&self.cfg.members).copied().collect::<std::collections::BTreeSet<_>>();
+        let members = &known.into_iter().filter(|k| self.knows_of(k)).collect::<Vec<_>>();
         self.announced.retain(|k, _| members.contains(k));
         self.announced_sigs.retain(|k, _| members.contains(k));
         self.older.only_of(members);
@@ -7660,6 +8052,10 @@ impl Agreement for Node {
 
     fn last_heard(&self, key: MemberKey) -> Option<HostTime> {
         self.last_heard.get(&key).copied()
+    }
+
+    fn newest_stated(&self, key: &MemberKey) -> Option<Frame> {
+        self.stating.as_ref()?.statements.newest_frame(key)
     }
 
     fn admit_message(&self, key: MemberKey) -> Option<(Lane, Vec<u8>)> {

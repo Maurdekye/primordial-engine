@@ -77,9 +77,14 @@ impl One {
     }
 
     /// Whether it is the file that `f` names as the one before.
-    fn is_before(&self, f: &Follows) -> bool {
+    fn is_before(&self, f: &Follows) -> io::Result<bool> {
         let at = self.shift.in_file(f.before.from as u64).filter(|_| self.to == f.begin.at);
-        at.is_some_and(|at| self.raw(at, TAIL).is_ok_and(|b| f.before.is(&b)))
+        let Some(at) = at else { return Ok(false) };
+        match self.raw(at, TAIL) {
+            Ok(b) => Ok(f.before.is(&b)),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -91,17 +96,36 @@ pub(super) struct OnDisk {
 }
 
 impl OnDisk {
-    /// The home whose last file is at `path`, with the parts before that as far as they are there.
+    /// The home whose last file is at `path`, with the parts before that as far as they are there. A part that is there and can't be
+    /// read just now, as while another program has it open, is an error and not one that is missing.
     pub(super) fn open(path: &Path) -> io::Result<OnDisk> {
         let last = One::open(path)?;
         let (len, mut follows) = (last.to, last.follows);
         let mut files = vec![last];
-        let mut parts = if follows.is_some() { parts_beside(path) } else { Vec::new() };
+        let mut parts = if follows.is_some() { parts_beside(path)? } else { Vec::new() };
         while let Some(f) = follows {
             // By the name first, so that the others are hardly ever opened.
             parts.retain(|p| p.0 < f.begin.at);
-            let before = parts.iter().filter_map(|(_, p)| One::open(p).ok()).find(|o| o.is_before(&f));
-            let Some(one) = before else { break };
+            let (mut before, mut unread) = (None, None);
+            for (_, p) in &parts {
+                match One::open(p).and_then(|o| Ok(o.is_before(&f)?.then_some(o))) {
+                    Ok(None) => continue,
+                    Ok(one) => before = one,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    // It may be the one, if no other is.
+                    Err(e) => {
+                        unread = unread.or(Some(e));
+                        continue;
+                    }
+                }
+                break;
+            }
+            let Some(one) = before else {
+                match unread {
+                    Some(e) => return Err(e),
+                    None => break,
+                }
+            };
             follows = one.follows;
             files.insert(0, one);
         }
@@ -174,18 +198,20 @@ impl Bytes for OnDisk {
 }
 
 /// The parts in the folder of `path`, with where they start by their names, the last first.
-fn parts_beside(path: &Path) -> Vec<(u64, PathBuf)> {
-    let all = path.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().filter_map(Result::ok);
-    let mut out: Vec<(u64, PathBuf)> = all
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            let at = name.strip_prefix(CONTENT)?.strip_prefix(".part-")?;
-            Some((u64::from_str_radix(at, 16).ok()?, e.path()))
-        })
-        .collect();
+fn parts_beside(path: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
+    let all = match path.parent().map(fs::read_dir) {
+        Some(Ok(all)) => all.collect::<io::Result<Vec<_>>>()?,
+        Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => Vec::new(),
+    };
+    let starts = |e: &fs::DirEntry| {
+        let name = e.file_name().into_string().ok()?;
+        u64::from_str_radix(name.strip_prefix(CONTENT)?.strip_prefix(".part-")?, 16).ok()
+    };
+    let mut out: Vec<(u64, PathBuf)> = all.iter().filter_map(|e| Some((starts(e)?, e.path()))).collect();
     out.sort();
     out.reverse();
-    out
+    Ok(out)
 }
 
 /// The home at `dir` as far as it is there, if a part of it is missing: which.
@@ -207,17 +233,17 @@ impl std::fmt::Display for Lacks {
 
 impl Store {
     /// The file the home ends with: `home.bin`, or the newest part if a crash left no `home.bin`.
-    pub(super) fn newest_file(&self) -> PathBuf {
+    pub(super) fn newest_file(&self) -> io::Result<PathBuf> {
         let path = self.content_path();
-        match parts_beside(&path).into_iter().next() {
-            Some((_, part)) if !path.exists() => part,
-            _ => path,
+        if path.try_exists()? {
+            return Ok(path);
         }
+        Ok(parts_beside(&path)?.into_iter().next().map_or(path, |(_, part)| part))
     }
 
     /// Before anything is written: the part that is the home's last file is `home.bin` again.
     pub(super) fn name_newest(&self) -> io::Result<()> {
-        let (path, newest) = (self.content_path(), self.newest_file());
+        let (path, newest) = (self.content_path(), self.newest_file()?);
         if newest != path {
             fs::rename(&newest, &path)?;
             super::growing::sync_folder(&path);
@@ -251,7 +277,7 @@ impl Store {
                 return Err(io::Error::other("the disk gave back other bytes than it was given"));
             }
             let part = self.dir().join(format!("{CONTENT}.part-{start:016x}"));
-            let ours = One::open(&part).is_ok_and(|o| o.is_before(&follows));
+            let ours = One::open(&part).and_then(|o| o.is_before(&follows)).unwrap_or(false);
             if part.exists() && !ours {
                 fs::rename(&part, self.dir().join(format!("{CONTENT}.found-{}-{start:x}", unix_s())))?;
             }
@@ -279,26 +305,36 @@ impl Store {
     }
 
     /// Puts parts aside that no home here needs any more, and deletes those that were put aside a day ago. A home needs its
-    /// parts from its beginning on; an older copy of it needs its own. Whatever can't be read well enough to tell needs all.
+    /// parts from its beginning on; an older copy of it needs its own. If one can't be read well enough to tell, or lacks a part, nothing
+    /// is touched: what it lacks may be right here, and only its name or the disk is in the way.
     pub(super) fn tidy(&self) -> io::Result<()> {
         let mut needed: Vec<PathBuf> = Vec::new();
         let went = format!("{CONTENT}.went-");
         let mut aside = Vec::new();
-        for e in fs::read_dir(self.dir())?.filter_map(Result::ok) {
+        for e in fs::read_dir(self.dir())? {
+            let e = e?;
             let Ok(name) = e.file_name().into_string() else { continue };
             if let Some(at) = name.strip_prefix(&went) {
                 aside.extend(at.split('-').nth(1).and_then(|s| s.parse::<u64>().ok()).map(|s| (s, e.path())));
             } else if name.starts_with(CONTENT) && !name.contains(".part-") {
                 let disk = OnDisk::open(&e.path())?;
-                if disk.files.len() < 2 {
+                if !disk.is_in_parts() {
                     continue;
                 }
-                let begin = disk.by_place(disk.len).map_or(0, |p| p.begin());
+                // One whose table can't be read may begin anywhere: then it needs all there ever was.
+                let begin = match disk.by_place(disk.len) {
+                    Ok(p) => p.begin(),
+                    Err(TableError::Bad) => 0,
+                    Err(TableError::Io(e)) => return Err(e),
+                };
+                if disk.begin().at > begin {
+                    return Ok(());
+                }
                 needed.extend(disk.files.iter().filter(|o| o.to > begin).map(|o| o.path.clone()));
             }
         }
         let now = unix_s();
-        for (at, part) in parts_beside(&self.content_path()) {
+        for (at, part) in parts_beside(&self.content_path())? {
             if !needed.contains(&part) {
                 fs::rename(&part, self.dir().join(format!("{went}{at:x}-{now}")))?;
             }

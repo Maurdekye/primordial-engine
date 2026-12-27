@@ -8,19 +8,28 @@
 //!
 //! **Three gaps are real ones,** which linking waits for and which are asked for by place, as in a whole chain:
 //! - the first entry of a chain, which shows whose it is. It goes to everybody;
-//! - what an author did before it numbered anything for this game ([`Node::is_numbered`]);
+//! - what an author did before it numbered anything for this game ([`Node::is_numbered`]), but for what the author says was
+//!   for somebody else ([`super::for_all`]);
 //! - what came and found no room, or left memory before this member's base changed ([`Gaps::lost`]).
 //!
 //! Off without [`super::NodeConfig::parts_only`]: then nothing here is ever kept, and every chain links as before.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use bytes::Bytes;
 use pe_seams::agree::AgreeEvent;
-use pe_seams::{ChainId, EntryRef, Frame, Lane, MemberKey, Outgoing, SignedEntry};
+use pe_seams::statement::KeptAside;
+use pe_seams::{ChainId, Class, EntryRef, Frame, Lane, MemberKey, Outgoing, PeerId, SignedEntry};
 
 use super::{ChainKey, MAX_HOLES, Node, RANGE_GIVE_UP, SeqRanges, is_leave};
 use crate::codec::{self, MAX_FETCH, Wire};
+
+/// As [`RANGE_GIVE_UP`] for the chain of an earlier game, one's own or of somebody who is back: about 3 s without anything new of it.
+const OWN_GIVE_UP: u32 = 3;
+
+/// So many of the edits that are put aside are named one by one, of each who sent some.
+const EDITS_TOLD: usize = 8;
 
 /// Entries of a chain that this member goes past without having them, from `from` up to the place it is kept under.
 #[derive(Clone, Debug)]
@@ -46,9 +55,13 @@ pub(super) struct Gaps {
     asked: BTreeMap<ChainKey, (u64, i64, u32)>,
     /// Chains whose real gaps nobody could fill: they are passed over like any.
     given_up: BTreeSet<ChainKey>,
-    /// Per author, up to which frame all that it sent has been taken in: what the numbers say, as of the last time nothing
-    /// of it waited here.
+    /// Per author, up to which frame all that it sent has been taken in: what the numbers say, and no further than what waits here
+    /// without one ([`Node::waits_from`]).
     whole: BTreeMap<MemberKey, Frame>,
+    /// Per author, up to which frame it is known here how far their chains go: their announcement as of then is here, and so is all that they had sent by then.
+    ended: BTreeMap<MemberKey, Frame>,
+    /// How often a place that was passed over stopped being that ([`pe_seams::EntrySource::places_back`]).
+    pub(super) back: u64,
 }
 
 impl Skip {
@@ -62,6 +75,11 @@ impl Skip {
 }
 
 impl Gaps {
+    /// Whether what is missing of `key` was passed over since nobody answered.
+    pub(super) fn is_given_up(&self, key: &ChainKey) -> bool {
+        self.given_up.contains(key)
+    }
+
     /// The skip `seq` lies in, with its last place.
     pub(super) fn at(&self, key: &ChainKey, seq: u64) -> Option<(u64, &Skip)> {
         let (to, s) = self.skips.get(key)?.range(seq..).next()?;
@@ -76,7 +94,7 @@ impl Gaps {
     /// The path of `key` ends at `seq` now.
     pub(super) fn cut(&mut self, key: &ChainKey, seq: u64) {
         if let Some(all) = self.skips.get_mut(key) {
-            all.split_off(&(seq + 1));
+            self.back += u64::from(!all.split_off(&(seq + 1)).is_empty());
         }
     }
 
@@ -121,6 +139,7 @@ impl Gaps {
 
     /// Everything is linked anew from another base: the skips so far.
     pub(super) fn begin_anew(&mut self) -> BTreeMap<ChainKey, BTreeMap<u64, Skip>> {
+        self.back += 1;
         std::mem::take(&mut self.skips)
     }
 
@@ -154,6 +173,13 @@ impl SeqRanges {
 impl Node {
     pub(super) fn by_parts(&self) -> bool {
         self.cfg.parts_only && self.stating.is_some()
+    }
+
+    /// (@provenance-eng, @engine-architect) Whether an entry from below the base is missing there. Where members send each other only what concerns
+    /// them, whoever gave the base may never have been sent one that names where it acts: they weren't there. It is in that place, which whoever comes
+    /// there gets from somebody who has it. And nobody could give the whole world from before the base anyway.
+    pub(super) fn is_for_all(&self, e: &SignedEntry) -> bool {
+        !self.by_parts() || e.entry.places.is_empty()
     }
 
     /// Whether linking goes past what isn't here of `key`. Of what this game signed itself nothing is ever missing.
@@ -193,8 +219,8 @@ impl Node {
 
     /// Whether nobody is there any more to give what is missing of `author`'s. An earlier game of this player's own is gone
     /// too.
-    fn nobody_answers(&self, author: &MemberKey) -> bool {
-        *author == self.me || !self.cfg.members.contains(author) || self.is_away(author)
+    pub(super) fn nobody_answers(&self, author: &MemberKey) -> bool {
+        *author == self.me || !self.knows_of(author) || self.is_away(author)
     }
 
     /// Whether what comes after the part of `key` linked so far has numbers, so that what is missing there shows by them.
@@ -229,7 +255,12 @@ impl Node {
         Some((to, id))
     }
 
-    fn skip(&mut self, key: ChainKey, head: (u64, EntryRef), to: u64, id: EntryRef) {
+    /// Whether something of `key` between these places came and isn't here any more.
+    pub(super) fn has_lost(&self, key: &ChainKey, from: u64, to: u64) -> bool {
+        self.gaps.lost_in(key, from, to)
+    }
+
+    pub(super) fn skip(&mut self, key: ChainKey, head: (u64, EntryRef), to: u64, id: EntryRef) {
         let high = self.pred_high.get(&key).copied();
         let all = self.gaps.skips.entry(key).or_default();
         let slots = self.path_high.entry(key).or_default();
@@ -262,12 +293,57 @@ impl Node {
         self.pred_head.insert(key, (seq, id));
     }
 
+    /// (@engine-architect) `id`, just stored, comes after all that is linked of `key`: the last that its author ever did, or no later number of theirs is known here yet. If it is from after the
+    /// end of their part and all here has settled without it, its place counts as passed over like any before it, and [`Self::fill`] keeps it. Linked as the next one, it would set
+    /// back what had settled. Whether it was.
+    pub(super) fn pass_over_the_last(&mut self, key: &ChainKey, id: EntryRef) -> bool {
+        let Some(e) = self.log.get(key, &id) else { return false };
+        let (seq, stamp, prev) = (e.entry.seq, e.entry.stamp, e.entry.prev);
+        if self.awaiting
+            || self.relinking.is_some()
+            || self.relink_more.contains(key)
+            || self.is_for_all(e)
+            || !self.goes_over(key)
+            || self.parts_settled().is_none_or(|s| stamp >= s)
+            || !self.has_settled_for_good(&key.author, stamp)
+            || !self.is_past_the_end(&key.author, stamp)
+            || self.holding.holds_back(key, seq, stamp)
+        {
+            return false;
+        }
+        let Some(head) = self.linked_head(key).map(|h| (self.linked_seq(key), h)) else { return false };
+        // Alone, and the first one that is here after the head.
+        let next = self.log.after_by_seq(key, head.0).next();
+        if seq <= head.0 || next.is_none_or(|(s, es)| s != seq || es.len() > 1) {
+            return false;
+        }
+        let follows = match seq == head.0 + 1 {
+            true => prev == Some(head.1),
+            false => self.numbered_from_here(key) && !self.gaps.lost_in(key, head.0 + 1, seq - 1),
+        };
+        if follows {
+            self.skip(*key, head, seq, id);
+            self.pred_head.insert(*key, (seq, id));
+        }
+        follows
+    }
+
     /// Takes in entry `id`, just stored, where its place was passed over. `false` if it wasn't.
     ///
     /// The skip ends before it and begins again after it. It takes effect at its stamp, which goes back there. A stamp
     /// below what comes before it in the chain, or above what comes after, makes it void: along a chain served stamps never
     /// go down.
-    pub(super) fn fill(&mut self, key: ChainKey, id: EntryRef) -> bool {
+    ///
+    /// **What has settled stays** (case 27; @engine-architect, @chunks-reviewer). One stamped below the last settled frame is kept, to be handed on, and nothing else: its place stays
+    /// passed over. Everything that was for this member was here when that frame settled, by its author's own numbers, and all had stated the same. It comes all the same, whenever two
+    /// ask each other what was done where both were ([`pe_seams::acting::AskActs`]). Taken in, it set back what had settled, and this member's world was stepped again from the oldest
+    /// state it had, which was a later one: that gap never closed, and nothing was stated any more. Not of somebody this member was apart from ([`super::holding`]), nor of somebody silent of whom nobody
+    /// knows yet how far their part goes ([`Node::has_settled_for_good`]).
+    ///
+    /// Once what had settled has to settle again, what is kept from there on goes in after all ([`Self::fill_again`]). But not from before the oldest state there still is: no frame there is
+    /// stepped again, so it would only count as lost, and this member would go over to the others' world with nothing wrong in its own (case 29). All had stated the same without it; if they don't any more,
+    /// it goes in later ([`Self::let_the_old_in`]).
+    pub(super) fn fill(&mut self, key: ChainKey, id: EntryRef, from: PeerId) -> bool {
         let Some(e) = self.log.get(&key, &id).cloned() else { return false };
         let seq = e.entry.seq;
         let Some((to, skip)) = self.gaps.at(&key, seq).map(|(to, s)| (to, s.clone())) else { return false };
@@ -277,11 +353,43 @@ impl Node {
             return true;
         }
         let stamp = e.entry.stamp;
+        let now = self.parts_settled().filter(|s| stamp < *s);
+        let before = || self.had_settled.filter(|s| stamp < *s && self.log_keep.tail.is_some_and(|t| stamp < t));
+        if let Some(settled) = now.or_else(before)
+            && !self.is_for_all(&e)
+            && !self.holding.holds_back(&key, seq, stamp)
+            && self.has_settled_for_good(&key.author, stamp)
+        {
+            let k = self.kept_aside.entry((key.author, from)).or_insert(KeptAside {
+                author: key.author,
+                sent_by: from,
+                acts: 0,
+                stamped: [stamp; 2],
+                settled,
+                edits: Vec::new(),
+            });
+            if e.entry.class == Class::Edit && k.edits.len() < EDITS_TOLD {
+                k.edits.push((seq, stamp, e.entry.places.iter().map(|b| b.place).collect()));
+            }
+            (k.acts, k.settled) = (k.acts + 1, settled);
+            k.stamped = [k.stamped[0].min(stamp), k.stamped[1].max(stamp)];
+            if now.is_none() {
+                self.old_aside.push((stamp, key, id, from));
+                self.old_aside_at = self.old_aside_at.or(self.present);
+            }
+            // What is older than all that is kept here is never stepped again.
+            self.kept_at = self.kept_at.split_off(&self.kept_from);
+            if stamp >= self.kept_from {
+                self.kept_at.entry(stamp).or_default().push((key, id, from));
+            }
+            return true;
+        }
         let early = skip.high.is_some_and(|h| stamp < h);
         let late = skip.until.is_some_and(|u| stamp > u);
         let void = early || late;
         let through = if void { skip.high } else { Some(stamp) };
         let floor = self.log.floor(&key);
+        self.gaps.back += 1;
         let all = self.gaps.skips.entry(key).or_default();
         let slots = self.path_high.entry(key).or_default();
         let slot = |high: Option<Frame>| high.unwrap_or(Frame(0));
@@ -310,6 +418,7 @@ impl Node {
             if let Some(f) = self.put_in_effect(key, id, e) {
                 self.rebuild(f);
             }
+            self.holding.changes_at(stamp);
         }
         // Another branch may have been here already.
         if self.log.next_at(&key, seq, Some(prev)).len() > 1 {
@@ -317,6 +426,52 @@ impl Node {
             self.repredict(key);
         }
         true
+    }
+
+    /// What had settled was set back. What was kept since then because it had settled goes in now: nobody sends it once more, since it is here, and those who have it in state
+    /// something else.
+    pub(super) fn fill_again(&mut self) {
+        let from = self.parts_settled().unwrap_or_default();
+        for (key, id, by) in self.kept_at.split_off(&from).into_values().flatten() {
+            self.fill(key, id, by);
+        }
+    }
+
+    /// (@engine-architect) All had stated the same without what is older than every state here. But somebody else may still have a state from before it, and have it in by now: then the two never
+    /// count the same actions again, and nothing settles for good. So if what had settled hasn't settled again after a quarter of a minute, and it is the actions in which this member and somebody else
+    /// differ, it goes in after all, counts as lost, and this member goes over to the others' world. Settling may take that long for quite other reasons too: then it goes on waiting
+    /// (@chunks-reviewer).
+    pub(super) fn let_the_old_in(&mut self) {
+        const WITHIN_S: f64 = 15.0;
+        let Some(since) = self.old_aside_at else { return };
+        let settled_again = self.parts_settled() >= self.had_settled;
+        if !settled_again {
+            let due = self.present.filter(|p| p.0 >= since.0 + self.frames(WITHIN_S));
+            // What was stated within the last second may only be on its way.
+            let before = due.map(|p| Frame(p.0.saturating_sub(self.frames(1.0))));
+            let unlike = before.zip(self.stating.as_ref()).map(|(f, s)| s.statements.unlike(f)).unwrap_or_default();
+            if !unlike.iter().any(|u| u.acts) {
+                return;
+            }
+        }
+        self.old_aside_at = None;
+        let old = std::mem::take(&mut self.old_aside);
+        if !settled_again {
+            self.had_settled = None;
+            old.into_iter().for_each(|(_, key, id, from)| _ = self.fill(key, id, from));
+        }
+    }
+
+    /// This member has another world, with all in it up to `at`: what settled after that did so in the old one, and what stays aside from before that is none of this one's business
+    /// (@chunks-reviewer). Nor when what had settled is set back: that goes to the last frame that is stated before `at`, up to two seconds too far. What was done elsewhere in between then went in, the world
+    /// lacked it, and the player gave up their part for that right after a return (case 4, 709, 718 and 721).
+    pub(super) fn is_another_world_from(&mut self, at: Frame) {
+        self.had_settled = self.had_settled.map(|f| f.min(at));
+        self.old_aside.retain(|(stamp, ..)| *stamp >= at);
+        self.kept_at = self.kept_at.split_off(&at);
+        if self.old_aside.is_empty() {
+            self.old_aside_at = None;
+        }
     }
 
     /// Whether `id`, just stored at `seq`, shows by itself that its author signed two entries for one place: beside a skip
@@ -385,11 +540,44 @@ impl Node {
     }
 
     /// Whether anything of `author`'s came and isn't taken in yet.
-    fn waits_here(&self, author: &MemberKey) -> bool {
+    pub(crate) fn waits_here(&self, author: &MemberKey) -> bool {
         self.deferred.get(author).is_some_and(|q| !q.entries.is_empty())
             || self.ingest_chains.keys().any(|k| k.author == *author)
             || self.unchecked_chains.keys().any(|(_, k)| k.author == *author)
             || self.gaps.lost.keys().any(|k| k.author == *author)
+    }
+
+    /// From which frame on something of `author`'s that came and isn't taken in yet may be, as far as its numbers don't say it: a number counts once its entry is taken in,
+    /// so what has one never needs to be looked at here. Somebody whose entries come as fast as they are taken in always has some waiting, and once that alone held everything up, nothing
+    /// of theirs counted as here any more, however much was.
+    fn waits_from(&self, author: &MemberKey) -> Option<Frame> {
+        let opened = self.opened_at(author);
+        let mut chains: BTreeSet<ChainId> =
+            self.ingest_chains.keys().filter(|k| k.author == *author).map(|k| k.chain).collect();
+        chains.extend(self.unchecked_chains.keys().filter(|(_, k)| k.author == *author).map(|(_, k)| k.chain));
+        if let Some(q) = self.deferred.get(author) {
+            // From chain to chain: thousands can wait of one.
+            let mut at = q.entries.keys().next();
+            while let Some((chain, ..)) = at {
+                chains.insert(*chain);
+                let end = (*chain, u64::MAX, EntryRef(pe_seams::Hash([0xff; 32])));
+                at = q.entries.range((Bound::Excluded(end), Bound::Unbounded)).next().map(|(k, _)| k);
+            }
+        }
+        // From before they numbered anything for this game: it comes after what is linked.
+        let unnumbered = chains.into_iter().map(|chain| ChainKey { author: *author, chain });
+        let unnumbered = unnumbered
+            .filter(|k| !self.numbered_from_here(k))
+            .map(|k| self.pred_high.get(&k).copied().unwrap_or(opened));
+        // What was here once, or found no room. The number of the first kind counts.
+        let lost = self.gaps.lost.iter().filter(|(k, _)| k.author == *author).filter_map(|(k, l)| {
+            let first = *l.0.first_key_value()?.0;
+            Some(match self.gaps.at(k, first) {
+                Some((_, s)) => s.high.unwrap_or(opened),
+                None => self.pred_high.get(k).copied().unwrap_or(opened),
+            })
+        });
+        unnumbered.chain(lost).min()
     }
 
     /// [`Node::whole_from`], if it is about the game of `author`'s that is a member here.
@@ -407,20 +595,26 @@ impl Node {
             return;
         }
         let me = self.me;
-        for m in self.cfg.members.clone().into_iter().filter(|m| *m != me) {
+        for m in self.announced.keys().chain(&self.cfg.members).copied().collect::<BTreeSet<_>>() {
+            if m == me || !self.knows_of(&m) {
+                continue;
+            }
             match self.whole_now(&m) {
-                Some(w) if !self.waits_here(&m) => {
-                    self.gaps.whole.insert(m, w);
+                Some(w) => {
+                    let w = self.waits_from(&m).map_or(w, |f| w.min(f));
+                    let whole = self.gaps.whole.entry(m).or_insert(w);
+                    *whole = w.max(*whole);
                 }
-                Some(_) => {}
                 None => {
                     self.gaps.whole.remove(&m);
+                    self.gaps.ended.remove(&m);
                 }
             }
         }
-        let mut ends = Vec::new();
+        let (mut ends, mut ended) = (Vec::new(), Vec::new());
         for (m, (next, chains, _)) in &self.announced {
             if self.gaps.whole.get(m).is_some_and(|w| w >= next) {
+                ended.push((*m, *next));
                 let keyed = chains.iter().map(|c| (ChainKey { author: *m, chain: c.chain }, c.seq, c.entry));
                 ends.extend(keyed.filter(|(k, seq, _)| self.linked_seq(k) < *seq));
             }
@@ -428,6 +622,7 @@ impl Node {
         for (key, seq, id) in ends {
             self.trail(key, seq, id);
         }
+        self.gaps.ended.extend(ended);
         let leaves: Vec<ChainKey> = self.leave_waits.keys().filter(|k| self.goes_over(k)).copied().collect();
         for key in leaves {
             self.leave_waits.remove(&key);
@@ -435,16 +630,24 @@ impl Node {
         }
     }
 
+    /// Whether it is known how far the chains of all but `silent` go up to `at`. That all they did until then is here may be known before that: it comes in a message of its own.
+    pub(super) fn knows_the_ends(&self, at: Frame, silent: &BTreeSet<MemberKey>) -> bool {
+        let others = self.cfg.members.iter().filter(|m| **m != self.me && !silent.contains(*m));
+        others.into_iter().all(|m| self.gaps.ended.get(m).is_some_and(|f| *f >= at))
+    }
+
     /// Whether `leave`, the next of its chain, may take effect: all that its author sent this member before it is here. The
     /// chains it closed then go on to their ends, which it names. A leaver who is gone without having counted once more has
-    /// nothing to add either.
+    /// nothing to add either. Nor has one who is back already: their new game counts anew, and no count of the one that ended comes any more. While that `Leave` waited, their new admission
+    /// opened nothing here and what they announced was taken for another game's, so all this member did went on being counted for the game that ended, and nothing of it was ever complete for
+    /// them.
     pub(super) fn may_leave(&mut self, leave: &SignedEntry) -> bool {
         let (author, at) = (leave.entry.author, leave.entry.stamp);
         let whole = self.gaps.whole.get(&author).copied();
         // At its very frame the count can be from before its last entries. Those have lower numbers than the `Leave`.
         let here = whole
             .is_some_and(|w| w > at || w == at && self.missing_from(&author).is_empty() && !self.waits_here(&author));
-        let gone = self.nobody_answers(&author);
+        let gone = self.nobody_answers(&author) || self.counted_since(&author).is_some_and(|back| back > at);
         if !here && !gone {
             return false;
         }
@@ -517,7 +720,19 @@ impl Node {
 
     /// Whether `key`'s real gap, asked for `tries` times, is given up.
     pub(super) fn gives_up(&self, key: &ChainKey, tries: u32) -> bool {
-        tries >= RANGE_GIVE_UP && self.goes_over(key) && self.nobody_answers(&key.author)
+        // What an earlier game of this player's own did where nobody else was, nobody ever had. Until that is passed over the world lacks the end of that
+        // game, and the player is without a body. If somebody has it after all it goes in as anything late.
+        // Of a game that ended with its player back already there is nobody to answer either: they are there, and it's not theirs any more. What they did last and nobody else was sent, nobody has. The others are
+        // asked first, as ever. Of a chain that only the start names, no stamp is known, but it is from before the start.
+        let ended = || {
+            let since = self.counted_since(&key.author);
+            let named = || self.base.filter(|_| self.linked_seq(key) > 0);
+            since.zip(self.pred_high.get(key).copied().or_else(named)).is_some_and(|(back, high)| high < back)
+        };
+        if !self.goes_over(key) || tries < OWN_GIVE_UP {
+            return false;
+        }
+        key.author == self.me || ended() || tries >= RANGE_GIVE_UP && self.nobody_answers(&key.author)
     }
 
     /// Whether the numbers say what is missing of `key`, so nothing of it is asked for by place but what got lost here.
@@ -588,6 +803,126 @@ impl Node {
                 self.out.extend(targets.iter().map(one));
             }
         }
+    }
+
+    /// ([`pe_seams::Stating::late_actions`]) Costs a look at each member while nobody is late.
+    pub(super) fn late_actions(&self, back: u64) -> Vec<pe_seams::statement::LateActions> {
+        /// As many ranges and chains as one line names.
+        const SAID: usize = 6;
+        // Before the start is here, nothing of anybody's counts yet: that is no news.
+        let Some(present) = self.present.filter(|_| !self.awaiting) else { return Vec::new() };
+        let silent = self.silent_now();
+        let mut out = Vec::new();
+        for who in self.cfg.members.iter().filter(|m| **m != self.me && !silent.contains(*m)) {
+            let upto = self.member_horizon(who);
+            if upto.0.saturating_add(back) >= present.0 {
+                continue;
+            }
+            let short = |c: &ChainId| c.0.0[..4].iter().map(|b| format!("{b:02x}")).collect::<String>();
+            let some = |v: Vec<String>| match v.len() {
+                n if n > SAID => format!("{} and {} more", v[..SAID].join(", "), n - SAID),
+                _ => v.join(", "),
+            };
+            let numbers = self.missing_from(who).iter().map(|r| format!("{}..{}", r.start(), r.end())).collect();
+            let lost = self.gaps.lost.iter().filter(|(k, _)| k.author == *who);
+            let lost = lost.map(|(k, l)| {
+                format!(
+                    "{} {}",
+                    short(&k.chain),
+                    l.0.iter().take(SAID).map(|(a, b)| format!("{a}..{b}")).collect::<Vec<_>>().join(" ")
+                )
+            });
+            let ends = self.announced.get(who).filter(|_| self.announced_opened.get(who) == Some(&self.opened_at(who)));
+            let end = |c: &ChainId| ends.and_then(|(_, cs, _)| cs.iter().find(|e| e.chain == *c)).map(|e| e.seq);
+            let held = self.log.keys().into_iter().filter(|k| k.author == *who).map(|k| k.chain);
+            let chains: BTreeSet<ChainId> =
+                held.chain(ends.iter().flat_map(|(_, cs, _)| cs).map(|c| c.chain)).collect();
+            let chains = chains.into_iter().filter_map(|c| {
+                let key = ChainKey { author: *who, chain: c };
+                let (linked, end) = (self.linked_seq(&key), end(&c));
+                let next = self.log.after_by_seq(&key, linked).next().map(|(s, _)| s);
+                let leaves = self.leave_waits.contains_key(&key);
+                let whole = end.is_none_or(|e| linked >= e) && next.is_none() && !leaves;
+                (end.is_some() || !whole).then(|| {
+                    let at = self.pred_high.get(&key).map(|f| f.0);
+                    let said = format!(
+                        "{} linked to {linked} at {at:?}, its end {end:?}, the next one here {next:?}, a leaving waits {leaves}",
+                        short(&c)
+                    );
+                    (whole, said)
+                })
+            });
+            // Those that lack something first: whoever was here often names old ones too, and not all are said.
+            let mut chains: Vec<(bool, String)> = chains.collect();
+            chains.sort_by_key(|(whole, _)| *whole);
+            let unchecked = self.unchecked_chains.keys().filter(|(_, k)| k.author == *who).count();
+            let in_line = self.ingest_chains.keys().filter(|k| k.author == *who).count();
+            out.push(pe_seams::statement::LateActions {
+                who: *who,
+                upto,
+                missing: format!("numbers [{}], places [{}]", some(numbers), some(lost.collect())),
+                rest: format!(
+                    "waiting: {} put off, chains in line {in_line}, unchecked {unchecked}; chains [{}]; they came in at {:?}, their count is of the game from {:?} and whole up to {:?}, their announcement of the one from {:?}",
+                    self.deferred.get(who).map_or(0, |q| q.entries.len()),
+                    some(chains.into_iter().map(|(_, said)| said).collect()),
+                    self.opened_at(who).0,
+                    self.counted_since(who).map(|f| f.0),
+                    self.whole_from(who).map(|f| f.0),
+                    self.announced_opened.get(who).map(|f| f.0),
+                ),
+            });
+        }
+        out
+    }
+
+    /// (Tests) The highest stamp linked of `key`, if any is known.
+    #[cfg(test)]
+    pub(crate) fn stamp_known(&self, key: &ChainKey) -> Option<Frame> {
+        self.pred_high.get(key).copied()
+    }
+
+    /// (Tests) What there is to say of why not everything of `author`'s counts as here.
+    #[cfg(test)]
+    pub(crate) fn why_not_whole(&self, author: &MemberKey) -> String {
+        let chains: Vec<String> = (self.log.keys().into_iter())
+            .filter(|k| k.author == *author)
+            .map(|k| {
+                let end = self.announced.get(author).and_then(|(_, cs, _)| cs.iter().find(|c| c.chain == k.chain));
+                format!(
+                    "chain {:02x}: linked {}, highest {:?}, numbered {}, waits {}, end {:?}, lost {:?}, next held {:?}, leave {}, relink {}, floor {}",
+                    k.chain.0.0[0], self.linked_seq(&k), self.pred_high.get(&k), self.is_numbered(&k),
+                    self.waits_for_more(&k, end.map_or(0, |c| c.seq)), end.map(|c| c.seq), self.gaps.lost.get(&k).map(|l| l.0.clone()),
+                    self.log.after_by_seq(&k, self.linked_seq(&k)).next().map(|(s, _)| s), self.leave_waits.contains_key(&k),
+                    self.relink_more.contains(&k), self.log.floor(&k),
+                )
+            })
+            .collect();
+        format!(
+            "back {:?}, opened {:?}, announced {:?} of {:?} opened {:?}, counts since {:?} whole {:?}, taken {:?}, missing {:?}, waits here {} ({:?} put off, {:?} in line, {:?} unchecked, lost {:?}), broken {:?}, away {}, relays {}; {}",
+            self.own_back(),
+            self.opened_at(author),
+            self.announced.get(author).map(|a| a.0),
+            self.announced_sigs.get(author).map(|a| a.0),
+            self.announced_opened.get(author),
+            self.counted_since(author),
+            self.whole_from(author),
+            self.gaps.whole.get(author),
+            self.missing_from(author),
+            self.waits_here(author),
+            self.deferred.get(author).map(|q| q.entries.len()),
+            self.ingest_chains.iter().filter(|(k, _)| k.author == *author).count(),
+            self.unchecked_chains.keys().filter(|(_, k)| k.author == *author).count(),
+            self.gaps
+                .lost
+                .iter()
+                .filter(|(k, _)| k.author == *author)
+                .map(|(k, l)| (k.chain.0.0[0], l.0.clone()))
+                .collect::<Vec<_>>(),
+            self.broken_promises.get(author),
+            self.is_away(author),
+            self.relays_for_test(),
+            chains.join("; "),
+        )
     }
 
     /// (Tests) The entry at `seq` comes and finds no room.

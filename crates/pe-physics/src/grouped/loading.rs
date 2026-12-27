@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use box3d_rust::body::body_set_awake;
 use box3d_rust::core::NULL_INDEX;
-use box3d_rust::id_free::read_world_record;
+use box3d_rust::id_free::{read_world_record, world_record_as_of};
 use box3d_rust::solver_set::{FIRST_SLEEPING_SET, set_slept_at};
 use box3d_rust::step_log::missed_pairs;
 use pe_core::ids::ObjectId;
@@ -101,6 +101,12 @@ impl GroupedImage {
     /// Whether it holds `id` as a static body.
     pub fn has_static(&self, id: ObjectId) -> bool {
         id != ANCHOR && self.statics.contains_key(&id)
+    }
+
+    /// Whether both hold `id` as a static body, and the same one.
+    pub fn same_static(&self, other: &GroupedImage, id: ObjectId) -> bool {
+        let (a, b) = (self.statics.get(&id), other.statics.get(&id));
+        a.zip(b).is_some_and(|(a, b)| a.digest(id) == b.digest(id))
     }
 
     /// The objects it holds, moving then static, each in id order.
@@ -214,6 +220,11 @@ impl GroupedImage {
         if before & 1 == 1 {
             then.end_events = 1 - then.end_events;
         }
+        // What is put in later on goes by the world's own record, which says the step as well.
+        if let Some(record) = &then.world {
+            let as_of = world_record_as_of(record, then.step, then.end_events);
+            then.world = Some(as_of.ok_or(PhysicsError::InvalidValue("no record of a world"))?);
+        }
         Ok(then)
     }
 }
@@ -229,6 +240,57 @@ impl PhysicsWorld {
         let (mut image, counts) = self.save_grouped(prev)?;
         image.couplings = self.coupling_state();
         Ok((Keyframe::Grouped(image), counts))
+    }
+
+    /// What `image` holds, as it is, at this world's frame ([`GroupedImage::at_frame_of`]): to be put in here though it is of an earlier one.
+    pub fn as_of_now(&self, image: &GroupedImage) -> Result<GroupedImage, PhysicsError> {
+        let now = GroupedImage {
+            step: self.world.step_index,
+            inv_h: self.world.inv_h,
+            inv_dt: self.world.inv_dt,
+            end_events: self.world.end_event_array_index,
+            world: self.world_part(),
+            groups: Default::default(),
+            statics: Default::default(),
+            couplings: None,
+            waits: None,
+            ..image.clone()
+        };
+        image.at_frame_of(&now)
+    }
+
+    /// `image`, a state of this world's settings, without the moving bodies `ids`: what they touched goes on without them. `None` if one that
+    /// stays has a joint with one of them. It costs `image`.
+    pub fn without(&self, image: &GroupedImage, ids: &[ObjectId]) -> Result<Option<GroupedImage>, PhysicsError> {
+        self.without_these(image, ids, false)
+    }
+
+    /// The same without any bodies, fixed ones too, and whatever has a joint with them: the joint goes with them.
+    pub fn without_joined(&self, image: &GroupedImage, ids: &[ObjectId]) -> Result<Option<GroupedImage>, PhysicsError> {
+        self.without_these(image, ids, true)
+    }
+
+    fn without_these(
+        &self,
+        image: &GroupedImage,
+        ids: &[ObjectId],
+        joined: bool,
+    ) -> Result<Option<GroupedImage>, PhysicsError> {
+        let key = Keyframe::Grouped(image.clone());
+        let mut w = PhysicsWorld::from_keyframe_with(*self.config(), &key, &self.registry_snapshot())?;
+        for &x in ids {
+            let body = *w.bodies.get(&x).ok_or(PhysicsError::NotBound(x))?;
+            let stays = |o: Option<ObjectId>| o.is_some_and(|o| o != ANCHOR && !ids.contains(&o) && !w.is_static(o));
+            let mut joints = w.joints_on(body.index1 - 1).into_iter();
+            if !joined && joints.any(|j| w.joint_objects(j).is_some_and(|(a, b)| stays(a) || stays(b))) {
+                return Ok(None);
+            }
+            w.remove_body(x)?;
+        }
+        Ok(match w.save_by_group(None)?.0 {
+            Keyframe::Grouped(image) => Some(image),
+            Keyframe::Whole { .. } => None,
+        })
     }
 
     /// Puts `part`, a state of this frame, into the running world. Everything else stays untouched. A static body both have
@@ -326,6 +388,13 @@ impl PhysicsWorld {
         self.remove_group(&statics)
     }
 
+    /// Whether `id` is a static body here and in `part`, and the same one. The rows can say the same of two that aren't: where some of its parts are missing, a change to it can't be made to the body
+    /// ([`Self::put_in`] refuses one that is another).
+    pub fn has_static_of(&self, part: &GroupedImage, id: ObjectId) -> bool {
+        let there = part.statics.get(&id).filter(|_| self.static_body(id).is_some());
+        there.is_some_and(|s| self.static_digest_now(id).is_ok_and(|now| now == s.digest(id)))
+    }
+
     /// The digest of the static body `name` as it is now: the kept one where nothing wrote it since.
     fn static_digest_now(&self, name: ObjectId) -> Result<pe_core::Hash, PhysicsError> {
         if !self.written.has(name)
@@ -342,17 +411,18 @@ impl PhysicsWorld {
     /// The marks' bookkeeping once `part` was put in, `statics` of it new: nothing is written relative to it, so its images
     /// are the reference of what came ([`super::MarksRef`]), and the next save shares what stays asleep.
     fn marks_with(&mut self, part: &GroupedImage, statics: &[ObjectId]) {
-        if self.written.all || self.marks_ref.is_empty() {
-            // Nothing to be relative to: every group is saved afresh, and the statics are known only by what was written.
-            statics.iter().for_each(|&s| self.wrote(s));
-            return;
-        }
+        // What comes in asleep has slept before: else it would count as come to rest just now ([`Self::came_to_rest`]), where nothing else is too.
         let before = part.step.saturating_sub(1);
         for m in part.groups.values().filter(|g| g.asleep).flat_map(|g| &g.members) {
             let set = self.world.bodies[(self.bodies[m].index1 - 1) as usize].set_index;
             if set >= FIRST_SLEEPING_SET && self.world.solver_sets[set as usize].slept_at > before {
                 set_slept_at(&mut self.world, set, before);
             }
+        }
+        if self.written.all || self.marks_ref.is_empty() {
+            // Nothing to be relative to: every group is saved afresh, and the statics are known only by what was written.
+            statics.iter().for_each(|&s| self.wrote(s));
+            return;
         }
         for m in part.groups.least.keys().chain(statics) {
             self.written.ids.remove(m);

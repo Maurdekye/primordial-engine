@@ -252,10 +252,14 @@ impl Sim {
             w @ (Wire::Told { .. }
             | Wire::States(_)
             | Wire::FetchStates(_)
+            | Wire::Sought(_)
+            | Wire::Seen(_)
             | Wire::Numbered { .. }
             | Wire::FetchNumbers { .. }
             | Wire::Counts(_)
             | Wire::FetchActs(_)
+            | Wire::FetchForAll { .. }
+            | Wire::ForAll(_)
             | Wire::Acts(_)) => w,
             Wire::Progress { stepped, heads, mut lateness } => match self.rng.next() % 3 {
                 0 => Wire::Progress { stepped: Frame(self.wild(stepped.0)), heads, lateness },

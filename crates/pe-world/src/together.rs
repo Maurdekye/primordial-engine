@@ -8,6 +8,8 @@
 //! - **What moves freely** is a thing of its own wherever it hangs. Below something that can move it comes with that, since its
 //!   place is kept relative to it; below what stands still it comes by itself, or one box on a floor would bring all the
 //!   others.
+//! - **What is said to be separate** ([`Separate`]): below such an object each comes by itself, and nobody looks past it to see what
+//!   takes them along. Not where all comes along whatever it is: with what can move, and in a folder.
 //! - **A sun by itself** takes nothing along: it is on every machine, and so would be whatever hangs below it.
 //! - **The mark** ([`Node::apart`](pe_sim::Node::apart)) is on every object below which something comes by itself, or ever did. Without it, all
 //!   there is below an object is here, on any machine that has the object. It is state, and set where a change is complete
@@ -18,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pe_core::ObjectId;
 use pe_sim::{Component, ComponentId, SimStore};
 
-use crate::components::{Folder, Name, Player, RigidBody, body_kind, ids};
+use crate::components::{Folder, Name, Player, RigidBody, Separate, body_kind, ids};
 use crate::follow::Touched;
 use crate::places::is_sun;
 use crate::savelog::State;
@@ -176,7 +178,12 @@ pub(crate) fn mere_group<S: Objects>(s: &S, x: S::Id) -> bool {
 
 /// Whether everything below `x` that doesn't move freely is one thing with it.
 pub(crate) fn holds_all_below<S: Objects>(s: &S, x: S::Id) -> bool {
-    !mere_group(s, x) && !is_sun(s, x)
+    !mere_group(s, x) && !is_sun(s, x) && !separates(s, x)
+}
+
+/// Whether what hangs right below `x` is no part of it nor of anything above it ([`Separate`], on or off, as any row counts here).
+pub(crate) fn separates<S: Objects>(s: &S, x: S::Id) -> bool {
+    s.row::<Separate, _>(x, |_| ()).is_some() && !brings_all(s, x)
 }
 
 /// Whether `x` has a body that is on by itself and of a kind that `which` holds for.
@@ -210,12 +217,16 @@ fn up<S: Objects>(s: &S, from: Option<S::Id>) -> impl Iterator<Item = S::Id> + '
 }
 
 /// The object that `x` is one thing with, itself if there is none. What lies in a folder goes where the folder goes, the
-/// outermost one. Then the first at or above it that moves freely, else the outermost that takes along what is below it.
+/// outermost one. Then the first at or above it that moves freely, else the outermost that takes along what is below it, up to the first
+/// above it that separates what it has below.
 pub(crate) fn owner<S: Objects>(s: &S, x: S::Id) -> S::Id {
     let x = up(s, s.parent(x)).filter(|&a| has_own::<Folder, S>(s, a)).last().unwrap_or(x);
     up(s, Some(x))
         .find(|&a| moves_freely(s, a))
-        .or_else(|| up(s, Some(x)).filter(|&a| holds_all_below(s, a)).last())
+        .or_else(|| {
+            let above = up(s, s.parent(x)).take_while(|&a| !separates(s, a));
+            std::iter::once(x).chain(above).filter(|&a| holds_all_below(s, a)).last()
+        })
         .unwrap_or(x)
 }
 
@@ -270,6 +281,7 @@ pub(crate) fn brought<S: Objects>(s: &S, above: Brings, x: S::Id) -> Option<Brin
     match above {
         Brings::Nothing => None,
         Brings::Parts if moves_freely(s, x) => None,
+        Brings::Parts if separates(s, x) => Some(Brings::Nothing),
         Brings::Parts => Some(brings(s, x).max(Brings::Parts)),
         Brings::All => Some(Brings::All),
     }
@@ -312,7 +324,7 @@ fn turned(before: &SimStore, now: &SimStore) -> Vec<ObjectId> {
     let mut out = t.rehung();
     let part = |s: &SimStore, x: ObjectId| {
         let folder = has_own::<Folder, _>(s, x);
-        (holds_all_below(s, x), moves_freely(s, x), can_move(s, x), folder)
+        (holds_all_below(s, x), moves_freely(s, x), can_move(s, x), folder, separates(s, x))
     };
     let other = |x: &ObjectId| part(before, *x) != part(now, *x);
     for c in now.registry().iter().map(|d| d.id()).filter(|&c| !is_plain(c)) {
@@ -464,7 +476,7 @@ mod tests {
     /// whether it has the mark. Of everything there is, hung below everything else, three deep.
     #[test]
     fn a_saved_home_says_the_same_as_its_world() {
-        use crate::components::{Active, OneThing, light_kind};
+        use crate::components::{Active, OneThing, Separate, light_kind};
         use crate::savelog::{Entry, at_number};
         use pe_sim::Place;
 
@@ -484,11 +496,13 @@ mod tests {
                 6 => s.insert(x, RigidBody { active: 0, ..ball }),
                 7 => s.insert(x, Folder::default()),
                 8 => s.insert(x, Folder::default()).and_then(|()| s.insert(x, folder_off)),
-                _ => s.insert(x, OneThing::default()),
+                9 => s.insert(x, OneThing::default()),
+                10 => s.insert(x, Separate::default()),
+                _ => s.insert(x, OneThing::default()).and_then(|()| s.insert(x, Separate::default())),
             }
             .expect("a row");
         };
-        const KINDS: u64 = 10;
+        const KINDS: u64 = 12;
         let mut w = World::new(1, BlobStore::default());
         w.register_folders();
         let (mut parents, mut next) = (vec![None], 0);

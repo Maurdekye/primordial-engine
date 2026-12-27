@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use pe_core::coords::{CellKey, MAX_LEVEL};
-use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
+use pe_core::{Frame, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Needs, Outcome, Reason, SignedEntry};
 use pe_sim::{Component, Transform};
 use pe_world::called::Calls;
 use pe_world::components::{
-    Active, BlobRef, Collider, Folder, Hand, Light, Name, OneThing, Playback, Protection, RigidBody, SimSize,
+    Active, BlobRef, Collider, Folder, Hand, Light, Name, OneThing, Playback, Player, Protection, RigidBody, SimSize,
     body_kind, light_kind, shape_kind,
 };
 use pe_world::edit::{Actor, Op, Precondition, Row, Target, Transaction};
@@ -22,7 +22,7 @@ use pe_world::places::Places;
 use pe_world::preset::ARRIVAL;
 use pe_world::script::LogicReport;
 use pe_world::test_util::{give_range, stand_at};
-use pe_world::{BlobStore, Claim, GENESIS, HandPose, Input, World, perm};
+use pe_world::{BlobStore, BodyHandPose, Claim, GENESIS, HandPose, Input, MoveSample, World, perm};
 
 fn oid(n: u128) -> ObjectId {
     ObjectId::from_u128(n)
@@ -235,6 +235,7 @@ fn an_edit_with_something_missing_has_no_verdict() {
 /// An edit counts only where its author is in range, an admin's too: what it changes, what goes along with that, and where it puts
 /// things. Red without the question at all, with only what it names asked about, and with only the state before it.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn an_edit_counts_only_where_its_author_is_in_range() {
     let keys = TestKeys::new(1, 2);
     let (near, far) = (keys.key(0), keys.key(1));
@@ -483,6 +484,54 @@ fn hands_and_pushes_count_only_in_range() {
     }
 }
 
+/// What a player holds stays in their hand however fast they go. Something small lies in a cell of 4 m, and who runs takes part in
+/// none so small: it counts by the cell around it. They can't take anything so small then, and what is far away they still can't
+/// keep. Red where a hold goes by the thing's own cell.
+#[test]
+fn a_small_thing_stays_in_the_hand_of_somebody_who_runs() {
+    let keys = TestKeys::new(1, 1);
+    let who = keys.key(0);
+    let mut whole = world(1, &[who]);
+    // A coin of a small maker, in the hand: 2 cm, in a cell of 4 m.
+    const COIN: u128 = 700;
+    let pos = Pos::ORIGIN.checked_add(Offset([5.0, 0.4, 5.4])).expect("in range");
+    let small = Collider { kind: shape_kind::SPHERE, size: [0.02, 0.0, 0.0], ..Collider::default() };
+    whole.create(oid(COIN), None, who, GENESIS).expect("made");
+    whole.insert(oid(COIN), Transform::at(pos)).expect("placed");
+    whole.insert(oid(COIN), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).expect("a body");
+    whole.insert(oid(COIN), small).expect("a shape");
+    whole.insert(oid(COIN), SimSize { metres: 0.1 }).expect("sized");
+    let cell = whole.places().cell(oid(COIN)).expect("a place");
+    assert_eq!(cell.level, SITE - 3);
+    let grab = Input::Grab { object: oid(COIN), hand: Some(oid(HANDS)) };
+    let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: true, fingers: None };
+    let closed = Input::Hand { hand: oid(HANDS), poses: vec![pose], hold: 0 };
+    let until = |w: &World| w.claims().find(|(o, _)| *o == oid(COIN)).map(|(_, c)| c.until);
+    let does = |w: &mut World, i: &Input| {
+        let e = EntryBuilder::new(&keys, 0).next(Class::Input, Frame(20), Bytes::from(i.encode()));
+        w.apply_input(Frame(20), &e).0
+    };
+    // They run: from the cells of ordinary things up. It was taken before.
+    let mut held = whole.clone();
+    assert!(matches!(apply(&mut held, &input(&mut EntryBuilder::new(&keys, 0), &grab)), Outcome::Applied { .. }));
+    let was = until(&held).expect("held");
+    for w in [&mut whole, &mut held] {
+        stand_at(w, 1, &[(who, pos)], Frame(2));
+        assert!(!w.presences().may_act(&who, &cell));
+    }
+    assert!(matches!(does(&mut whole, &grab), Outcome::Refused { reason: Reason::TooFar { .. }, .. }));
+    for i in [&closed, &grab] {
+        let mut held = held.clone();
+        assert!(matches!(does(&mut held, i), Outcome::Applied { .. }), "{i:?}");
+        assert!(until(&held).expect("held") > was, "{i:?}");
+    }
+    // It is far away.
+    held.insert(oid(COIN), at(200.0, 5.0)).expect("moved");
+    assert!(matches!(does(&mut held.clone(), &grab), Outcome::Refused { reason: Reason::TooFar { .. }, .. }));
+    assert!(matches!(does(&mut held, &closed), Outcome::Applied { .. }));
+    assert_eq!(until(&held), Some(was));
+}
+
 /// A group that only groups may have something elsewhere that somebody holds, or a member's hand: whether it can be switched
 /// off is not for a part of it to say. A car is one thing, here with all it has.
 #[test]
@@ -520,7 +569,7 @@ fn a_group_is_switched_off_only_where_all_of_it_is() {
 }
 
 /// An admin's `Clear` takes what is here and is all here. A group whose rest is elsewhere may stay there for something in it,
-/// so it stays here too, as a guess.
+/// so it stays here too, as a guess. Where everything is here it goes, though there is a map.
 #[test]
 fn a_clear_guesses_at_a_group_that_is_not_all_here() {
     let keys = TestKeys::new(1, 2);
@@ -535,8 +584,11 @@ fn a_clear_guesses_at_a_group_that_is_not_all_here() {
     let into = edit(&mut EntryBuilder::new(&keys, 0), &tx(vec![under(10), under(20)]));
     assert!(matches!(apply(&mut w, &into), Outcome::Applied { .. }));
     let mut p = part(&w, &[10, 30]);
+    let mut held = w.clone();
+    held.set_here(p.here().clone());
+    held.hold_all(Frame(1));
     let clear = input(&mut EntryBuilder::new(&keys, 1), &Input::Clear { maker: keys.key(0) });
-    for m in [&mut w, &mut p] {
+    for m in [&mut w, &mut p, &mut held] {
         assert!(matches!(apply(m, &clear), Outcome::Applied { .. }));
         assert!(!m.store().exists(oid(30)) && m.cleared().contains_key(&keys.key(0)));
     }
@@ -544,6 +596,8 @@ fn a_clear_guesses_at_a_group_that_is_not_all_here() {
     for x in [500, 10, 14] {
         assert!(p.open().things.contains_key(&oid(x)), "{x}");
     }
+    assert!(held.open().is_empty(), "{:?}", held.open());
+    assert!([10, 14, 20, 30, 500].iter().all(|&x| !held.store().exists(oid(x))) && held.cleared() == w.cleared());
 }
 
 /// Whatever is another in the part than in the whole world is a guess there by its own word, with the cell it lies in; and so is
@@ -656,6 +710,282 @@ fn what_comes_back_on_a_guess_is_one() {
     assert!(matches!(p.cell_hash(&lay), CellHash::Open(_)));
 }
 
+/// A box with a lamp on it is a guess only for the place it flew to, which isn't here. Whoever pushes it there, or paints its lamp, gives it no other
+/// reason to be one: it is as right as before, and certain once the place is here. Whoever takes hold of it, deletes it or hangs it on something does,
+/// and so does an edit about two such things. Letting go doesn't, and neither does an edit by somebody far away: one counts from anywhere. Red if whatever is done to it makes it a guess for good: then nobody ever has it for certain.
+#[test]
+fn what_is_done_to_a_thing_that_flew_off_is_no_other_reason() {
+    let keys = TestKeys::new(1, 1);
+    let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
+    let body = || vec![row(RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }), row(lamp())];
+    let ops = vec![
+        makes(0, Target::Root, at(8.0, 8.0), body()),
+        makes(1, Target::New(0), Transform::local([0.5, 0.0, 0.0]), vec![row(lamp())]),
+        makes(2, Target::Root, at(12.0, 8.0), body()),
+    ];
+    let made = done(&mut w, &mut a, ops);
+    let [flew, on_it, other] = made[..] else { panic!("{made:?}") };
+    let mut p = part(&w, &[10]);
+    p.mark_away(made.iter().copied(), Frame(1));
+    let id = Target::Existing;
+    let paint = |x: ObjectId| Op::SetRow { id: id(x), row: row(Light { intensity: 7.0, ..lamp() }) };
+    let hang = Op::Reparent { id: id(flew), parent: id(other), index: None, keep_world: true };
+    let acts = [
+        (input(&mut a, &Input::Push { object: flew, impulse: [0.5, 0.0, 0.0], at: None }), vec![]),
+        (edit(&mut a, &tx(vec![paint(on_it)])), vec![]),
+        (edit(&mut a, &tx(vec![paint(on_it), paint(flew)])), vec![]),
+        (edit(&mut a, &tx(vec![paint(on_it), paint(other)])), vec![on_it, other]),
+        (input(&mut a, &Input::Release { object: flew }), vec![]),
+        (input(&mut a, &Input::Grab { object: flew, hand: None }), vec![flew, on_it]),
+        (edit(&mut a, &tx(vec![Op::Delete { id: id(flew) }])), vec![flew, on_it]),
+        (edit(&mut a, &tx(vec![hang])), vec![flew, on_it]),
+    ];
+    for (n, (act, not_only)) in acts.iter().enumerate() {
+        let mut p = p.clone();
+        let is = apply(&mut p, act);
+        assert!(matches!(is, Outcome::Applied { .. }), "{n}: {is:?}");
+        for x in &made {
+            assert!(p.open().things.contains_key(x), "{n}: {x:?} is a guess as before");
+            // What something is hung on may get a mark of that.
+            let is_under = *x == other && n == acts.len() - 1;
+            assert!(is_under || p.open().away.contains(x) != not_only.contains(x), "{n}: {x:?}");
+        }
+    }
+    for x in [5.0, 165.0] {
+        let mut p = p.clone();
+        stand_at(&mut p, 1, &[(keys.key(0), at_pos(x, 5.0))], Frame(1));
+        let is = apply(&mut p, &acts[1].0);
+        assert!(matches!(is, Outcome::Applied { .. }), "{x}: {is:?}");
+        assert!(p.open().away.contains(&on_it), "from {x} m");
+    }
+    // One that was a guess for another reason stays that.
+    p.mark_open([flew, on_it], Frame(1));
+    assert!(matches!(apply(&mut p, &acts[0].0), Outcome::Applied { .. }));
+    assert_eq!(p.open().away, [other].into());
+}
+
+/// Everything is here, and what lies in one cell only as it was.
+struct OldPlace(CellKey, BTreeSet<ObjectId>);
+
+impl pe_world::stage_part::Others for OldPlace {
+    fn thing(&self, id: ObjectId) -> bool {
+        self.1.contains(&id)
+    }
+    fn runs_elsewhere(&self, id: ObjectId) -> bool {
+        self.thing(id)
+    }
+    fn followed_since(&self, id: ObjectId, _: Frame) -> bool {
+        !self.thing(id)
+    }
+    fn place(&self, cell: &CellKey) -> bool {
+        *cell == self.0
+    }
+    fn around(&self, _: Pos, _: f32) -> bool {
+        false
+    }
+}
+
+/// (Everybody holds the whole domain; @world-chunks, @chunks-reviewer) Somebody far away drives a cart, and what is here of it is old. A crate that hangs behind it,
+/// just over the edge of its place, is taken off: it lies in a place where nobody is, by where the cart was. So it is a guess there, with its place, and the cart's newest state is wanted, by
+/// whoever took it off and by everybody else. The cart is no guess for it, and nor is what has nothing to do with it. Red with what was read never asked whether it is
+/// old, and with whatever was old before the edit left without a mark.
+#[test]
+fn what_is_taken_off_an_old_cart_is_a_guess_where_it_lands() {
+    let keys = TestKeys::new(12, 2);
+    let mut w = world(6, &[keys.key(0), keys.key(1)]);
+    for (id, parent, t) in [(600, None, at(31.7, 5.0)), (601, Some(600), Transform::local([0.8, 0.0, 0.0]))] {
+        w.create(oid(id), parent.map(oid), keys.key(0), GENESIS).expect("made");
+        w.insert(oid(id), t).expect("placed");
+    }
+    // All that hangs on what can move is one thing with it. One larger than a metre would lie in a larger place than [`part`] takes in.
+    w.insert(oid(600), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).expect("a body");
+    w.settle_apart_anew();
+    let mut p = part(&w, &[10, 20, 30, 40, 50, 60]);
+    let old = p.places().cell(oid(600)).expect("a cell");
+    let there: BTreeSet<ObjectId> = p.store().objects().filter(|x| p.places().cell(*x) == Some(old)).collect();
+    assert!(there.contains(&oid(601)) && !there.contains(&oid(20)), "{there:?}");
+    p.set_others(Some(std::sync::Arc::new(OldPlace(old, there))));
+    let mut b = EntryBuilder::new(&keys, 0);
+    let paint = |x: u128| Op::SetRow { id: on(x), row: row(Light { intensity: 3.0, ..lamp() }) };
+
+    let e = edit(&mut b, &tx(vec![paint(20)]));
+    assert!(matches!(apply(&mut p, &e), Outcome::Applied { .. }));
+    assert!(p.open().is_empty() && p.wants_newest().is_empty(), "it rests on nothing old: {:?}", p.open());
+
+    let off = Op::Reparent { id: on(601), parent: Target::Root, index: None, keep_world: true };
+    let e = edit(&mut b, &tx(vec![off]));
+    let is = apply(&mut p, &e);
+    assert!(matches!(is, Outcome::Applied { .. }), "{is:?}");
+    let lands = p.places().cell(oid(601)).expect("a cell");
+    assert_ne!(lands, old);
+    let open: Vec<ObjectId> = p.open().things.keys().copied().collect();
+    assert_eq!(open, [oid(601)]);
+    assert_eq!(*p.wants_newest(), [(old, Frame(1))].into());
+    // As at every frame's end. The place it lay in is marked with it, as for every guess.
+    p.follow_open();
+    assert_eq!(p.open().cells.keys().copied().collect::<BTreeSet<_>>(), [lands, old].into());
+    // Both marks end with it.
+    p.are_certain([oid(601)]);
+    p.follow_open();
+    assert!(p.open().is_empty(), "{:?}", p.open());
+}
+
+/// (Case 32; @physics-2, @engine-architect) All of a home hangs on one group, and somebody stands where that lies. Somebody else, far from there, moves what hangs on it, or makes something new on it: that is no guess.
+/// It is one if the group is more than that, such as a cart, and if something is taken off the group: where it lies then follows from where the group is. Red with every
+/// edit that reads something old taken for a guess, and with none that comes by something it doesn't write.
+#[test]
+fn what_hangs_on_a_group_that_lies_elsewhere_is_edited_for_certain() {
+    let keys = TestKeys::new(12, 2);
+    // `cart`: whether it can move by itself.
+    let after = |cart: bool, op: Op| {
+        let mut w = world(6, &[keys.key(0), keys.key(1)]);
+        for (id, parent, t) in [(600, None, at(20.0, 5.0)), (601, Some(600), Transform::local([145.0, 0.0, 0.0]))] {
+            w.create(oid(id), parent.map(oid), keys.key(0), GENESIS).expect("made");
+            w.insert(oid(id), t).expect("placed");
+        }
+        let body = RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() };
+        w.insert(oid(601), body).expect("a body");
+        if cart {
+            w.insert(oid(600), lamp()).expect("it shines");
+        }
+        w.settle_apart_anew();
+        let mut p = part(&w, &[10, 20, 30, 40, 50, 60]);
+        let [old, here] = [600, 601].map(|x| p.places().cell(oid(x)).expect("a cell"));
+        assert_ne!(old, here, "it tests nothing");
+        let there: BTreeSet<ObjectId> = p.store().objects().filter(|x| p.places().cell(*x) == Some(old)).collect();
+        assert!(there.contains(&oid(600)) && !there.contains(&oid(601)), "{there:?}");
+        p.set_others(Some(std::sync::Arc::new(OldPlace(old, there))));
+        let is = apply(&mut p, &edit(&mut EntryBuilder::new(&keys, 0), &tx(vec![op])));
+        assert!(matches!(is, Outcome::Applied { .. }), "{is:?}");
+        assert_eq!(p.open().things.is_empty(), p.wants_newest().is_empty(), "{:?}", p.open());
+        !p.open().things.is_empty()
+    };
+    let moves = || Op::SetRow { id: on(601), row: row(Transform::local([145.0, 1.0, 0.0])) };
+    let rows = vec![row(Transform::local([145.0, 2.0, 0.0]))];
+    let makes = Op::Create { new: 0, parent: on(600), index: None, rows };
+    let off = || Op::Reparent { id: on(601), parent: Target::Root, index: None, keep_world: true };
+    assert!(!after(false, moves()), "it was moved");
+    assert!(!after(false, makes), "it was made");
+    assert!(after(false, off()), "it was taken off");
+    assert!(after(true, moves()), "it was moved, on something that is more than a group");
+}
+
+/// A player and their hands are a guess only for a place that isn't here. What they do themselves gives them no other reason to be one: a hand is a
+/// thing of its own, but always where the body is. Red with the two taken for two things, and with a movement taken for more than writing rows: whoever
+/// moved while a place beside them was missing stayed a guess for good. Somebody else's hand has nothing to do with that body, and stays one by itself.
+#[test]
+fn a_player_who_moves_stays_a_guess_for_the_missing_place_alone() {
+    let keys = TestKeys::new(1, 2);
+    let mut w = world(1, &[keys.key(0), keys.key(1)]);
+    pe_world::test_util::give_bodies(&mut w);
+    let (body, hands) = (oid(700), [701, 702, 703].map(oid));
+    w.create(body, None, keys.key(0), GENESIS).expect("made");
+    w.insert(body, at(6.0, 6.0)).expect("placed");
+    w.insert(body, Player { owner: keys.key(0), ..Player::default() }).expect("a player");
+    for (n, hand) in hands.into_iter().enumerate() {
+        w.create(hand, Some(body), keys.key(0), GENESIS).expect("made");
+        w.insert(hand, Transform::local([0.2, 1.0, 0.0])).expect("placed");
+        // The last one isn't theirs, though it hangs there.
+        w.insert(hand, Hand { owner: keys.key(n / 2), ..Hand::default() }).expect("a hand");
+    }
+    let mut p = part(&w, &[10]);
+    assert_eq!(hands.map(|h| p.body_with(h)), [body, body, hands[2]]);
+    assert_eq!(p.body_with(body), body);
+    let all = [body, hands[0], hands[1], hands[2]];
+    p.mark_away(all, Frame(1));
+    let pos = at(6.1, 6.1).root_pos().expect("a root");
+    let pose = HandPose { pos, rot: [0.0, 0.0, 0.0, 1.0], grip: 0.0, engaged: true, fingers: None };
+    let moves = |hand: ObjectId| Input::Hand { hand, poses: vec![pose], hold: 0 };
+    let mut a = EntryBuilder::new(&keys, 0);
+    for hand in &hands[..2] {
+        let is = apply(&mut p, &input(&mut a, &moves(*hand)));
+        assert!(matches!(is, Outcome::Applied { .. }), "{is:?}");
+        assert_eq!(p.open().away, all.into(), "after {hand:?}");
+    }
+    // Each step's own movement, and going away, which lets go of all they hold.
+    let head = [0.0, 0.0, 0.0, 1.0];
+    let step = MoveSample {
+        stick: [127, 0],
+        stick_yaw: 0,
+        heading: 7,
+        jumps: 0,
+        head_pos: [0.0, 1.6, 0.0],
+        head_rot: head,
+        tracked: true,
+    };
+    let in_body =
+        BodyHandPose { offset: Offset([0.3, 1.0, -0.4]), rot: head, grip: 0.0, engaged: false, fingers: None };
+    for by in [
+        Input::Move { body, samples: vec![step], hold: 0 },
+        Input::BodyHand { hand: hands[0], poses: vec![in_body], hold: 0 },
+        Input::Away { body },
+    ] {
+        let is = apply(&mut p, &input(&mut a, &by));
+        assert!(matches!(is, Outcome::Applied { .. }), "{by:?}: {is:?}");
+        assert_eq!(p.open().away, all.into(), "after {by:?}");
+    }
+    let is = apply(&mut p, &input(&mut EntryBuilder::new(&keys, 1), &moves(hands[2])));
+    assert!(matches!(is, Outcome::Applied { .. }), "{is:?}");
+    assert_eq!(p.open().away, all.into(), "a hand that isn't theirs");
+}
+
+/// (Batch 520) Somebody moves where they are, and here that place is only a copy. Nothing here goes by it, so nothing is wished for: they do so in every step, and it would be fetched for as
+/// long as they are there. If their hand gets to a place that is right here or takes something that is, or they edit something, the place that this went by is wanted. Red with it wanted each time.
+#[test]
+fn whoever_moves_in_their_own_place_makes_nobody_wish_for_it() {
+    let keys = TestKeys::new(1, 2);
+    let mut w = world(2, &[keys.key(0), keys.key(1)]);
+    pe_world::test_util::give_bodies(&mut w);
+    let body = oid(700);
+    w.create(body, None, keys.key(0), GENESIS).expect("made");
+    w.insert(body, at(6.0, 6.0)).expect("placed");
+    w.insert(body, Player { owner: keys.key(0), ..Player::default() }).expect("a player");
+    let p = part(&w, &[10, 20]);
+    let old = p.places().cell(body).expect("a cell");
+    let mut there: BTreeSet<ObjectId> = p.store().objects().filter(|x| p.places().cell(*x) == Some(old)).collect();
+    let (hand, its) = (oid(HANDS), p.places().cell(oid(HANDS)).expect("a cell"));
+    there.insert(hand);
+    let mut a = EntryBuilder::new(&keys, 0);
+    let step = MoveSample {
+        stick: [127, 0],
+        stick_yaw: 0,
+        heading: 7,
+        jumps: 0,
+        head_pos: [0.0, 1.6, 0.0],
+        head_rot: [0.0, 0.0, 0.0, 1.0],
+        tracked: true,
+    };
+    let pose = |x: f64| HandPose {
+        pos: at(x, 5.4).root_pos().expect("a root"),
+        rot: [0.0, 0.0, 0.0, 1.0],
+        grip: 0.0,
+        engaged: true,
+        fingers: None,
+    };
+    let puts = |x: f64| Input::Hand { hand, poses: vec![pose(x)], hold: 0 };
+    let paint = Op::SetRow { id: on(10), row: row(Light { intensity: 3.0, ..lamp() }) };
+    let moves = Input::Move { body, samples: vec![step], hold: 0 };
+    // Their hand is an old copy here, and the crate isn't.
+    let takes = Input::Grab { object: oid(12), hand: Some(hand) };
+    let of_car = p.places().cell(oid(10)).expect("a cell");
+    let all = [
+        ("a step", old, &there, input(&mut a, &moves), false),
+        ("a hand", its, &there, input(&mut a, &puts(5.1)), false),
+        ("a hand that goes elsewhere", its, &there, input(&mut a, &puts(45.0)), true),
+        ("a hand that takes what is right here", its, &BTreeSet::from([hand]), input(&mut a, &takes), true),
+        ("an edit", of_car, &there, edit(&mut a, &tx(vec![paint])), true),
+    ];
+    for (what, place, there, e, wished) in all {
+        let mut p = p.clone();
+        p.set_others(Some(std::sync::Arc::new(OldPlace(place, there.clone()))));
+        let is = apply(&mut p, &e);
+        assert!(matches!(is, Outcome::Applied { .. }), "{what}: {is:?}");
+        assert!(p.went_by_old(), "{what}: it tests nothing");
+        assert_eq!(p.wants_newest().contains_key(&place), wished, "{what}: {:?}", p.wants_newest());
+        assert!(wished || p.open().is_empty(), "{what}: {:?}", p.open());
+    }
+}
+
 /// Somebody holds a thing that is a guess. That makes no guess of an edit or a grab elsewhere, but it does of one that may take it
 /// out of their hand.
 #[test]
@@ -707,12 +1037,14 @@ fn a_part_judges_as_the_whole_world_does_or_not_at_all() {
 /// Where everybody has only a part, an edit never waits for somebody who has all that hangs below something: there may be
 /// nobody. Whoever has the whole world refuses it too.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn where_everybody_has_a_part_no_edit_waits_for_a_whole_list() {
     judges_alike(Range::Everywhere);
 }
 
 /// Where each of them stands somewhere, what they do far away is refused, and nobody lets through what another refuses.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn where_everybody_stands_somewhere_all_refuse_alike() {
     judges_alike(Range::Near);
 }
@@ -1007,15 +1339,16 @@ fn a_mark_comes_and_goes_with_its_cell() {
     assert_eq!(p.root_hash(pe_seams::DomainId(0)), before.root_hash(pe_seams::DomainId(0)));
 }
 
-/// A delete can be taken back for a minute. For half a minute more a trace says that the thing went, and nothing else: to an
-/// edit it's unknown. In a world that goes by id nothing is left after the minute.
+/// A delete can be taken back for a minute. Until half an hour after it a trace says that the thing went, and nothing else: to an
+/// edit it's unknown. That of what hung on it lasts half a minute. In a world that goes by id nothing is left after the minute.
 #[test]
-fn a_mark_leaves_a_trace_for_half_a_minute() {
+fn a_mark_leaves_a_trace_for_half_an_hour() {
     let keys = TestKeys::new(1, 1);
     let mut w = world(2, &[keys.key(0)]);
     let first = w.places().cell(oid(10)).expect("it lies in one");
     let empty = without_the_car(&w, &first);
     let mut p = part(&w, &[10]);
+    let early = p.clone();
     let mut by_id = w.clone();
     by_id.go_by_cell(false);
     let mut a = EntryBuilder::new(&keys, 0);
@@ -1055,8 +1388,33 @@ fn a_mark_leaves_a_trace_for_half_a_minute() {
     let told = p.from_records(Frame(1), &records, &blobs).expect("records");
     p.put_in(&told, &marks).expect("put in");
     assert_eq!(p.root_hash(d), before);
-    // The half minute.
+    // The half minute, for what hung on something that went along.
     let ends = minute + (minute - 1) / 2;
+    for m in [&mut w, &mut p] {
+        m.end_frame(Frame(ends - 1));
+        assert!(matches!(m.find(oid(14)), Found::Gone { .. }));
+        m.end_frame(Frame(ends));
+        assert!(!matches!(m.find(oid(14)), Found::Gone { .. }));
+    }
+    assert_eq!(p.cell_hash(&first), w.cell_hash(&first));
+    // Whoever lacked all of it until now takes out what hung on it too, though that has no mark any more.
+    assert_eq!(w.gone_in(&[(up, true)]), [oid(10)].into());
+    let below = early.below_gone(&w, &w.gone_in(&[(up, true)]));
+    assert_eq!(below, [10, 11, 12, 13, 14].map(|x| (oid(x), oid(10))).into());
+    // And it knows then that they went, though nobody else could say so.
+    let mut late = early.clone();
+    late.put_in(&w, &below.keys().copied().collect()).expect("put in");
+    assert_eq!(late.find(oid(14)), Found::NotHere);
+    late.went_along(&below, &w);
+    assert_eq!((late.find(oid(14)), late.cell_hash(&first)), (Found::Gone { by: away.id() }, w.cell_hash(&first)));
+    let back: BTreeSet<ObjectId> = [10, 11, 12, 13, 14].map(oid).into();
+    late.put_in(&early, &back).expect("put in");
+    let mut without = early.clone();
+    assert_eq!(without.unload(back.iter().copied()).expect("taken"), back);
+    late.put_in(&without, &back).expect("taken out");
+    assert_eq!(late.find(oid(14)), Found::NotHere, "that ends once it has come again");
+    // What it hung on: half an hour from the delete.
+    let ends = 1 + (minute - 1) * 30;
     for m in [&mut w, &mut p] {
         m.end_frame(Frame(ends - 1));
         assert!(matches!(m.find(oid(10)), Found::Gone { .. }));
@@ -1189,7 +1547,7 @@ fn what_stood_still_goes_on_later() {
     assert!((10..14).all(|x| n.same_object(&stood, oid(x)) || [12, 13].contains(&x)), "all the rest is as it was");
 }
 
-/// The trace that a mark leaves for its last 30 s lasts as much longer as the place stood still.
+/// The trace that a mark leaves until half an hour after the delete lasts as much longer as the place stood still.
 #[test]
 fn a_trace_lasts_longer_where_time_stood_still() {
     let keys = TestKeys::new(1, 1);
@@ -1197,7 +1555,7 @@ fn a_trace_lasts_longer_where_time_stood_still() {
     let coin = edit(&mut EntryBuilder::new(&keys, 0), &tx(vec![Op::Delete { id: Target::Existing(oid(14)) }]));
     assert!(matches!(apply(&mut w, &coin), Outcome::Applied { .. }));
     let mark = w.tombstone(oid(14)).expect("a mark").clone();
-    let (gone, ends) = (mark.expires.0 + 1, mark.expires.0 + (mark.expires.0 - mark.frame.0) / 2);
+    let (gone, ends) = (mark.expires.0 + 1, mark.frame.0 + (mark.expires.0 - mark.frame.0) * 30);
     w.end_frame(Frame(gone));
     w.set_frame(Frame(gone));
     assert!(w.tombstone(oid(14)).is_none() && w.find(oid(14)) == Found::Gone { by: coin.id() });
@@ -1340,6 +1698,130 @@ fn what_is_brought_back_need_not_be_here() {
     }
     let out = apply(&mut neither, &calls);
     assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+}
+
+/// Nobody can put something back with the id of a player's hand or body, or right under a body: whoever has them there, whoever has
+/// not, and before that player has come all say the same. An ordinary thing still comes back. Red where only what is here tells what an
+/// id is.
+#[test]
+fn nothing_is_put_back_as_a_players_hand_or_body() {
+    let keys = TestKeys::new(1, 1);
+    let mut w = world(3, &[keys.key(0)]);
+    w.set_member(keys.key(0), perm::ADMIN);
+    let (line, ann) = (LineId::origin(), MemberKey([9; 32]));
+    let hands = [0, 1].map(|side| ObjectId::hand(line, ann, side, Frame(40)));
+    let [body, shape] = [0, 1].map(|part| ObjectId::body(line, ann, part, Frame(40)));
+    let there = {
+        // As if she had come: their own rows don't matter here, only that the objects are there.
+        let mut w = w.clone();
+        for x in [body, shape, hands[0], hands[1]] {
+            w.create(x, (x != body).then_some(body), ann, GENESIS).expect("made");
+            w.insert(x, at(6.0, 6.0)).expect("placed");
+        }
+        w
+    };
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut bring = |id: ObjectId, parent: Target| {
+        let rows = vec![row(at(46.0, 6.0))];
+        edit(&mut b, &tx(vec![Op::Bring { id, parent, index: None, creator: ann, made: 7, rows }]))
+    };
+    let plain = oid((1 << 100) + 950);
+    let refused = [body, shape, hands[0], hands[1]].map(|x| (x, Target::Root)).into_iter();
+    for (id, parent) in refused.chain([(plain, Target::Existing(body))]) {
+        let e = bring(id, parent);
+        let said = [there.clone(), part(&there, &[20]), part(&there, &[30]), w.clone()].map(|mut p| apply(&mut p, &e));
+        assert!(matches!(said[0], Outcome::Refused { .. }), "{id:?}: {said:?}");
+        assert!(said.iter().all(|s| *s == said[0]), "{id:?}: {said:?}");
+    }
+    let e = bring(plain, Target::Root);
+    assert!(matches!(apply(&mut w, &e), Outcome::Applied { .. }));
+}
+
+/// The ids of what an edit will make can be worked out before. Somebody put things with those ids elsewhere, so some have them, some have
+/// nothing of the kind, and some a tombstone. All take the edit alike, and what it makes is there once. What hung on the false one stays,
+/// by itself. The same for a copy. Red with a taken id refused.
+#[test]
+fn whoever_makes_an_id_gets_it() {
+    let keys = TestKeys::new(1, 2);
+    let w = world(3, &[keys.key(0)]);
+    let (mut a, bob) = (EntryBuilder::new(&keys, 0), MemberKey([9; 32]));
+    let create = makes(0, Target::Root, at(6.0, 6.0), vec![]);
+    let all = w.copied_with(oid(10), 100);
+    let (size, of) = (all.len() as u32, pe_world::edit::copied_mark(&all));
+    let copy = Op::Copy { source: Target::Existing(oid(10)), new: 0, parent: Target::Root, index: None, size, of };
+    assert!(size > 1);
+    for (op, k) in [(create, 0), (copy.clone(), 0), (copy, size - 1)] {
+        let e = edit(&mut a, &tx(vec![op.clone()]));
+        let id = ObjectId::created(e.entry.line, e.entry.author, e.entry.chain, e.entry.seq, k);
+        let mut there = w.clone();
+        for (x, parent, t) in [(id, None, at(86.0, 6.0)), (oid(700), Some(id), Transform::local([0.0, 1.0, 0.0]))] {
+            there.create(x, parent, bob, GENESIS).expect("made");
+            there.insert(x, t).expect("placed");
+        }
+        let mut gone = there.clone();
+        let delete = edit(&mut EntryBuilder::new(&keys, 1), &tx(vec![Op::Delete { id: Target::Existing(id) }]));
+        gone.set_member(keys.key(1), perm::ADMIN | perm::EDITOR);
+        assert!(matches!(apply(&mut gone, &delete), Outcome::Applied { .. }));
+        assert!(gone.tombstone(id).is_some());
+
+        let mut right = w.clone();
+        let (said, did) = right.apply_edit(Frame(1), &e);
+        assert!(matches!(said, Outcome::Applied { .. }) && did.pushed_out.is_empty(), "{op:?}: {said:?}");
+        let lay = there.store().world_transform(oid(700));
+        for (mut p, had) in [(there.clone(), true), (gone.clone(), true), (part(&there, &[10]), false)] {
+            let (said_here, did) = p.apply_edit(Frame(1), &e);
+            assert_eq!(said_here, said, "{op:?}");
+            assert_eq!(did.pushed_out, if had { vec![id] } else { vec![] }, "{op:?}");
+            assert!(p.same_object(&right, id) && p.tombstone(id).is_none(), "{op:?}: the edit's own");
+            assert!(p.apart_holds());
+        }
+        let mut p = there.clone();
+        apply(&mut p, &e);
+        assert_eq!((p.store().parent(oid(700)), p.store().world_transform(oid(700))), (None, lay), "{op:?}");
+        // Whoever has only the place where the false one lies either drops it or has no say.
+        let mut far = part(&there, &[30]);
+        assert_eq!(far.find(id), Found::Here);
+        match apply(&mut far, &e) {
+            Outcome::NotHere { .. } => assert_eq!(far.find(id), Found::Here),
+            o => assert!(o == said && far.same_object(&right, id), "{op:?}: {o:?}"),
+        }
+    }
+}
+
+/// What an edit makes twice is refused, and so is one that asks that what it makes isn't there, or what it brings: whoever has something
+/// with that id says the same as who hasn't. Red with the question answered from what is here.
+#[test]
+fn whoever_has_something_with_the_id_judges_the_edit_alike() {
+    let keys = TestKeys::new(1, 1);
+    let mut w = world(3, &[keys.key(0)]);
+    w.set_member(keys.key(0), perm::ADMIN);
+    let mut a = EntryBuilder::new(&keys, 0);
+    let make = |new| makes(new, Target::Root, at(6.0, 6.0), vec![]);
+    let own = |a: &EntryBuilder, k| {
+        let e = edit(&mut a.clone(), &tx(vec![make(0)]));
+        ObjectId::created(e.entry.line, e.entry.author, e.entry.chain, e.entry.seq, k)
+    };
+    let absent = |x, ops| Transaction { preconditions: vec![Precondition::Absent(x)], ..tx(ops) };
+    let bring = |id| Op::Bring { id, parent: Target::Root, index: None, creator: keys.key(0), made: 7, rows: vec![] };
+    let old = oid((1 << 100) + 950);
+    for n in 0..5 {
+        let (first, last) = (own(&a, 0), own(&a, u32::MAX));
+        let (x, t) = match n {
+            0 => (first, tx(vec![make(0), make(0)])),
+            1 => (first, absent(first, vec![make(0)])),
+            2 => (last, absent(last, vec![make(u32::MAX)])),
+            3 => (old, absent(old, vec![bring(old)])),
+            // By another way: the first op brings what the second makes.
+            _ => (first, tx(vec![bring(first), make(0)])),
+        };
+        let e = edit(&mut a, &t);
+        let mut there = w.clone();
+        there.create(x, None, keys.key(0), GENESIS).expect("made");
+        there.insert(x, at(86.0, 6.0)).expect("placed");
+        let said = [w.clone(), part(&w, &[10]), part(&there, &[10]), there].map(|mut p| apply(&mut p, &e));
+        assert!(matches!(said[0], Outcome::Refused { .. }), "{n}: {said:?}");
+        assert!(said.iter().all(|s| *s == said[0]), "{n}: {said:?}");
+    }
 }
 
 fn lamp() -> Light {
@@ -1518,10 +2000,28 @@ fn a_script_s_first_thing_below_a_group_marks_it() {
     assert!(w.after_logic(Frame(2), &moved).touched.is_empty());
 }
 
+/// (@pushout-eng) A script deletes something as a guess. It may still be there for the others, so that it went is a guess as well, and nobody is
+/// told of it as certain. Something that it made and deleted in the same step was never there for anybody. Red with every mark of what
+/// went taken away.
+#[test]
+fn what_a_script_deletes_as_a_guess_is_still_one() {
+    let keys = TestKeys::new(1, 1);
+    let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
+    let g = done(&mut w, &mut a, vec![makes(0, Target::Root, at(405.0, 5.0), vec![row(lamp())])])[0];
+    let (mut p, new) = (around(&w, g), oid(5_000));
+    let cell = p.places().cell(g).expect("a cell");
+    p.logic_stage(|s, _, _, _, _| s.destroy(g).expect("it was there"));
+    let report =
+        LogicReport { created: vec![(new, g)], removed: vec![g, new], open: vec![g, new], ..LogicReport::default() };
+    p.after_logic(Frame(1), &report);
+    assert!(!p.store().exists(g) && p.open().things.contains_key(&g), "{:?}", p.open());
+    assert!(!p.open().things.contains_key(&new) && p.open().cells.contains_key(&cell));
+}
+
 /// Scripts change something of which not all is here: a group with a lamp far below it gets a light of its own, a house with a
 /// box far away is made three times as large elsewhere, its shelf is moved in it, or made large. Which cell it lies in by that, only others can
 /// tell, so it is a guess here, with the cell it lay in and all it may lie in now. Where all of it is here, nothing is, and neither is a house that was only
-/// moved: it lies where everybody has it. Red with nothing opened, and with the cell worked out here left as sure.
+/// moved: it lies where everybody has it. Red with nothing opened, with a map taken for something missing, and with the cell worked out here left as sure.
 #[test]
 fn what_scripts_make_of_half_a_thing_is_a_guess() {
     let keys = TestKeys::new(1, 1);
@@ -1538,7 +2038,7 @@ fn what_scripts_make_of_half_a_thing_is_a_guess() {
         makes(5, Target::New(2), far(-20.0), vec![row(solid([0.5; 3]))]),
     ];
     let made = done(&mut w, &mut a, ops);
-    let [group, _, house, shelf, box_, wall] = made[..] else { panic!("{made:?}") };
+    let [group, light, house, shelf, box_, wall] = made[..] else { panic!("{made:?}") };
     let large = Transform { scale: [3.0; 3], ..at(1405.0, 405.0) };
     type Write<'a> = &'a dyn Fn(&mut World);
     let cases: [(ObjectId, ObjectId, bool, Write); 5] = [
@@ -1570,6 +2070,20 @@ fn what_scripts_make_of_half_a_thing_is_a_guess() {
         // Wherever it lies in truth is a guess here. Not so of the group: what hangs on it may be anywhere.
         let real = whole.places().cell(x).expect("a cell");
         assert!(!unsure || x == group || p.open().cells.contains_key(&real), "{n}: {real:?}, {:?}", p.open());
+        // (Everybody holds the whole domain) It has a map all the same, and nothing is a guess for that: only if what hangs there is old, and then
+        // that is wanted.
+        let mut held = w.clone();
+        held.set_here(p.here().clone());
+        held.hold_all(Frame(1));
+        let mut old = held.clone();
+        step(&mut held);
+        assert!(held.open().is_empty() && held.wants_newest().is_empty(), "{n}: {:?}", held.open());
+        let far = if x == group { light } else { box_ };
+        let place = w.places().cell(far).expect("a cell");
+        old.set_others(Some(std::sync::Arc::new(OldPlace(place, [far].into()))));
+        step(&mut old);
+        assert_eq!(old.open().things.contains_key(&x), unsure, "{n}: {:?}", old.open());
+        assert_eq!(old.wants_newest().contains_key(&place), unsure, "{n}: {:?}", old.wants_newest());
     }
 }
 
@@ -1809,6 +2323,7 @@ fn a_house_without_its_walls_lies_where_it_really_does() {
 /// others may have hung there, and let through the rest. Red with whoever has everything letting it through, and with a refusal
 /// that goes by what is here.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn everybody_refuses_alike_what_may_have_more_below() {
     let keys = TestKeys::new(1, 2);
     let (mut w, mut a) = (world(1, &[keys.key(0), keys.key(1)]), EntryBuilder::new(&keys, 0));
@@ -1938,6 +2453,7 @@ fn everybody_refuses_alike_what_may_have_more_below() {
 /// alone can't tell. The box gets a copy of its own on the copied shelf. Undone, nothing of either is left. Red with all below it
 /// copied, and with the list asked for.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn a_copy_takes_the_parts_and_nothing_loose() {
     let keys = TestKeys::new(1, 1);
     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
@@ -2048,6 +2564,7 @@ fn what_copying_a_full_floor_often_costs() {
 /// delete refused for the picture, with the lists asked for, with only the box itself looked for in the rows, and with the
 /// house judged by when the box stood still.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn what_is_deleted_lets_go_of_what_hangs_on_it_elsewhere() {
     let keys = TestKeys::new(1, 3);
     let mut w = world(1, &[0, 1, 2].map(|k| keys.key(k)));
@@ -2157,6 +2674,7 @@ fn what_is_deleted_lets_go_of_what_hangs_on_it_elsewhere() {
 /// A group without a place of its own goes by the house's. It stays when a guest deletes that, and stands where the house stood from
 /// then on, so what hangs on it needn't be written anew, wherever that is. Red without a place given to it.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn a_group_without_a_place_gets_one_when_it_is_let_go() {
     let keys = TestKeys::new(1, 3);
     let mut w = world(1, &[0, 1, 2].map(|k| keys.key(k)));
@@ -2192,6 +2710,7 @@ fn a_group_without_a_place_gets_one_when_it_is_let_go() {
 /// that is a guess, and so is the small cell it lies in now, if they have that one. Red with the rest of the house waited for, with
 /// the house taken for as large as before, with no guess, and with only the cell it lay in opened.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn a_house_that_lost_its_largest_part_is_a_guess_to_whoever_lacks_the_rest() {
     let keys = TestKeys::new(1, 1);
     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
@@ -2267,6 +2786,7 @@ fn a_house_that_lost_its_largest_part_is_a_guess_to_whoever_lacks_the_rest() {
 /// lay in. The other wall goes: how large the house is is a guess still, and it may lie in a smaller cell now than it might
 /// before. Red with the first guess told by the cell that is open, which is gone by then.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn how_large_a_house_is_stays_a_guess() {
     let keys = TestKeys::new(1, 1);
     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));
@@ -2358,6 +2878,7 @@ fn a_house_that_isn_t_in_its_cell_has_another_size() {
 /// A plain group with another one in it, which has no place of its own, is deleted and comes back. The inner one, from a place that
 /// stood still since before, is let go, and stands where it did. Red with a place given only to what is let go at once.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn a_group_from_an_old_place_gets_one_too() {
     let keys = TestKeys::new(1, 1);
     let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(&keys, 0));

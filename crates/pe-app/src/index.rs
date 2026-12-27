@@ -783,6 +783,7 @@ pub(crate) mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![],
+            places: None,
         }
     }
 

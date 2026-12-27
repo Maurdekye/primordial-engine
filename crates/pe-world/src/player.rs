@@ -213,6 +213,16 @@ impl World {
         self.store.iter::<Player>().filter(|(_, p)| p.owner == member).map(|(b, _)| b).min()
     }
 
+    /// Whose body or hand `x` is, or hangs on, if it is anybody's.
+    pub fn on_whose_body(&self, x: ObjectId) -> Option<MemberKey> {
+        let s = &self.store;
+        s.registry().get(crate::components::ids::PLAYER)?;
+        s.unrecorded(|| {
+            let of = |y: ObjectId| s.get::<Player>(y).map(|p| p.owner).or_else(|| s.get::<Hand>(y).map(|h| h.owner));
+            std::iter::successors(Some(x), |y| s.parent(*y)).find_map(of)
+        })
+    }
+
     /// The author's own body's row: `Unknown` or `Deleted` without the object, `NotYourHand` without a `Player` row
     /// owned by `author` [I: a body is the member's own as a hand is; pe-seams has no reason of its own for it yet].
     pub(crate) fn own_body(&self, author: MemberKey, body: ObjectId) -> Result<Player, Reason> {

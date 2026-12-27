@@ -32,7 +32,7 @@ const REST: Duration = Duration::from_secs(30);
 
 /// A side as it is kept. Cheap to give away.
 #[derive(Clone)]
-struct Kept {
+pub(super) struct Kept {
     world: Arc<WorldSnapshot>,
     physics: Option<Arc<Keyframe>>,
     people: Vec<(MemberKey, String)>,
@@ -41,13 +41,13 @@ struct Kept {
 }
 
 impl Kept {
-    fn of(v: Version, people: Vec<(MemberKey, String)>, until: u64) -> Option<Kept> {
+    pub(super) fn of(v: Version, people: Vec<(MemberKey, String)>, until: u64) -> Option<Kept> {
         let world = v.state.world.downcast::<WorldSnapshot>().ok()?;
         let physics = v.state.physics.and_then(|p| p.downcast::<Keyframe>().ok());
         Some(Kept { world, physics, people, until, removed: v.removed })
     }
 
-    fn side(&self) -> Side {
+    pub(super) fn side(&self) -> Side {
         let state = State { world: self.world.clone(), physics: self.physics.clone() };
         let (people, until, removed) = (self.people.clone(), self.until, self.removed.clone());
         Side { state, people, until, removed }
@@ -135,7 +135,7 @@ fn matter(of: &[Whose]) -> Matter {
     all
 }
 
-fn people(w: &WorldSnapshot, of: impl IntoIterator<Item = MemberKey>) -> Vec<(MemberKey, String)> {
+pub(super) fn people(w: &WorldSnapshot, of: impl IntoIterator<Item = MemberKey>) -> Vec<(MemberKey, String)> {
     let name = |m: MemberKey| crate::player_name::seen(m).or_else(|| w.name(w.body_of(m)?)).unwrap_or_default();
     of.into_iter().map(|m| (m, name(m))).collect()
 }
@@ -258,7 +258,10 @@ impl Card {
                         task.tell(Tell::Go);
                         Theirs::Stepped(task)
                     }
-                    None => Theirs::No(at),
+                    None => {
+                        crate::out!("regions: nothing is kept here to work the other version out from, for a card");
+                        Theirs::No(at)
+                    }
                 }
             }
             Theirs::No(since) if at >= since.plus(REST) => self.theirs = Theirs::NotYet,
@@ -270,7 +273,16 @@ impl Card {
                         Heard::Lacks { .. } => task.tell(Tell::Go),
                         Heard::There(_) => task.tell(Tell::Version(a.cells.clone())),
                         Heard::Version(v) => came = Some(v),
-                        Heard::Failed(_) | Heard::Wrong(_) => came = Some(None),
+                        Heard::Open(open) => {
+                            crate::out!("{}", super::says_open(&open));
+                            came = Some(None);
+                        }
+                        Heard::Failed(e) => {
+                            crate::out!("regions: the other version for a card couldn't be worked out: {e:?}");
+                            came = Some(None);
+                        }
+                        // Nobody else gives it anything, and it isn't made to begin with one side's states only ([`alone`]): neither comes, and with either there is no other version.
+                        Heard::Wrong(_) | Heard::CantBegin(_) => came = Some(None),
                         Heard::At(_) | Heard::Joined(_) | Heard::Together(..) => {}
                     }
                 }
@@ -288,22 +300,31 @@ impl Card {
     }
 }
 
-/// What the card says of it.
-fn asking(m: &Matter, a: &Asks, now: &Now<'_>, replica: &mut dyn Replica, agree: &mut dyn Agreement) -> Asking {
-    let w = now.world;
-    let present = replica.frame();
-    let unix = |f: Frame| now.unix.saturating_sub(present.0.saturating_sub(f.0) / u64::from(now.step.hz.max(1)));
-    let view = replica.view();
+/// What the largest named thing in each of these places is called, the largest first; empty for a place without one.
+pub fn named_places<P: IntoIterator<Item = CellKey>>(
+    w: &WorldSnapshot,
+    view: &pe_seams::FrameView,
+    of: impl IntoIterator<Item = P>,
+) -> Vec<String> {
     let size = |x: &ObjectId| view.objects.get(*x).map_or(0.0, |o| o.radius);
     let mut places: Vec<(f32, String)> = Vec::new();
-    for cells in &a.places {
-        let of: Vec<(CellKey, bool)> = cells.iter().map(|c| (*c, false)).collect();
+    for cells in of {
+        let of: Vec<(CellKey, bool)> = cells.into_iter().map(|c| (c, false)).collect();
         let named = w.things_in(&of).into_iter().filter_map(|x| Some((size(&x), w.name(x).filter(|n| !n.is_empty())?)));
         // Of two as large the one whose name comes first.
         let largest = named.max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         places.push(largest.unwrap_or_default());
     }
     places.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    places.into_iter().map(|(_, name)| name).collect()
+}
+
+/// What the card says of it.
+fn asking(m: &Matter, a: &Asks, now: &Now<'_>, replica: &mut dyn Replica, agree: &mut dyn Agreement) -> Asking {
+    let w = now.world;
+    let present = replica.frame();
+    let unix = |f: Frame| now.unix.saturating_sub(present.0.saturating_sub(f.0) / u64::from(now.step.hz.max(1)));
+    let view = replica.view();
     let held: Vec<SignedEntry> = match agree.holds_back() {
         Some(log) => a.theirs.iter().flat_map(|w| log.held_of(&w.who, w.old)).collect(),
         None => Vec::new(),
@@ -323,7 +344,7 @@ fn asking(m: &Matter, a: &Asks, now: &Now<'_>, replica: &mut dyn Replica, agree:
         parted_unix: unix(a.apart),
         until_unix: unix(a.until),
         cells: a.cells.clone(),
-        places: places.into_iter().map(|(_, name)| name).collect(),
+        places: named_places(w, &view, a.places.iter().map(|p| p.iter().copied())),
         theirs: made(&held).into_iter().collect(),
         ours: ours.into_iter().collect(),
         // Something may have been taken away again, and some of it lies elsewhere.
@@ -357,7 +378,7 @@ fn alone(
     let mut cells: BTreeMap<CellKey, Frame> = a.cells.iter().map(|c| (*c, a.apart)).collect();
     for who in a.theirs.iter().map(|w| w.who).collect::<BTreeSet<_>>() {
         let own: Vec<&SignedEntry> = acts.iter().filter(|e| e.entry.author == who).collect();
-        for (c, s) in r.where_they_were(&who, a.apart, &own).present {
+        for (c, s) in r.where_they_were(&who, a.apart, &own, None).present {
             let at = cells.entry(c).or_insert(s.from);
             *at = s.from.min(*at);
         }
@@ -421,6 +442,7 @@ mod tests {
             &mut self,
             _: pe_seams::returning::Own,
             _: &BTreeSet<CellKey>,
+            _: &BTreeSet<pe_seams::ObjectId>,
         ) -> Result<pe_seams::returning::Together, pe_seams::returning::Failed> {
             unreachable!()
         }

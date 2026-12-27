@@ -17,13 +17,15 @@
 use pe_core::coords::{CellKey, cell_size};
 use pe_physics::GroupedImage;
 use pe_seams::presence::{read_cell, read_varint, write_cell, write_varint};
+use pe_seams::returning::Cube;
 use pe_world::World;
-use pe_world::here::{Here, Known, cells_around};
+use pe_world::here::{CellState, Here, Known, cells_around};
 
 use super::again::Past;
 use super::by_group::groups_of;
 use super::cells::{Arrival, things_of};
 use super::notes::{Act, Area, Notes, Trail, Went};
+use super::script_runs::{RanBy, Run, ScriptRuns};
 use super::*;
 
 /// The history of some places from one side, from the state at or before a frame up to another one ([module docs](self)).
@@ -55,12 +57,65 @@ pub enum PastError {
     Unlike,
 }
 
-/// Whether `c` is one of these cubes, or lies in one that is meant with all in it.
-fn in_cubes(cubes: &[(CellKey, bool)], c: &CellKey) -> bool {
-    cubes.iter().any(|(q, within)| {
-        let up = q.level - c.level;
-        q == c || *within && up > 0 && (0..3).all(|a| c.c[a] >> up == q.c[a])
-    })
+/// Whether a cell is one of these cubes, or lies in one that is meant with all in it. It is asked of each place that is named in thousands of frames, so it doesn't go through all of them.
+fn in_cubes(cubes: &[(CellKey, bool)]) -> impl Fn(&CellKey) -> bool {
+    let each: BTreeSet<CellKey> = cubes.iter().map(|(q, _)| *q).collect();
+    let whole: Vec<CellKey> = cubes.iter().filter(|(_, within)| *within).map(|(q, _)| *q).collect();
+    move |c| {
+        let holds = |q: &CellKey| {
+            let up = q.level - c.level;
+            up > 0 && (0..3).all(|a| c.c[a] >> up == q.c[a])
+        };
+        each.contains(c) || whole.iter().any(holds)
+    }
+}
+
+/// Whether one of `cubes` stands for this one, with all in it if it is meant so.
+pub(super) fn is_among(cubes: &BTreeSet<Cube>, (c, within): &Cube) -> bool {
+    let holds = |q: &CellKey| q.level > c.level && (0..3).all(|a| c.c[a] >> (q.level - c.level).min(127) == q.c[a]);
+    cubes.contains(&(*c, true))
+        || !within && cubes.contains(&(*c, false))
+        || cubes.iter().any(|(q, all)| *all && holds(q))
+}
+
+/// What `world` has in the places of `now`, a newer copy of them of the same frame, and what isn't there any more by that one: it lies elsewhere by now, or is
+/// gone. With it goes what it touches here, wherever that lies, since that is as old.
+///
+/// Not what is here only since something leans on it or hangs on it ([`World::is_alone`]): how large it is isn't known here then, so where it lies says nothing. A wall of 2 m counted as in
+/// the largest place of all, and an answer about that one, which didn't name it, would have taken it from under what stands there.
+fn outdated(world: &World, image: &GroupedImage, now: &Arrival) -> Option<BTreeSet<ObjectId>> {
+    let of: Vec<Cube> = now.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+    let mut more = world.things_in(&of);
+    more.retain(|x| !world.is_alone(*x));
+    more.extend(world.gone_in(&of));
+    let mut out = BTreeSet::new();
+    loop {
+        more.retain(|x| !now.ids.contains(x) && !out.contains(x));
+        out.extend(std::mem::take(&mut more));
+        more.extend(world.would_go(out.iter().copied()));
+        let held: Vec<ObjectId> = now.ids.iter().chain(&out).copied().filter(|&x| image.holds(x)).collect();
+        let along = image.only(&held).ok()?.1;
+        more.extend(along.into_iter().filter(|x| !image.has_static(*x)));
+        if more.iter().all(|x| now.ids.contains(x) || out.contains(x)) {
+            return Some(out);
+        }
+    }
+}
+
+/// A state with `now`, a newer copy of some of it, in place of what it had of that, and without `old`. `None` if the two don't go together so.
+fn with_newer(
+    (world, image): (&World, &GroupedImage),
+    now: &Arrival,
+    old: &BTreeSet<ObjectId>,
+) -> Option<(World, GroupedImage)> {
+    let held: Vec<ObjectId> = now.ids.iter().chain(old).copied().filter(|&x| image.holds(x)).collect();
+    let image = image.replaced(&now.image, &held).ok()?;
+    let mut world = world.clone();
+    if !old.is_empty() {
+        world.unload(old.iter().copied()).ok()?;
+    }
+    world.put_in(&now.world, &now.ids).ok()?;
+    Some((world, image))
 }
 
 /// The space of a cube.
@@ -100,8 +155,8 @@ impl Past {
     }
 
     /// What of `cubes` this has from the newest state at or before `from` on, up to `to`, with `right` saying whether what it has of
-    /// a cube, with `true` of all in it, is this side's history at that frame. `None` without a state from so far back, or if not all that
-    /// happened since then is written down: whoever gets it takes it for whole.
+    /// a cube, with `true` of all in it, is this side's history at that frame. `None` without a state from so far back, if `to` lies before
+    /// that, or if not all that happened since then is written down: whoever gets it takes it for whole.
     pub fn part(
         &self,
         cubes: &[(CellKey, bool)],
@@ -111,7 +166,7 @@ impl Past {
         right: &dyn Fn(Frame, &CellKey, &Known) -> bool,
     ) -> Option<PastPart> {
         let (&from, _) = self.states.range(..=from).next_back()?;
-        (self.notes.whole_from() <= from).then_some(())?;
+        (from <= to && self.notes.whole_from() <= from).then_some(())?;
         // Whatever looked in from outside.
         let spaces: Vec<Area> =
             cubes.iter().filter(|(_, within)| *within).filter_map(|(c, _)| space_of(c, origin)).collect();
@@ -148,36 +203,58 @@ impl Past {
             before = Some((world, image, all.ids));
             steps.push(PastStep { came: Arrival { cells, ..came }, gone });
         }
-        let notes = self.notes.part(from, to, &things, |c| in_cubes(cubes, c));
+        // Whichever script elsewhere searched there may find something else now.
+        let spaces: Vec<Area> = cubes.iter().filter_map(|(c, _)| space_of(c, origin)).collect();
+        let meets = |a: &Area| spaces.iter().any(|s| s.meets(a));
+        let notes = self.notes.part(from, to, &things, in_cubes(cubes), meets);
         Some(PastPart { steps, notes, from, to })
     }
 
     /// Takes in a part of its side's history. `like`: this machine's own, which has states of the same frames; what comes of another
-    /// one isn't needed.
+    /// one isn't needed. What this has of the same places may be older, and doesn't count any more.
     pub fn add(&mut self, p: PastPart, like: &Past) -> Result<(), PastError> {
         let first = self.states.is_empty();
-        let mut states = self.states.clone();
+        let (mut states, mut given) = (self.states.clone(), self.given.clone());
         let mut all: Option<Arrival> = None;
         for step in p.steps {
             let now = step.on(all.take()).ok_or(PastError::Unlike)?;
             let f = now.at;
             if let Some((world, key)) = states.get(&f).or(like.states.get(&f)) {
-                let (mut world, image) = match states.contains_key(&f) {
+                let (world, image) = match states.contains_key(&f) {
                     true => (world.clone(), groups_of(key).ok_or(PastError::Unlike)?.clone()),
                     false => nothing_of(world, key).ok_or(PastError::Unlike)?,
                 };
-                let held: Vec<ObjectId> = now.ids.iter().copied().filter(|&x| image.holds(x)).collect();
-                let image = image.replaced(&now.image, &held).map_err(|_| PastError::Unlike)?;
-                world.put_in(&now.world, &now.ids).map_err(|_| PastError::Unlike)?;
+                // If they don't go together without all of that, what is outdated stays, but for what the newer copy names. Then the places don't count as given.
+                let old = outdated(&world, &image, &now);
+                let without = old.and_then(|old| Some((with_newer((&world, &image), &now, &old)?, old)));
+                let fits = without.is_some();
+                let (with, old) = match without {
+                    Some((with, old)) => (Some(with), old),
+                    None => (with_newer((&world, &image), &now, &BTreeSet::new()), BTreeSet::new()),
+                };
+                let lay: BTreeSet<CellKey> = if old.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    let places = world.places();
+                    old.iter().filter_map(|x| places.cell(*x)).collect()
+                };
+                let (mut world, image) = with.ok_or(PastError::Unlike)?;
                 let mut here = world.here().clone();
-                now.cells.iter().for_each(|&(c, known)| here.set(c, known));
+                // The largest are here in any world.
+                let small = here.all_from().unwrap_or(i32::MAX);
+                // Where something was taken out that isn't among what came, it is to be asked for.
+                lay.into_iter().filter(|c| c.level < small).for_each(|c| here.forget(c, false));
+                now.cells.iter().filter(|(c, _)| c.level < small).for_each(|&(c, known)| here.set(c, known));
+                if fits {
+                    given.entry(f).or_default().extend(now.cells.iter().map(|&(c, known)| (c, known.within)));
+                }
                 world.set_here(here);
                 world.sizes_were_wrong(&now.cells.iter().map(|&(c, known)| (c, known.within)).collect());
                 states.insert(f, (world, Arc::new(Keyframe::Grouped(image))));
             }
             all = Some(now);
         }
-        self.states = states;
+        (self.states, self.given) = (states, given);
         self.notes.take_in(p.notes, first);
         Ok(())
     }
@@ -185,6 +262,12 @@ impl Past {
     /// What isn't here of all that may lie in the box from `lo` to `hi` at the state at `k`: to be asked for as it stands. Nothing if
     /// all is.
     pub fn lacks(&self, k: Frame, lo: Pos, hi: Pos) -> Vec<(CellKey, bool)> {
+        self.lacks_by(k, lo, hi, &mut Looked::default())
+    }
+
+    /// The same for one box after the other: each cube of a state is looked at once, however many boxes reach into it. The larger ones are common to all that lie near each other.
+    /// `looked` is good for as long as nothing is added to this side.
+    pub(super) fn lacks_by(&self, k: Frame, lo: Pos, hi: Pos, looked: &mut Looked) -> Vec<(CellKey, bool)> {
         let around = cells_around(lo, hi);
         let Some((world, _)) = self.states.get(&k) else { return around };
         let is_here = world.here().around(lo, hi).is_here();
@@ -192,8 +275,21 @@ impl Past {
         let whole = |(c, within): &(CellKey, bool)| {
             world.here().of_cube(c, *within).first().is_some_and(|(is, known)| is == c && (known.within || !*within))
         };
-        around.into_iter().filter(|c| !(is_here || whole(c)) || !self.is_newest(k, world, c)).collect()
+        if looked.at != Some(k) {
+            *looked = Looked { at: Some(k), of: BTreeMap::new() };
+        }
+        let mut is = |c: &(CellKey, bool)| {
+            *looked.of.entry(*c).or_insert_with(|| if self.is_newest(k, world, c) { Some(whole(c)) } else { None })
+        };
+        around.into_iter().filter(|c| is(c).is_none_or(|whole| !(is_here || whole))).collect()
     }
+}
+
+/// What [`Past::lacks_by`] found of each cube of one state: `None` if somebody else had it later, else whether all of it is here.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Looked {
+    at: Option<Frame>,
+    of: BTreeMap<Cube, Option<bool>>,
 }
 
 /// The world and the physics of a state with nothing in it but what belongs to no place, and every place missing.
@@ -224,11 +320,16 @@ impl PastStep {
     }
 }
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 3;
+/// How many places all the states of one answer may name together. A few bytes can stand for many of them, and whoever reads it needs memory for each.
+const MOST_LAID: usize = 1 << 22;
 /// Boxes go in eighths of a metre, rounded outwards.
 const FINE: f64 = 8.0;
 /// Beyond this many metres from the origin no box is kept so.
 const FARTHEST: f64 = 1.0e15;
+
+/// In place of how a place is: as it was named last.
+const SAME: u8 = 4;
 
 struct Out {
     bytes: Vec<u8>,
@@ -266,6 +367,43 @@ impl Out {
     fn maybe_cell(&mut self, c: Option<&CellKey>) {
         let at = c.map_or(0, |c| 1 + self.cells.binary_search(c).expect("listed"));
         self.n(at);
+    }
+
+    /// The places of a state, by their number in `all`. Mostly they are those of the one before it, as they were: a number says how many follow on each other so, then comes one that doesn't.
+    /// `was`: how each was named last.
+    fn laid(
+        &mut self,
+        cells: &[(CellKey, Known)],
+        all: &BTreeMap<CellKey, usize>,
+        was: &mut [Option<Known>],
+    ) -> Option<()> {
+        self.n(cells.len());
+        let (mut run, mut next) = (0, 0);
+        for (c, known) in cells {
+            let at = *all.get(c)?;
+            let same = was[at] == Some(*known);
+            if same && at == next {
+                (run, next) = (run + 1, at + 1);
+                continue;
+            }
+            self.n(run);
+            self.n(at);
+            let (kind, since) = match known.state {
+                CellState::Whole { since } => (0, since),
+                CellState::Started { since } => (1, since),
+                // One that is still on its way brings nothing.
+                CellState::Coming => return None,
+            };
+            self.bytes.push(if same { SAME } else { kind | u8::from(known.within) << 1 });
+            if !same {
+                self.frame(since);
+            }
+            (was[at], run, next) = (Some(*known), 0, at + 1);
+        }
+        if run > 0 {
+            self.n(run);
+        }
+        Some(())
     }
 
     fn area(&mut self, a: &Area) -> Option<()> {
@@ -331,6 +469,39 @@ impl<'a> In<'a> {
         }
     }
 
+    /// What [`Out::laid`] wrote. `left`: how many more places may be named in all.
+    fn laid(&mut self, all: &[CellKey], was: &mut [Option<Known>], left: &mut usize) -> Option<Vec<(CellKey, Known)>> {
+        let n = self.n()?;
+        *left = left.checked_sub(n)?;
+        let mut out = Vec::new();
+        let mut next = 0;
+        while out.len() < n {
+            let run = self.n().filter(|run| *run <= n - out.len())?;
+            for _ in 0..run {
+                out.push((*all.get(next)?, (*was.get(next)?)?));
+                next += 1;
+            }
+            if out.len() == n {
+                break;
+            }
+            let at = self.n()?;
+            let c = *all.get(at)?;
+            let known = match self.bytes::<1>()? {
+                [SAME] => (*was.get(at)?)?,
+                [how @ 0..SAME] => {
+                    let since = self.frame()?;
+                    let state = if how & 1 == 0 { CellState::Whole { since } } else { CellState::Started { since } };
+                    Known { state, within: how & 2 != 0 }
+                }
+                _ => return None,
+            };
+            was[at] = Some(known);
+            out.push((c, known));
+            next = at + 1;
+        }
+        Some(out)
+    }
+
     fn area(&mut self) -> Option<Area> {
         let (mut lo, mut hi) = ([0.0; 3], [0.0; 3]);
         for i in 0..3 {
@@ -344,13 +515,18 @@ impl<'a> In<'a> {
 }
 
 impl PastPart {
-    /// It as bytes: `version u8 ‖ the first frame ‖ the last ‖ the things ‖ the cells ‖ the members ‖ each state, with what went and an
-    /// arrival's bytes ‖ the trails ‖ the frames' other notes`. `None` for physics without bytes ([`Arrival::to_bytes`]).
+    /// It as bytes: `version u8 ‖ the first frame ‖ the last ‖ the things ‖ the cells ‖ the members ‖ the places of the
+    /// states ‖ each state, with its places, what went and an arrival's bytes without them ‖ the trails ‖ the frames' other notes ‖ what the scripts on each
+    /// object went by`. `None` for physics without bytes ([`Arrival::to_bytes`]).
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         let frames: Vec<(Frame, &super::notes::FrameNotes)> = self.notes.frames(self.from, self.to).collect();
         let trails: Vec<&Trail> = self.notes.trails(self.from, self.to).collect();
         let mut things: BTreeSet<ObjectId> = self.steps.iter().flat_map(|s| &s.gone).copied().collect();
         things.extend(trails.iter().map(|t| t.id));
+        for (x, runs) in self.notes.runs().by_object() {
+            things.insert(*x);
+            things.extend(runs.iter().flat_map(|r| r.by.asked.iter().chain(&r.by.did)).copied());
+        }
         let (mut cells, mut who) = (BTreeSet::new(), BTreeSet::new());
         for (_, n) in &frames {
             things.extend(n.went.iter().map(|w| w.id).chain(n.written.iter().copied()));
@@ -378,10 +554,25 @@ impl PastPart {
         out.n(out.who.len());
         out.who.iter().for_each(|m| out.bytes.extend(m.0));
 
+        // In the order in which they come, so that those of a state mostly follow on each other.
+        let (mut laid, mut at) = (Vec::new(), BTreeMap::new());
+        let named = self.steps.iter().map(|s| s.came.cells.len()).sum::<usize>();
+        (named <= MOST_LAID).then_some(())?;
+        for (c, _) in self.steps.iter().flat_map(|s| &s.came.cells) {
+            at.entry(*c).or_insert_with(|| {
+                laid.push(*c);
+                laid.len() - 1
+            });
+        }
+        out.n(laid.len());
+        laid.iter().for_each(|c| write_cell(&mut out.bytes, c));
+        let mut was = vec![None; laid.len()];
+
         out.n(self.steps.len());
         for s in &self.steps {
+            out.laid(&s.came.cells, &at, &mut was)?;
             out.list(&s.gone.iter().copied().collect::<Vec<_>>());
-            let came = s.came.to_bytes()?;
+            let came = Arrival { cells: Vec::new(), ..s.came.clone() }.to_bytes()?;
             out.n(came.len());
             out.bytes.extend(came);
         }
@@ -420,6 +611,19 @@ impl PastPart {
             }
             out.list(&n.written);
         }
+        let runs = self.notes.runs().by_object();
+        out.n(runs.len());
+        for (x, runs) in runs {
+            out.thing(x);
+            out.n(runs.len());
+            for r in runs {
+                out.frame(r.from);
+                out.n(usize::try_from(r.to.0.checked_sub(r.from.0)?).ok()?);
+                [&r.by.asked, &r.by.did].into_iter().for_each(|xs| out.list(&xs.iter().copied().collect::<Vec<_>>()));
+                out.bytes.push(u8::from(r.by.around.is_some()));
+                r.by.around.as_ref().map_or(Some(()), |a| out.area(a))?;
+            }
+        }
         Some(out.bytes)
     }
 
@@ -432,8 +636,11 @@ impl PastPart {
         let mut steps = Vec::new();
         // Everything fixed that has come so far, as it was last: what moves later may lean on it.
         let mut fixed = image.only(&[]).map_err(|_| PastError::Unlike)?.0;
-        for (gone, came) in raw.steps {
+        for (cells, gone, came) in raw.steps {
             let came = Arrival::from_bytes_over(came, world, &fixed).map_err(PastError::Arrival)?;
+            // Its places come before it, and nowhere else.
+            came.cells.is_empty().then_some(()).ok_or(PastError::Malformed)?;
+            let came = Arrival { cells, ..came };
             let new = came.image.only_fixed();
             let had: Vec<ObjectId> = new.objects().filter(|x| fixed.holds(*x)).collect();
             let then = fixed.at_frame_of(&new).and_then(|f| f.replaced(&new, &had));
@@ -459,7 +666,8 @@ fn needed(n: &pe_seams::Needs) -> ObjectId {
 struct Raw<'a> {
     from: Frame,
     to: Frame,
-    steps: Vec<(Vec<ObjectId>, &'a [u8])>,
+    #[allow(clippy::type_complexity, reason = "it is only written here")]
+    steps: Vec<(Vec<(CellKey, Known)>, Vec<ObjectId>, &'a [u8])>,
     notes: Notes,
 }
 
@@ -472,10 +680,13 @@ impl<'a> Raw<'a> {
         b.things = b.all(16, |b| Some(ObjectId::from_u128(u128::from_le_bytes(b.bytes()?))))?;
         b.cells = b.all(4, |b| read_cell(&mut b.b))?;
         b.who = b.all(32, |b| Some(MemberKey(b.bytes()?)))?;
-        let steps = b.all(2, |b| {
+        let laid = b.all(4, |b| read_cell(&mut b.b))?;
+        let (mut was, mut left) = (vec![None; laid.len()], MOST_LAID);
+        let steps = b.all(3, |b| {
+            let cells = b.laid(&laid, &mut was, &mut left)?;
             let gone = b.all(1, In::thing)?;
             let n = b.n()?;
-            Some((gone, b.take(n)?))
+            Some((cells, gone, b.take(n)?))
         })?;
         let trails = b.all(10, |b| {
             let (id, at) = (b.thing()?, b.frame()?);
@@ -505,7 +716,21 @@ impl<'a> Raw<'a> {
             })?;
             Some((f, super::notes::FrameNotes { went, acts, written: b.all(1, In::thing)?, ..Default::default() }))
         })?;
-        Some(Raw { from, to, steps, notes: Notes::of(from, to, trails, frames) })
+        let runs = b.all(8, |b| {
+            let x = b.thing()?;
+            let runs = b.all(6, |b| {
+                let at = b.frame()?;
+                let end = Frame(at.0.checked_add(u64::try_from(b.n()?).ok()?)?);
+                (from <= at && end <= to).then_some(())?;
+                let (asked, did) =
+                    (b.all(1, In::thing)?.into_iter().collect(), b.all(1, In::thing)?.into_iter().collect());
+                let around = if flag(b)? { Some(b.area()?) } else { None };
+                Some(Run { from: at, to: end, by: Arc::new(RanBy { asked, did, around }) })
+            })?;
+            Some((x, runs))
+        })?;
+        let runs = ScriptRuns::read(runs)?;
+        Some(Raw { from, to, steps, notes: Notes::of(from, to, trails, frames, runs) })
     }
 }
 

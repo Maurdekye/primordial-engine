@@ -134,10 +134,15 @@ impl Contents {
         self.side.elsewhere.clear();
     }
 
+    /// Whether a save was prepared yet. Before that nobody knows here where anything belongs, and no table can be made.
+    pub fn follows(&self) -> bool {
+        self.side.places.is_some()
+    }
+
     /// Whether the table should be written now, behind a save: enough was saved since the last one, or the table alone can
     /// say where something is.
     pub fn due(&self) -> bool {
-        self.side.places.is_some() && (self.since.due() || !self.side.elsewhere.is_empty() || self.since.elsewhere())
+        self.follows() && (self.since.due() || !self.side.elsewhere.is_empty() || self.since.elsewhere())
     }
 
     /// The table for the file `src`, `len` bytes long, as [`update`] gives it.

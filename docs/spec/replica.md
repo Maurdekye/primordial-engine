@@ -724,8 +724,10 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
     live line first (a cut proposed before the entry came), then the copy at that frame, else `Pending`. A cut only
     the copy holds goes final from the swap's state (P4, below). An import or a rung-1 replay cancels the job.
   - **Threaded:** the live thread only queues (feeds, wanted cuts, the present, the hold) and reads (frame, roots,
-    `Missed`); it never waits on a step. The thread runs the app's `on_start` hook first (the app lowers its
-    priority there; pe-replica has no OS code). A replica's dropped job isn't joined (M2 A4, @engine-architect's
+    `Missed`); it never waits on a step. The thread runs the app's `on_start` hook first (pe-replica has no OS
+    code): on Linux the app gives it a little less of the processor there than the game's own threads. On Windows it keeps their
+    priority, since a lower one gets nothing on a full machine: a newcomer's first re-run never ended, so nothing settled for
+    anybody, and the game stood still for 2.5 s at a time. A replica's dropped job isn't joined (M2 A4, @engine-architect's
     (c)): its thread ends its step, frees the copy and exits by itself, so neither lands on the live thread (row 5's
     180 s swap tick spent 9.5 ms in that join, 8 ms of it freeing the copy). Each still holds a whole copy until it
     exits, so at most `MAX_DETACHED` (2) are outstanding: a drop that would make a third joins the oldest first. The
@@ -1042,6 +1044,12 @@ preset gives members a body (the plane) has any; in the ball pit nothing here ru
   - **Reported** (S2 v1.16, `Replica::rerun_status`): the running job's age and gap in live frames, whether it
     stalled, and the stalls so far. pe-app's status line says "Late actions: this machine is N s behind applying them
     and isn't catching up" while the reading is a stall (a "Behind by" line, about the shown world, wins), and counts `SimStats::rerun_stalls` and `rerun_age_max_ms`.
+    With regions a job may only bring in what other players said of their places some time ago. The shown world lacks no action then,
+    so "Behind by" leaves its gap out (`RerunJob::for_places`). Test: `cells.rs`'s `a_re_run_that_only_brings_in_a_place_says_so`.
+    A return's job begins where the two sides parted and is stepped up to the present beside the game. What the others did isn't in the shown
+    world until then, but this player's own game goes on at the present: the line says "Bringing in what the others did" instead, after a
+    "Behind by" that is about their own game (`Sim::watch_lag`), and the notice of a minute's slowness goes by their own game too. After two
+    minutes (`slow::BRINGS_IN_S`) both count the job again, since such a return may never end. The counts (`lag_max_ms`, `slow_ms`) always do. Test: `sim.rs`'s `a_return_that_is_brought_in_puts_nobody_behind`.
   - **The catch-up (M2 S1, 3.3's "take the result"; the user's slow-player rulings):** the replica still only
     reports the stall; pe-app acts on it (`Sim::catch_up`). While a job is stalled and no history fetch or world take
     runs, it takes a signed image above the copy's frame (the present less the job's gap), at or below the settled
@@ -1256,6 +1264,18 @@ additions (`crate::replica::cells`). With the whole world here none of them runs
   told of a later tail. It then counts as one that lacks something
   (`Vector::came`), so nothing starts from it [V: `whoever_walks_has_every_place_they_come_to`,
   `nothing_is_forgotten_that_a_copy_still_steps_past`].
+- **The tail stays at the last settled frame** while the world goes by places (`Replica::states_as`): that all actions of a frame are
+  here says nothing of what others tell of it, which may still come or change until it has settled. The state one frame before counts,
+  since what is taken back begins there [V: `what_is_told_too_late_never_counts_as_got`].
+- **And at the frame from which on somebody who had been away is heard again,** until all are one again, but no more than ten minutes back (`heard_again_from`). Everybody settles without them
+  until then, and what they do goes in at once. An action of theirs may come long after its frame has settled, since they learn only by and by what concerns this player: 40 s in the small game, where ten seconds were kept and a player lost their world. From before the tail it
+  was lost, and this player went over to the others' world, with nothing wrong in theirs.
+- **What can't be stepped all the same** is lost, as a late entry is: the word doesn't count as got, this machine states nothing from
+  there on, and whoever joined starts anew (`Replica::lacks_from_before`). A word about a frame before this machine's world began,
+  or one that has settled, is no loss. A word about an edit that nobody here knows any more, since its frame is that old, doesn't
+  wait for it but is lost too [V: the same test]. What is told once more of a frame of which nothing heard is kept any more is passed
+  over: it is in the running hash already [V: `what_is_told_again_after_it_settled_counts_once`]. Should it be another word than
+  before, which takes a fault, the two hashes differ from then on and nothing settles, but nobody starts anew for it. Whoever is somewhere already goes over to the others' world (divergence.md 4.5q).
 - **After each physics step** every box that a moving body searched is looked up on the map. If that place is missing and
   nobody else is present there to tell of it (world-model.md 3.5b; `Here::around_but`), the body is open from this frame, and so is whatever it may have acted on
   (`PhysicsWorld::joined_to`), in this step and every later one. A look by something that nothing moves opens nothing.
@@ -1313,12 +1333,21 @@ looked, and where it lay if it was made, removed or moved by an action; what wen
 what its verdict read, what it did and in which cells; which cells one awake group had in common; and who was where.
 - **It begins where they were last heard,** though it shows only later that they are silent: the frames from there are stepped
   again then anyway (`go_on_without`), and that writes it down.
+  **Whoever has never said where they are doesn't count for that:** somebody who was let in and loads is nowhere and changed nothing. They say something now and then, and
+  each time they fell silent again all frames since they were let in were stepped again. With 2,000 things whoever had them came to nothing else, and the joiner never got an
+  answer (rows 252 and 255).
+  **Nor is anything stepped again from before what is still kept.** Whoever has just come in or come back is known to fit only up to where they last said so, and that may be long
+  before all that the others have settled since without counting them. What is theirs is open from the last settled frame on then, or, if they were silent already, from where it was
+  (`open_from`). It was stepped again from where they last fitted before, so it counted as lost, and this machine said and gave nothing any more [I: read from the frames in five
+  logs]. Whatever is lost now says why in the log: what changed, and what was still kept (`WhyLost`).
 - **It may name more than there was, never less.** Older frames are put together: one box for a thing over several frames, as
   long as that is no more than 2 m wider than the widest of them.
 - **The states since then are kept too,** with the newest from before it, at the first frame of every ten seconds, so that both
   sides have theirs of the same frames; past ten minutes further and further apart.
 - `noted` gives it as the sorting takes it. A script that may read
   anything counts as having searched everywhere, since it doesn't say what it read.
+- **It says from when on it names all there was** (`Noted::since`): not before a joining, whose notes go once nobody is apart any more, and not before
+  this machine came to have the world.
 
 **Working out** (`crate::replica::again`): the cells become a small world of their own beside the game, stepped with the actions of
 both sides. **It begins at the last state from before they parted,** also where the first cell comes in only later: who was where,
@@ -2024,6 +2053,8 @@ missing. `Replica::portion` says what became of it. divergence.md 4.5f says who 
   is the same as here, costs no step:** it is written into the maps of the states that are kept from its frame on. Only while something
   here is a guess is it stepped from its frame like any other, for the guess may have come from this very place.
 - **All cells of 32 km and more are always here** (`ALL_FROM`): there are few things of that size.
+  So none of them is ever on its way: if the others have one right after a return, it stays as it is here, a guess, and is asked for as any
+  other guess is (`put_worked`).
 - **Who had the whole world and keeps a part from now on** has a map that says so of each of the largest cubes; `Walks::drop_unkept` then
   lets go piece by piece.
 
@@ -2040,6 +2071,9 @@ what may differ ‖ the last action of every chain ‖ the common part ‖ what 
   would have. Nothing changes if one of them is another.
 - **The state is a base like an import's:** the entries from there on are stepped as ever, which costs next to nothing with nothing here.
   Cells come after that as for a player who walks (6.5).
+- **Or with the whole domain** (`CellAsk::ALL`, `Walks::give_all`): the same in front, then the places that are old in it (`World::old_places`) ‖ up to where its giver has heard
+  from each of the others ‖ the places that changed there lately ‖ everything that lies in a cell, as one arrival. What needs the giver's own world is looked at at once; packing it, which costs what there is, is a function for
+  whatever thread. The giver signs one hash over all of it. Whoever gets it has a map in which every place is here: right as of the start's frame, but for the old ones.
 - [I: not run yet.]
 
 ### 6.7 A world beside the live one (regions, step 4)
@@ -2076,6 +2110,15 @@ fetched. Whoever has it does that by themselves (`replica/wakes.rs`; pe-app's `w
   the place is woken anew. If the one who came turns out not to have, it goes out again.
 - **If the state of `p` is gone,** since a re-run beside the game stepped that frame, the place wakes at the next live frame. It is never given
   up, for it may be the last copy. Others who woke it as of `p` have it otherwise then, and the statements find that (divergence.md 4.5h).
+- **If everybody has left again** before its minute was begun, it stands on as it is, known as right since when it was, and comes in as an arrival too (`stand_on`). That happens when a re-run beside
+  the game steps both the frame at which somebody came and the one at which they left: the live line never saw them there. Left on its way, it would be so for good, and whoever asks for it would be told
+  "not yet" for good (case 4: a tower was gone for a player to the end of the game) [V, read in the consoles]. What came of the place while they were there isn't known here, so whoever woke it as of `p`
+  has the newer one. If a late action has changed what lay there, it stands on anew. Tests: `a_place_that_everybody_has_left_before_its_minute_stands_on`,
+  `a_place_that_stands_on_does_so_anew_when_it_was_another_one` [I: not run yet].
+  - **Not one that somebody else is to give,** though something fixed or a waiting body may lie in it. The two are told apart by the mark: whoever leaves a place that is on its way leaves none
+    (`World::leave_cells`, @chunks-reviewer), and what somebody whose part has ended only guesses of it brings none (`World::stand_since_the_end`, @world-model). Tests:
+    `a_place_that_is_fetched_stays_on_its_way_when_somebody_leaves_it`, `a_place_on_its_way_gets_no_mark` [I: not run yet].
+  - **Known gap** (@chunks-reviewer; for v0.4.0): if no state is kept any more in which it was here, it counts as of frame 0. Then anybody's copy wins, also one from before a return.
 - **What it costs:** where nobody moves, nothing. When somebody signs that they are elsewhere, a look at the cells of their range that
   hold anything; and for each that wakes, its minute, beside the game.
 - Tests: `a_place_that_is_here_wakes_by_itself`, `a_late_action_from_before_wakes_it_anew`, `if_nobody_came_after_all_it_stands_again`. [I: not
@@ -2134,7 +2177,8 @@ back in time, and the first view there marks what it corrected (below). The repl
 
   **A few objects are built again in every view though nothing says that they changed** (`KeptView::round`): four of the
   last view's and four of the world's, another four each time, so that all of them come round, in the released game too.
-  One that moves is built from its rows as well, and compared but for its place, velocities and flags.
+  One that moves is built from its rows as well, and compared but for its place, velocities and flags, its scale and the
+  two radii that go by it. The message names what was wrong, and about which object (`Replica::view_wrong`).
   No signature covers a view, so a change that was missed would otherwise stay on show. One that differs is right from
   that view on and counts in `ViewCounters::missed`, which pe-app reports: each is a bug. What left it wrong may have
   left others, so the next view builds every object. If one is found wrong again after that, every view of this replica
@@ -2142,6 +2186,28 @@ back in time, and the first view there marks what it corrected (below). The repl
   ([render.md](render.md) 8) count each for themselves. `compared` counts the objects compared: at 0 the check never ran.
   The cost of looking is the same in every
   world. At 60 views a second, 4,000 objects are round in at most 17 s.
+- **In a domain with a range a view has what is near its player** (regions; [`by_place.rs`](../../crates/pe-replica/src/by_place.rs)),
+  though this machine holds all of the domain. Before the player has a body, the place where members arrive counts. Without a range it has everything:
+  `FrameView::places` is `None` then, and nothing is done for it.
+  - **Near is what would be in their range if they stood still where they are:** large things from far away, small ones only
+    near by, however fast they go. What is in the view though nothing works it out here just stands there. It is this
+    machine's matter alone: none of it is in the state or told to anybody. `heads` go by it too.
+  - **What is in stays one row of cells longer than it takes to come in,** so nothing at the edge comes and goes. The player's
+    body, what their hands hold and all that hangs below are always in, however small.
+  - **What came or left with its place** is found at each publication by comparing two states: the world has it in both, and
+    one of the two views shows it. So a step that is stepped again tells nothing twice, and what somebody makes or deletes is
+    never among them.
+  - **What it costs** goes by what moved or was edited, and as the player gets to another cell, by the cells this puts in or out
+    that hold anything. Where more moves than half of what is near, all that is near is built anew. Never by what there is.
+  - **They come into the view and leave it in portions** ([`arriving.rs`](../../crates/pe-replica/src/arriving.rs),
+    `ReplicaConfig::view_portion`): 500 parts a step, or 200 that go, the nearest first. Until its turn the view has a thing
+    as it was, there or not, while the world has it as it is. Nothing within 16 m of an ordinary player waits, and for one of
+    another size it is as much more or less; nor does what is changed or moves. So a reader of the view, the API too, sees the
+    far things of a very full place some steps late. While the player has no body, the place where it was last counts. A thing
+    with a sound file hardly waits, since a view looks at every `Playback` anew: it comes a step later, whole. A roll-back marks
+    nothing `CORRECTED` that waits.
+  - **Beside it** the view says where the player stands, how many cells around them are in range, and the cell of each light's
+    and sound's thing. That list is shared with the last view unless one of them lies in another cell.
 - **`held_by`** names the holder, from the claims table: the member and the hand, or no hand for an agent's grab. The
   grab joint holds the place the object had in the hand when the joint was made (3.3).
 - **`changes`:** a `StepRecord` for each entry's outcome as this replica stepped it, complete at the final frame (S5
