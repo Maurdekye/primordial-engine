@@ -36,6 +36,31 @@ pub const ROOM_JUMP: f32 = 0.5;
 /// and below anything a course builds. The template folder parked 50 m down holds no player.
 pub const VOID_DEPTH: f64 = 30.0;
 
+/// The same for a player whose fall is a guess (`pe_world::open`), m: the floor may only be missing on this machine, so they fall on until
+/// their place is here and says whether there is one. If it doesn't come, their body goes from this machine's world after about ten
+/// seconds, at the 30 m/s that a walked player falls at most, and their own game brings them in anew. It isn't put back at the respawn
+/// point, also where that is here: a guess counts for nobody else, so for the others they would stand where the floor is, for good.
+pub const GUESS_DEPTH: f64 = 300.0;
+
+/// What takes a player who fell back, as the world has it before the move.
+pub(crate) struct Back<'a> {
+    /// The world's respawn point. Asked only for somebody who fell.
+    pub to: &'a dyn Fn() -> Option<Pos>,
+    /// The player bodies that are a guess here.
+    pub guesses: &'a [ObjectId],
+}
+
+impl Back<'_> {
+    /// Whether `body`, whose feet are at the height `y` over the origin, has fallen far enough, and where it goes then: without a place out
+    /// of this machine's world, if only part of the domain is here.
+    fn takes(&self, body: ObjectId, y: f64) -> Option<Option<Pos>> {
+        match self.guesses.contains(&body) {
+            true => (y < -GUESS_DEPTH).then_some(None),
+            false => (y < -VOID_DEPTH).then(self.to),
+        }
+    }
+}
+
 /// Put player `body` back at `feet` (relative to the domain's origin), at rest: the player is removed and added
 /// again, so its velocity, ground, coyote time and press buffer start over, as a new body's do. The hands follow
 /// their moved body as from any teleport (crate::hands). A physics-based player is moved instead, whole: with its hands
@@ -54,10 +79,11 @@ pub fn respawn(physics: &mut PhysicsWorld, body: ObjectId, feet: [f64; 3]) -> Re
 pub fn first_place(physics: &PhysicsWorld, ask: &ArrivalAsk, origin: Pos) -> Option<usize> {
     let at = |p: &Pos| (*p - origin).0;
     let from = at(&ask.from);
-    let passes: Vec<ObjectId> = ask.own.iter().chain(&ask.others).copied().collect();
+    let gone: Vec<ObjectId> = ask.own.iter().chain(&ask.small).copied().collect();
+    let passes: Vec<ObjectId> = gone.iter().chain(&ask.others).copied().collect();
     let is = |r: Result<Option<usize>, PhysicsError>| matches!(r, Ok(Some(_)));
     ask.places.iter().map(at).position(|p| {
-        is(physics.first_place(None, &[p], &ask.own, &PLAYER))
+        is(physics.first_place(None, &[p], &gone, &PLAYER))
             && is(physics.first_place(Some(from), &[p], &passes, &PLAYER))
     })
 }
@@ -116,7 +142,7 @@ pub(crate) struct Moved {
 }
 
 /// The frame's move of every player in `rows` (id order), after [`sync`]: each walked by the mover, or put back at
-/// `respawn()` when its feet fell more than [`VOID_DEPTH`] below the origin. `hands` and `claims` are the world model's
+/// the world's respawn point when its feet fell too far below the origin ([`Back`]). `hands` and `claims` are the world model's
 /// before the move. Returns the faults, the moved poses and each player's ground ([`Moved`]). The replica's step runs
 /// it, and track R's shadow group replay (crate::reach_probe) runs it on a scratch world from the rows the step
 /// recorded.
@@ -127,7 +153,7 @@ pub(crate) fn move_all(
     claims: &[ClaimRow],
     origin: Pos,
     dt: f32,
-    respawn_point: &dyn Fn() -> Option<Pos>,
+    back: &Back<'_>,
 ) -> Moved {
     let mut faults = 0u64;
     let mut poses = Vec::with_capacity(rows.len());
@@ -142,15 +168,13 @@ pub(crate) fn move_all(
         };
         grounds.push((row.body, physics.player_ground(row.body)));
         let back = match &moved {
-            Ok(pose) if pose.position[1] < -VOID_DEPTH => {
-                let at = respawn_point();
-                if at.is_none() {
-                    fell.push(row.body);
-                }
-                at
-            }
-            _ => None,
+            Ok(pose) => back.takes(row.body, pose.position[1]),
+            Err(_) => None,
         };
+        if back == Some(None) {
+            fell.push(row.body);
+        }
+        let back = back.flatten();
         if let Some(at) = back {
             match respawn(physics, row.body, (at - origin).0) {
                 Ok(()) => poses.push((row.body, at, [0.0, 0.0, 0.0, 1.0])),
@@ -343,6 +367,17 @@ mod tests {
         r.stick_yaw = 1 << 31; // the stick relative to a head turned half round: forward is now +X
         let m = input(&r, &PLAYER);
         assert!((m.walk[0] - PLAYER.max_walk).abs() < 1e-3, "{:?}", m.walk);
+    }
+
+    /// Whoever falls goes back 30 m down. If their fall is a guess they are gone 300 m down, and nobody puts them where the others don't
+    /// have them. Red with the guess put back too.
+    #[test]
+    fn a_fall_that_is_a_guess_goes_on() {
+        let (sure, guess) = (ObjectId::from_u128(1), ObjectId::from_u128(2));
+        let spot = Some(Pos::ORIGIN);
+        let back = Back { to: &|| spot, guesses: &[guess] };
+        assert_eq!([-29.0, -31.0, -299.0].map(|y| back.takes(sure, y)), [None, Some(spot), Some(spot)]);
+        assert_eq!([-29.0, -31.0, -299.0, -301.0].map(|y| back.takes(guess, y)), [None, None, None, Some(None)]);
     }
 
     /// A head that jumps 2 m in a frame (a recentre) takes no room step; a 0.3 m step still goes.

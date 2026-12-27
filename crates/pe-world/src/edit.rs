@@ -166,7 +166,8 @@ pub enum Op {
     /// Restores a deleted subtree from its tombstones, with the same ids (7.5).
     Undelete { id: ObjectId },
     /// Brings `id` back as it was, with these rows, by whom and when it was made, and takes it out first if it is here. The author's
-    /// [`crate::Input::Calls`] behind it takes it out everywhere else ([`crate::called`], 7.8c). Only an admin's; `parent` and `index` as [`Op::Create`]'s.
+    /// [`crate::Input::Calls`] behind it takes it out everywhere else ([`crate::called`], 7.8c). Only an admin's, and once all began anew ([`crate::stands`]) also that of whoever may change
+    /// what others made; `parent` and `index` as [`Op::Create`]'s.
     Bring { id: ObjectId, parent: Target, index: Option<Place>, creator: MemberKey, made: u32, rows: Vec<Row> },
     /// Registers a script version's components, its tag included, with the transaction's one `CommitScript` (7.9).
     /// `modes`: the component-wide per-player modes its schema declares (logic.md 7.4), beside the descriptions and
@@ -314,6 +315,33 @@ impl Op {
             | Op::BuildFailed { .. }
             | Op::SetCycleBreak { .. }
             | Op::RemoveScript { .. } => {}
+        }
+    }
+
+    /// Whether it changes the list of scripts and shaders, which everybody has whole, and nothing that lies in a place.
+    pub fn is_of_scripts(&self) -> bool {
+        match self {
+            Op::Register { .. }
+            | Op::CommitScript { .. }
+            | Op::CommitShader { .. }
+            | Op::AttestBuild { .. }
+            | Op::BuildFailed { .. }
+            | Op::SetCycleBreak { .. }
+            | Op::RemoveScript { .. } => true,
+            Op::Create { .. }
+            | Op::Copy { .. }
+            | Op::Reparent { .. }
+            | Op::Delete { .. }
+            | Op::SetRow { .. }
+            | Op::SetField { .. }
+            | Op::SetFieldIn { .. }
+            | Op::RemoveRow { .. }
+            | Op::SetFieldMode { .. }
+            | Op::SetLink { .. }
+            | Op::SetAsset { .. }
+            | Op::Undelete { .. }
+            | Op::RestoreFeed { .. }
+            | Op::Bring { .. } => false,
         }
     }
 
@@ -497,6 +525,13 @@ impl W {
 }
 
 impl Transaction {
+    /// Whether it changes the list of scripts and does, or asks for, anything of an object besides. Where nobody has all objects such an
+    /// edit is refused (world-model.md 7.9): whoever lacks one of them can judge none of it, and would miss the script.
+    pub fn mixes_scripts_and_objects(&self) -> bool {
+        self.ops.iter().any(Op::is_of_scripts)
+            && (!self.preconditions.is_empty() || !self.ops.iter().all(Op::is_of_scripts))
+    }
+
     /// The existing objects its ops may change or put something under ([`Op::changes`]).
     pub fn changes(&self) -> std::collections::BTreeSet<ObjectId> {
         let mut out = std::collections::BTreeSet::new();

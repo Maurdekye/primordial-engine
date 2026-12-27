@@ -68,6 +68,10 @@ pub struct StageActs {
     /// What guests had made as the stage began, and the limits (7.8a).
     pub guests: Arc<crate::guests::Guests>,
     pub guest_limits: crate::guests::Limits,
+    /// Where things lay as the stage began, if the limits go by cell.
+    pub cells: Option<crate::shapes::StageCells>,
+    /// What isn't here of the world. None: all of it is.
+    pub part: Option<crate::stage_part::StagePart>,
     /// In a world of parts, what the counts of this step need.
     pub counts: Option<crate::guests::StageCounts>,
     /// The scripts guests committed, each with the guest: such a script places nobody else.
@@ -87,7 +91,7 @@ fn fault<T>(why: impl Into<String>) -> Result<T, ActError> {
 impl StageActs {
     /// Copy `source` and its subtree as a new root at `at`, turned by `rot` (world-model.md 7.9). The new ids come from
     /// `next_id`, one per object in subtree order (the runner's per-spawner count, as for a create). Returns them, in
-    /// that order.
+    /// that order. `fits` says whether so many more shapes do ([`Self::shapes_fit`]).
     ///
     /// The copy carries the source whole: every row the edit `Copy` copies (other scripts' tags and components
     /// included; a link to another object of the source points at that one's copy, any other stays (3.2); not its per-player field-mode rows, which live outside the store, as for
@@ -108,6 +112,7 @@ impl StageActs {
         source: ObjectId,
         at: Pos,
         rot: [f32; 4],
+        fits: impl FnOnce(&SimStore, usize) -> bool,
         next_id: &mut dyn FnMut() -> ObjectId,
     ) -> Result<Vec<ObjectId>, ActError> {
         let len = rot.iter().map(|c| c * c).sum::<f32>().sqrt();
@@ -144,9 +149,8 @@ impl StageActs {
                 }
             }
         }
-        // In a part: fewer than there are, until the limit goes by cell.
         let shapes = subtree.iter().filter(|&&x| store.get_raw(ids::COLLIDER, x).is_some()).count();
-        if shapes > 0 && store.count(ids::COLLIDER).saturating_add(shapes) > self.shape_limit {
+        if shapes > 0 && !fits(store, shapes) {
             return refused("copy: past the world's shape limit");
         }
         let scale = store.world_transform(source).map_or([1.0; 3], |t| t.scale);
@@ -196,6 +200,14 @@ impl StageActs {
             }
         }
         Ok(new)
+    }
+
+    /// Whether the world, which is `store` now, takes `n` more shapes: all of it together, or a cell that had `there` as the
+    /// frame began, with what was made for it since. That is asked for only if all together are too many for one.
+    pub fn shapes_fit(&self, store: &SimStore, n: usize, there: impl FnOnce() -> Option<usize>) -> bool {
+        let fits = |had: usize| had.saturating_add(n) <= self.shape_limit;
+        // In a part: fewer than there are, unless the limit goes by cell. Then this only says that no cell here has too many.
+        fits(store.count(ids::COLLIDER)) || there().is_some_and(fits)
     }
 
     /// Whose the things are that a script makes for `object`, one its call ran on, in the store before the call: the call
@@ -378,7 +390,8 @@ mod tests {
     const UNIT: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
     fn copy(w: &mut World, a: &StageActs, source: u128) -> Result<Vec<ObjectId>, ActError> {
-        a.copy(&mut w.store, oid(source), pos(3.0, 2.0, 1.0), UNIT, &mut ids(100))
+        let fits = |s: &SimStore, n: usize| a.shapes_fit(s, n, || None);
+        a.copy(&mut w.store, oid(source), pos(3.0, 2.0, 1.0), UNIT, fits, &mut ids(100))
     }
 
     fn is_fault<T>(r: Result<T, ActError>) -> bool {
@@ -419,7 +432,8 @@ mod tests {
             for (spawner, new) in [(40, 200), (LIVE, 300)] {
                 let by = acts.giver(store, oid(spawner));
                 store.create(oid(new)).unwrap();
-                let copy = acts.copy(store, oid(BALL), pos(3.0, 2.0, 1.0), UNIT, &mut ids(new)).expect("copied");
+                let copy =
+                    acts.copy(store, oid(BALL), pos(3.0, 2.0, 1.0), UNIT, |_, _| true, &mut ids(new)).expect("copied");
                 for new in [vec![oid(new)], copy] {
                     acts.give(store, by, &new, &mut Guests::default());
                     all.extend(new.iter().map(|&x| (store.node(x).creator, store.node(x).made)));
@@ -551,9 +565,13 @@ mod tests {
         let mut w = world();
         let full = StageActs { shape_limit: w.store.count(ids::COLLIDER) + 1, ..acts() };
         assert!(is_refused(copy(&mut w, &full, BALL)), "two shapes over a room for one");
-        let bad = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), [0.0, 0.0, 0.0, 2.0], &mut ids(100));
+        // Where the limit goes by cell, what the cell has decides.
+        assert!(full.shapes_fit(&w.store, 2, || Some(full.shape_limit - 2)));
+        assert!(!full.shapes_fit(&w.store, 2, || Some(full.shape_limit - 1)));
+        let bad =
+            acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), [0.0, 0.0, 0.0, 2.0], |_, _| true, &mut ids(100));
         assert!(is_fault(bad), "not a unit quaternion");
-        let taken = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), UNIT, &mut ids(LIVE - 1));
+        let taken = acts().copy(&mut w.store, oid(BALL), pos(0.0, 0.0, 0.0), UNIT, |_, _| true, &mut ids(LIVE - 1));
         assert!(is_refused(taken), "an id already taken");
         assert!(!w.store.exists(oid(LIVE + 1)), "nothing made");
         let gone = crate::world::Tombstone {

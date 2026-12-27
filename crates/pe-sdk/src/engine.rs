@@ -20,6 +20,7 @@ macro_rules! engine_component {
         pub struct $name { $($(#[$fm])* $fv $f: $t),* }
 
         impl Component for $name {
+            fn __pe_made() {}
             fn decode_row(bytes: &[u8]) -> Option<Self> {
                 Some(Self {
                     $($f: crate::component::decode_field::<$t>(bytes, ::core::mem::offset_of!($name, $f))?,)*
@@ -77,6 +78,7 @@ engine_component! {
 struct File([u64; 5]);
 
 impl Field for File {
+    fn __pe_made() {}
     const KIND: FieldKind = FieldKind::U64;
     const COUNT: u32 = 5;
     fn decode(bytes: &[u8]) -> Option<Self> {
@@ -194,6 +196,7 @@ impl core::fmt::Debug for EngineOnly {
 }
 
 impl Field for EngineOnly {
+    fn __pe_made() {}
     const KIND: FieldKind = FieldKind::Hash;
     const COUNT: u32 = 1;
     fn decode(bytes: &[u8]) -> Option<Self> {

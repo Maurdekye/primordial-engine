@@ -1599,6 +1599,8 @@ impl Renderer {
         let timing = if timed { self.timer.as_mut().and_then(GpuTimer::begin) } else { None };
         let mut stats = FrameStats { views: views.len() as u32, ..Default::default() };
         let Some(first) = views.first() else { return stats };
+        // From the first picture of a world that this machine has only a part of.
+        self.settings.fades |= scene.edge.is_one;
         let samples = self.settings.msaa.max(1);
         self.take_loaded_meshes();
         self.take_simplified();
@@ -1685,6 +1687,7 @@ impl Renderer {
         let harvested = t0.elapsed();
         let timing = self.timer.as_mut().and_then(GpuTimer::begin);
         let mut stats = FrameStats { views: 2, ..Default::default() };
+        self.settings.fades |= scene.edge.is_one;
         let samples = self.settings.msaa.max(1);
         let format = target.color.format();
         let size = [target.color.width(), target.color.height()];

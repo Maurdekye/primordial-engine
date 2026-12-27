@@ -2,7 +2,7 @@
 //! they meet: which of them only one side did anything in, and which have to be worked out again (pe-diverge's `returned`).
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CellKey, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 
@@ -116,6 +116,13 @@ impl HowNew {
 /// What one side has noted since the two parted. Each list may name more than there was, never less; only [`Noted::guests`] is exact.
 #[derive(Clone, Debug, Default)]
 pub struct Noted {
+    /// From this frame on it names all there was. More may have been done before: from then there are no notes, since whoever gave these came only
+    /// then, put their world together with somebody else's, or missed nobody before. It counts for one player's notes, and not for what several gave ([`Noted::with`]).
+    /// [`Noted::NEVER`] if nothing was ever noted.
+    pub since: Frame,
+    /// Up to this frame, not with it: from there on whoever noted it knew nothing yet ([`crate::returning::Returns::reached`]). As [`Noted::since`], it
+    /// counts for one player's notes.
+    pub reaches: Frame,
     /// Where its players were present, by their signed presences.
     pub present: Vec<(CellKey, Span)>,
     /// Groups that lay in several cells: where time runs for one member, it does for all.
@@ -132,6 +139,8 @@ pub struct Noted {
     /// Every object it placed, brought to another cell or removed: the frame in which it did, and the cell it lay in from then
     /// on, by frame.
     pub lay: BTreeMap<ObjectId, Vec<(Frame, Option<CellKey>)>>,
+    /// Of those of them that were there already, the frame in which it did the first of that, and where the object had lain until then.
+    pub lay_first: BTreeMap<ObjectId, (Frame, CellKey)>,
     /// An object that something in this cell read or hung below, whether it was there or not.
     pub reads: Vec<(CellKey, ObjectId, Span)>,
     /// A box that a script in this cell searched, whether it found anything or not.
@@ -149,6 +158,8 @@ pub struct Noted {
     pub made: Vec<(CellKey, MemberKey, Span)>,
     /// Cells that it began without their real state since then, by what they began from.
     pub started: BTreeMap<CellKey, HowNew>,
+    /// Cells into which something came though the place itself was never here: what else lies there this side doesn't know.
+    pub lacks: BTreeSet<CellKey>,
     /// Of the cells the other side began so, how new what this one has is. That follows from the log, and isn't sent.
     pub real: BTreeMap<CellKey, HowNew>,
     /// Of every cell in which time may have run, or something happened: its hash now with that of all that happened in it. One that
@@ -157,4 +168,19 @@ pub struct Noted {
     /// What came and went of what guests made, in the whole domain: each frame's by maker and cube, each once. Everybody on a side has
     /// the same of it.
     pub guests: Vec<Made>,
+}
+
+impl Noted {
+    /// [`Noted::since`] of somebody who never missed anybody, and so wrote nothing down.
+    pub const NEVER: Frame = Frame(u64::MAX);
+
+    /// What [`Noted::now`] says of a cell in which nothing lies and nothing happened: the same for each such cell, on every machine.
+    pub fn nothing() -> Hash {
+        Hash::of("pe.noted.nothing.v1", &[])
+    }
+
+    /// Whether whoever noted this can give the place, and doesn't only know of something that went there: that alone is in [`Noted::now`] too.
+    pub fn gives(&self, cell: &CellKey) -> bool {
+        self.now.contains_key(cell) && !self.lacks.contains(cell)
+    }
 }

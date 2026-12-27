@@ -123,7 +123,7 @@ impl World {
             marked,
             gone,
             protected: protected.into_iter().collect(),
-            per_player: self.rekey_per_player(&types, &[], &[]).1,
+            per_player: self.rekey_per_player(&types, &[], &[], None).1,
             pins: self.pins_without(a, &types).1,
         })
     }
@@ -182,9 +182,9 @@ impl World {
     ) -> Result<Taken, pe_core::Error> {
         let types = self.types_of(a);
         // The tables first: they are judged on the rows as they were.
-        let (per_player, _) = self.rekey_per_player(&types, &[], &[]);
+        let (per_player, _) = self.rekey_per_player(&types, &[], &[], None);
         let (pins, _) = self.pins_without(a, &types);
-        let listed = self.relist_off(&types, &[]);
+        let listed = self.relist_off(&types, &[], None);
         let mut rows: Vec<_> = listed.iter().map(|&o| (o, ids::ACTIVE)).collect();
         for &c in &types {
             // In a part: each row by itself, and those of what is here are.

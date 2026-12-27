@@ -279,6 +279,32 @@ fn a_joint_or_a_push_makes_it_go_on() {
     assert_eq!(pw.went_on(), [[thing(3)]]);
 }
 
+/// (The count of a script after a return; @chunks-reviewer) What comes in asleep hasn't just come to rest, neither beside something that moves nor in a world with nothing in it. Red in the
+/// empty one with the stamp of its sleep left as it was put in: it was noted as stopped in that step, and its minute was cut short.
+#[test]
+fn what_comes_in_asleep_has_not_just_come_to_rest() {
+    let mut pw = floor();
+    pw.add_body(thing(0), &boxed(BodyKind::Dynamic, [0.0, 0.25, 0.0], [0.25; 3])).unwrap();
+    pw.add_body(thing(1), &boxed(BodyKind::Dynamic, [10.0, 900.0, 0.0], [0.25; 3])).unwrap();
+    let mut rested = Vec::new();
+    for _ in 0..120 {
+        pw.step(DT).unwrap();
+        rested.extend(pw.came_to_rest());
+    }
+    assert_eq!(rested, [[thing(0)]], "it rests by now, and the other one falls");
+    let state = save(&mut pw, None);
+    let (part, _) = grouped(&state).only(&[thing(0)]).unwrap();
+    for beside in [vec![thing(1)], vec![]] {
+        let mut other = world_of(&grouped(&state).only(&beside).unwrap().0, &pw);
+        other.put_in(&part).unwrap();
+        for n in 1..=3 {
+            other.step(DT).unwrap();
+            assert_eq!(other.came_to_rest(), Vec::<Vec<ObjectId>>::new(), "{n} steps on, beside {beside:?}");
+        }
+        assert_eq!(other.pose(thing(0)).unwrap(), pw.pose(thing(0)).unwrap(), "it stays asleep");
+    }
+}
+
 /// For whom time runs at frame `f`: a strip of the field that wanders to and fro.
 fn runs(pw: &PhysicsWorld, f: usize) -> BTreeSet<ObjectId> {
     let middle = 14.0 * f64::from(pe_core::dmath::sin_cos(f as f32 * 0.025).0);

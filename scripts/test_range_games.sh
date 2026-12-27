@@ -35,7 +35,7 @@ printf 'one_game\n' > "$d/two.txt"; expect no-reason 2 "isn't '<game>" two names
 printf 'one_game: a\none_game: b\n' > "$d/two.txt"; expect twice 2 'twice' two names
 printf '# nothing\n' > "$d/two.txt"; expect empty 2 'names no game' two names
 
-# main.rs as it is while regions are off, and once they are on.
+# main.rs as it was while regions were off, and as it is with them on.
 cat > "$d/off.rs" <<'RS'
 fn main() {
     let regions = std::env::var("PE_REGIONS").ok();
@@ -57,10 +57,10 @@ fn main() {
 fn regions_on(told: Option<&str>, range: Option<u32>) -> Regions {
 RS
 yml=.github/workflows/candidate.yml
-sed 's/^\( *part: \[.*\)\]$/\1, range]/' $yml > "$d/with.yml"
-expect off 0 'regions are off' rg regions "$d/off.rs" $yml
-expect on-without-the-group 1 "doesn't have 'range' among its parts" rg regions "$d/on.rs" $yml
-expect on-with-the-group 0 'requires the games' rg regions "$d/on.rs" "$d/with.yml"
+sed 's/^\( *part: \[.*\), range\]$/\1]/' $yml > "$d/without.yml"
+expect off 0 'regions are off' rg regions "$d/off.rs" "$d/without.yml"
+expect on-without-the-group 1 "doesn't have 'range' among its parts" rg regions "$d/on.rs" "$d/without.yml"
+expect on-with-the-group 0 'requires the games' rg regions "$d/on.rs" $yml
 sed 's/^        _ => {}$/        _ => pe_app::genesis::set_parts_only(),/' "$d/off.rs" > "$d/default-on.rs"
 expect on-by-default 1 "doesn't say clearly" rg regions "$d/default-on.rs" $yml
 sed 's/match regions/match told/' "$d/off.rs" > "$d/renamed.rs"
@@ -68,7 +68,7 @@ expect line-renamed 1 "doesn't say clearly" rg regions "$d/renamed.rs" $yml
 printf 'fn main() {}\n' > "$d/nothing.rs"
 expect nothing-there 1 "doesn't say clearly" rg regions "$d/nothing.rs" $yml
 cat "$d/off.rs" "$d/on.rs" > "$d/both.rs"
-expect both 1 "doesn't say clearly" rg regions "$d/both.rs" "$d/with.yml"
+expect both 1 "doesn't say clearly" rg regions "$d/both.rs" $yml
 expect no-file 2 'no file' rg regions "$d/missing.rs" $yml
 
 [ $bad = 0 ] && echo "test_range_games: PASS, $n cases"

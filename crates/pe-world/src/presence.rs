@@ -12,7 +12,7 @@ use pe_core::{EntryRef, Frame, Hash, MemberKey};
 use pe_seams::Reason;
 use pe_seams::cubes::is_cube;
 use pe_seams::presence::{Centres, Event, MOST_LINKS, Presences, Reach, read_cell, write_cell};
-use pe_seams::statement::{Asked, Ending, Ends, Parted};
+use pe_seams::statement::{Asked, Ending, Ends, Parted, Word, Words};
 
 use crate::agreed::{Agreed, Answer, Said};
 use crate::world::{World, perm};
@@ -37,6 +37,10 @@ pub struct Gone {
     pub reckons_with: Vec<(MemberKey, Frame)>,
     /// Of whom the author hears nothing, in order: nobody waits for what they have to say, once all who have said it name them.
     pub silent: Vec<MemberKey>,
+    /// How new what the author has of their places is, and of those of whoever was gone before.
+    pub word: Words,
+    /// It was said in this frame, once the end was known without the author, whom nobody heard: only [`Self::word`] of it counts. No author says that themselves.
+    pub late: Option<Frame>,
 }
 
 fn u64_of(b: &mut &[u8]) -> Option<u64> {
@@ -76,31 +80,43 @@ pub(crate) fn read_links(b: &mut &[u8]) -> Option<Vec<CellKey>> {
 pub struct Left {
     /// The frame at which they were taken out, or said that their part ends.
     pub at: Frame,
+    /// The frame at which they had come: there is no part of theirs before it, so none ends there.
+    pub came: Frame,
     /// The number of the last statement that belongs to it, by their own word; `None` for somebody who was taken out.
     pub until: Option<u64>,
     /// The frame from which on they are there again.
     pub on: Option<Frame>,
     /// All who have to have said what they know, and what counts of it is all that is kept. From then on nothing said of this end
     /// changes it, and neither does it who goes: others may have settled with it. It has the highest frame that anybody who spoke had
-    /// settled, also of those whose word doesn't count: the end is never below that.
+    /// settled, also of those whose word doesn't count, or the last one before [`Self::came`] if that is later: the end is never below that.
+    /// Of somebody who was gone before they had ever said where they are it is known at once, and is [`Self::at`]: no time ran because of them.
     pub known: Option<Frame>,
     /// Who has to say what they know of the end, in order: all who were members then and have been ever since. Whoever came
-    /// later never had anything of theirs.
+    /// later never had anything of theirs. Nobody, if they were never anywhere.
     pub others: Vec<MemberKey>,
+    /// The entry that took them out, or their own word that they give up. If it is that or their own leaving, and all others have it, their part goes as far as it ([`Ends::of_all`]).
+    pub by: Option<EntryRef>,
 }
 
 /// How many seconds an end is kept at least, once it is known.
-const KEPT: u64 = 600;
+pub const KEPT: u64 = pe_seams::statement::ENDS_KEPT;
 /// How many seconds after an end began it is known at the earliest without the word of somebody whom the others call silent. Since what
 /// is known stays, whoever speaks first could else decide it alone, by calling all others silent.
 const WAITED: u64 = 5;
+/// How many seconds after an end began those who have to say something of it are waited for to name the same last statement and entry. What one of them has and the others lack is
+/// on its way until then; if it isn't there by now, nobody may have it any more, and nothing would ever settle again.
+const ALIKE_WITHIN: u64 = 15;
+/// How many seconds after an end began it is known by the word of those who have spoken, whoever else hasn't. Somebody may have nothing to say for as long as they are there: whoever has only just come and
+/// begins anew has no world to compare with, and gets none before the end is known (case 45, @chunks-reviewer).
+const ANYBODY_WITHIN: u64 = 60;
 /// How many seconds after going on somebody may let go of their part again: so nobody fills the table with ends.
 const APART: u64 = 10;
 
 impl Gone {
-    /// The entry that says `p` of the end of `who` that `began` then ([`World::left`]).
+    /// The entry that says `p` of the end of `who` that `began` then ([`World::left`]). Of more places than go into one, and that is tens of
+    /// thousands, the oldest are left out: whoever has something newer there keeps it, and nobody else hears of it.
     pub fn of(who: MemberKey, began: Frame, p: &Parted) -> Gone {
-        Gone {
+        let mut gone = Gone {
             who,
             began,
             fits: p.fits,
@@ -109,7 +125,23 @@ impl Gone {
             last: p.act,
             reckons_with: p.reckons_with.iter().map(|(m, f)| (*m, *f)).filter(|(m, _)| *m != who).collect(),
             silent: p.silent.iter().copied().collect(),
+            word: p.word.clone(),
+            late: None,
+        };
+        let bytes = |g: &Gone| {
+            let mut out = Vec::new();
+            g.encode(&mut out);
+            out.len()
+        };
+        while bytes(&gone) > pe_seams::MAX_PAYLOAD - 4096 {
+            let all = std::iter::once(&mut gone.word.of).chain(gone.word.older.iter_mut().map(|(.., w)| w));
+            let Some(most) = all.max_by_key(|w| w.places.len()).filter(|w| !w.places.is_empty()) else { break };
+            let mut frames: Vec<Frame> = most.places.iter().map(|(_, f)| *f).collect();
+            frames.sort_unstable();
+            let from = frames[frames.len() / 4];
+            most.places.retain(|(_, f)| *f > from);
         }
+        gone
     }
 
     /// What the rule for ends goes by.
@@ -121,11 +153,15 @@ impl Gone {
             act: self.last,
             reckons_with: self.reckons_with.iter().copied().collect(),
             silent: self.silent.iter().copied().collect(),
+            word: self.word.clone(),
         }
     }
 
     /// `who 32 ‖ began u64 ‖ fits u64 ‖ statement u64 ‖ settled u64 ‖ last frame u64 ‖ its seq u64 ‖ its id 32 ‖ how many u8 ‖ those it reckons with,
-    /// 32 ‖ u64 each, in order`.
+    /// 32 ‖ u64 each, in order ‖ how many u8 ‖ the silent, 32 each ‖ what the author has of their places ‖ how many u16 ‖ the same of
+    /// whoever was gone before, 32 ‖ the frame at which that end began u64 ‖ what the author has of theirs, in order`. Each of those is `up to where all of it is in u64 ‖ since when
+    /// the author holds the domain u64 ‖ how many u32 ‖ the places it has as of later, a cell and how many frames later u32 each, in order`. At last `the frame in which it was said
+    /// too late u64`, 0 if it wasn't.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         out.extend(self.who.0);
         out.extend(self.began.0.to_le_bytes());
@@ -143,6 +179,14 @@ impl Gone {
             out.extend(began.0.to_le_bytes());
         }
         write_members(out, &self.silent);
+        write_word(out, &self.word.of);
+        out.extend((self.word.older.len().min(MOST_OLDER) as u16).to_le_bytes());
+        for (who, began, word) in self.word.older.iter().take(MOST_OLDER) {
+            out.extend(who.0);
+            out.extend(began.0.to_le_bytes());
+            write_word(out, word);
+        }
+        out.extend(self.late.unwrap_or_default().0.to_le_bytes());
     }
 
     pub(crate) fn decode(b: &mut &[u8]) -> Option<Gone> {
@@ -159,8 +203,53 @@ impl Gone {
             return None;
         }
         let silent = read_members(b)?;
-        Some(Gone { who, began, fits, statement, settled, last, reckons_with, silent })
+        let of = read_word(b)?;
+        let (n, rest) = b.split_first_chunk::<2>()?;
+        *b = rest;
+        let mut older: Vec<(MemberKey, Frame, Word)> = Vec::new();
+        for _ in 0..u16::from_le_bytes(*n) {
+            let (m, at) = one(b)?;
+            if (m, at) == (who, began) || older.last().is_some_and(|(o, f, _)| (*o, *f) >= (m, at)) {
+                return None;
+            }
+            older.push((m, at, read_word(b)?));
+        }
+        let late = Some(Frame(u64_of(b)?)).filter(|f| f.0 > 0);
+        let word = Words { of, older };
+        Some(Gone { who, began, fits, statement, settled, last, reckons_with, silent, word, late })
     }
+}
+
+/// Of how many ends before it the word on one says something: more than ever begin in the time that one is kept.
+const MOST_OLDER: usize = u16::MAX as usize;
+
+fn write_word(out: &mut Vec<u8>, w: &Word) {
+    out.extend(w.all.0.to_le_bytes());
+    out.extend(w.from.0.to_le_bytes());
+    out.extend((w.places.len() as u32).to_le_bytes());
+    for (c, f) in &w.places {
+        write_cell(out, c);
+        out.extend(u32::try_from(f.0 - w.all.0).unwrap_or(u32::MAX).to_le_bytes());
+    }
+}
+
+fn read_word(b: &mut &[u8]) -> Option<Word> {
+    let four = |b: &mut &[u8]| {
+        let (v, rest) = b.split_first_chunk::<4>()?;
+        *b = rest;
+        Some(u32::from_le_bytes(*v))
+    };
+    let (all, from) = (Frame(u64_of(b)?), Frame(u64_of(b)?));
+    let mut places: Vec<(CellKey, Frame)> = Vec::new();
+    for _ in 0..four(b)? {
+        let cell = read_cell(b)?;
+        let later = u64::from(four(b)?);
+        if later == 0 || places.last().is_some_and(|(c, _)| *c >= cell) {
+            return None;
+        }
+        places.push((cell, Frame(all.0.checked_add(later)?)));
+    }
+    Some(Word { all, places, from })
 }
 
 /// A copy of a cell, by its hash, as it was at a step of the domain ([`World::steps`]): it may be from a session before this one.
@@ -524,6 +613,8 @@ pub struct Present {
     started: Arc<BTreeMap<When, (MemberKey, Start)>>,
     /// The cells whose real state turned up after that.
     real: Arc<BTreeMap<CellKey, Real>>,
+    /// Who says that nothing settles, and from where all began anew.
+    pub(crate) standing: crate::stands::Standing,
     /// What [`Self::ends`] was last.
     ends: Memo,
 }
@@ -591,10 +682,13 @@ impl Present {
         Arc::make_mut(&mut self.gone).retain(|(w, _), _| *w != which);
     }
 
-    /// `who`, who was there, is taken out at `frame`, with `others` left.
-    pub(crate) fn leave(&mut self, who: MemberKey, frame: Frame, hz: u32, others: Vec<MemberKey>) {
+    /// `who`, who was there since they `came`, is taken out at `frame`, with `others` left.
+    pub(crate) fn leave(&mut self, who: MemberKey, came: Frame, frame: Frame, hz: u32, others: Vec<MemberKey>) {
         let there = self.at.known(&who);
+        // Where time runs everywhere nobody says where they are, and no end is kept. By the setting, and not by whether somebody is somewhere just now: the only one who was may have gone while others still load.
+        let in_parts = self.at.reach() != Reach::Everything;
         self.at.leave(&who);
+        self.standing.drop_word_of(&who);
         if self.left.values().any(|l| l.others.contains(&who)) {
             Arc::make_mut(&mut self.left).values_mut().for_each(|l| l.others.retain(|m| *m != who));
             // Nobody waits for one who is alone: whoever let go of their part and has nobody left who could say how far it fits has it
@@ -607,6 +701,13 @@ impl Present {
         }
         self.forget_old(frame, hz);
         if !there {
+            // They were gone while the world still loaded for them, say. Without an end the others would wait for a statement of theirs (batch 1335). If they were here before and hadn't got to go on again,
+            // that end still holds, and another one beside it would never be over.
+            if in_parts && self.newest(&who).is_none_or(|(_, l)| l.on.is_some()) {
+                let known = Some(frame);
+                let nowhere = Left { at: frame, came, until: None, on: None, known, others: Vec::new(), by: None };
+                Arc::make_mut(&mut self.left).insert((who, frame), nowhere);
+            }
             return;
         }
         // Whoever let go of their part and never went on had an end already, if everybody has spoken; else this is it.
@@ -617,7 +718,54 @@ impl Present {
             self.remove_end(which);
         }
         Arc::make_mut(&mut self.left)
-            .insert((who, frame), Left { at: frame, until: None, on: None, known: None, others });
+            .insert((who, frame), Left { at: frame, came, until: None, on: None, known: None, others, by: None });
+    }
+
+    /// `entry` is what took `who` out at `frame`.
+    pub(crate) fn taken_out_by(&mut self, who: MemberKey, frame: Frame, entry: EntryRef) {
+        if self.left.get(&(who, frame)).is_some_and(|l| l.until.is_none()) {
+            Arc::make_mut(&mut self.left).entry((who, frame)).and_modify(|l| l.by = Some(entry));
+        }
+    }
+
+    /// `entry` is `who`'s word of `frame` that they give up.
+    pub(crate) fn let_go_by(&mut self, who: MemberKey, frame: Frame, entry: EntryRef) {
+        if self.left.get(&(who, frame)).is_some_and(|l| l.until.is_some()) {
+            Arc::make_mut(&mut self.left).entry((who, frame)).and_modify(|l| l.by = Some(entry));
+        }
+    }
+
+    /// `who`'s game hung as all began anew at `at`: their part ends there, by the word of `by`, and once it answers they go on with that of the others.
+    pub(crate) fn ends_at(
+        &mut self,
+        who: MemberKey,
+        came: Frame,
+        at: Frame,
+        by: MemberKey,
+        last: crate::stands::LastAct,
+    ) {
+        // They had let go of it already.
+        if self.newest(&who).is_some_and(|(_, l)| l.until.is_some() && l.on.is_none()) {
+            return;
+        }
+        let which = (who, at);
+        let gone = Gone {
+            who,
+            began: at,
+            fits: at,
+            statement: u64::MAX,
+            settled: at,
+            last,
+            reckons_with: Vec::new(),
+            silent: Vec::new(),
+            word: Words::default(),
+            late: None,
+        };
+        Arc::make_mut(&mut self.left).insert(
+            which,
+            Left { at, came, until: Some(u64::MAX), on: None, known: Some(at), others: Vec::new(), by: None },
+        );
+        Arc::make_mut(&mut self.gone).insert((which, by), gone);
     }
 
     /// What was said of this end that counts, once that is enough for it to be known. That is what names the last statement that
@@ -627,7 +775,12 @@ impl Present {
     /// Everybody who has to must have said that, but for whoever is silent: of whom everybody else who spoke hears nothing, whichever
     /// statement they name. No single one decides that, as long as another still hears them. And what somebody names who is silent
     /// holds nobody up: they alone have it. By whom it was said, and whether that is all who have to.
-    fn said_of(&self, which: Which) -> Option<(Vec<MemberKey>, bool)> {
+    ///
+    /// `late`: they have had the time to name the same ([`ALIKE_WITHIN`]). Then what each of those who are still there and aren't silent said counts, whatever they name. The end is where the lowest of
+    /// them fits, for beyond it somebody has something of theirs that others can't get. Nor is it waited any longer then for whoever has let go of their own part and hasn't gone on yet: they may have no
+    /// world any more to compare theirs with, and as long as an end isn't known nobody gives them another one (case 45: neither ever came). `last`: it isn't waited for anybody any longer
+    /// ([`ANYBODY_WITHIN`]), as long as one of them has spoken.
+    fn said_of(&self, which: Which, late: bool, last: bool) -> Option<(Vec<MemberKey>, bool)> {
         let left = self.left.get(&which)?;
         let all: Vec<(&MemberKey, &Gone)> = self.gone.range(all_on(which)).map(|((_, by), g)| (by, g)).collect();
         let known = |g: &Gone| (g.statement, left.until.is_none().then_some(g.last));
@@ -644,42 +797,91 @@ impl Present {
         let heard = spoke.iter().filter(|(by, _)| !silent(by)).map(|(_, g)| known(g)).max();
         // Where nobody hears anybody, none of them is the one that is silent.
         let newest = heard.or_else(|| spoke.iter().map(|(_, g)| known(g)).max())?;
-        let said: Vec<MemberKey> = all.iter().filter(|(_, g)| known(g) == newest).map(|(by, _)| **by).collect();
-        let done = left.others.iter().all(|m| said.contains(m) || silent(m));
+        let counts =
+            |(by, g): &&(&MemberKey, &Gone)| known(g) == newest || late && left.others.contains(by) && !silent(by);
+        let said: Vec<MemberKey> = all.iter().filter(counts).map(|(by, _)| **by).collect();
+        let let_go = |m: &MemberKey| self.newest(m).is_some_and(|(_, l)| l.until.is_some() && l.on.is_none());
+        let done = left.others.iter().all(|m| said.contains(m) || silent(m) || late && let_go(m) || last);
         let all = left.others.iter().all(|m| said.contains(m));
         done.then_some((said, all))
     }
 
     /// After somebody has spoken, or has gone who had to, and at each frame's end: what is known by then is written down, and whatever
     /// was said and doesn't count goes.
-    fn write_known(&mut self, frame: Frame, hz: u32) {
+    ///
+    /// Nobody compares anything from before the frame from which all began anew, so no end is lower than the one before that. Until it has come nobody can say so, and it waits.
+    pub(crate) fn write_known(&mut self, frame: Frame, hz: u32) {
+        let anew = self.standing.newest().map(|a| a.from);
+        if anew.is_some_and(|f| frame < f) {
+            return;
+        }
+        let begins = Frame(anew.map_or(0, |f| f.0.saturating_sub(1)));
         let open: Vec<Which> = self.left.iter().filter(|(_, l)| l.known.is_none()).map(|(w, _)| *w).collect();
         for which in open {
-            let Some((said, all)) = self.said_of(which) else { continue };
+            let after = |s: u64| frame.0 >= which.1.0 + s * u64::from(hz);
+            let (late, last) = (after(ALIKE_WITHIN), after(ANYBODY_WITHIN));
+            let said = self.said_of(which, false, false).or_else(|| self.said_of(which, true, last).filter(|_| late));
+            let Some((said, all)) = said else { continue };
             if !all && frame.0 < which.1.0 + WAITED * u64::from(hz) {
                 continue;
             }
             let settled = self.gone.range(all_on(which)).map(|(_, g)| g.settled).max();
-            Arc::make_mut(&mut self.left).get_mut(&which).expect("it is one of them").known = settled;
+            let l = Arc::make_mut(&mut self.left).get_mut(&which).expect("it is one of them");
+            // If nothing has settled since long before they came, all that was stepped before that stays as it is: they had no part in it.
+            l.known = settled.map(|f| f.max(Frame(l.came.0.saturating_sub(1))).max(begins));
             Arc::make_mut(&mut self.gone).retain(|(w, by), _| *w != which || said.contains(by));
         }
     }
 
-    /// The ends that are known, and from when on one isn't.
-    fn ends(&self) -> Ends {
-        if self.left.is_empty() {
-            return Ends::default();
+    /// What each of those who are still there has of the places of this one, and with which end that was said last. What somebody said who is gone by now themselves counts until
+    /// their own end is known: with that, all others say anew what they have.
+    fn words_of(&self, which: Which) -> (Vec<(MemberKey, Word)>, Frame) {
+        let is_out = |l: &Left| l.until.is_none() && l.known.is_some();
+        let stays = |by: &MemberKey, said: Frame| {
+            !self.left.range((*by, said)..=(*by, Frame(u64::MAX))).any(|(_, l)| is_out(l))
+        };
+        let mut words: Vec<(MemberKey, Word)> = Vec::new();
+        let mut at = which.1;
+        for ((_, by), g) in self.gone.range(all_on(which)) {
+            let said = g.late.unwrap_or(which.1);
+            at = at.max(said);
+            if stays(by, said) {
+                words.push((*by, g.word.of.clone()));
+            }
         }
-        self.ends.get(&self.left, &self.gone, || {
+        for (((who, began), by), g) in self.gone.iter() {
+            let since = g.word.older.iter().filter(|(m, f, _)| (*m, *f) == which && *began > which.1);
+            for (.., word) in since.filter(|_| self.left.get(&(*who, *began)).is_some_and(is_out)) {
+                at = at.max(*began);
+                if stays(by, *began) {
+                    words.push((*by, word.clone()));
+                }
+            }
+        }
+        (words, at)
+    }
+
+    /// The ends that are known, and from when on one isn't.
+    fn ends(&self, hz: u32) -> Ends {
+        let settling = |ends: Ends| ends.with_anew(self.standing.from().collect(), self.standing.holds(hz).collect());
+        if self.left.is_empty() {
+            return settling(Ends::default());
+        }
+        settling(self.ends.get(&self.left, &self.gone, || {
             let of = |(which, l): (&Which, &Left)| {
-                let said = self.gone.range(all_on(*which)).map(|(_, g)| g.parted()).collect();
-                Ending { who: which.0, begun: which.1, again: l.on, said, settled: l.known.unwrap_or_default() }
+                let in_time = self.gone.range(all_on(*which)).filter(|(_, g)| g.late.is_none());
+                let said = in_time.map(|(_, g)| g.parted()).collect();
+                let settled = l.known.unwrap_or_default();
+                let (words, words_at) = self.words_of(*which);
+                let gone = l.until.is_none();
+                let by = l.by;
+                Ending { who: which.0, begun: which.1, again: l.on, said, words, words_at, gone, settled, by }
             };
             // Of somebody who was taken out, back or not, and of whom somebody has to speak.
             let open = |(_, l): &(&Which, &Left)| l.known.is_none() && l.until.is_none() && !l.others.is_empty();
             let open = self.left.iter().filter(open).map(|(_, l)| l.at).min();
             Ends::of_all(self.left.iter().filter(|(_, l)| l.known.is_some()).map(of)).with_open(open)
-        })
+        }))
     }
 
     /// Of what these said to have begun, the oldest goes past [`MOST_ROWS`].
@@ -738,7 +940,12 @@ impl Present {
             let rests = |(who, began): &Which| {
                 self.gone.iter().any(|((of, _), g)| {
                     let reckons = of.0 == *who || g.reckons_with.iter().any(|(m, newest)| m == who && newest >= began);
-                    !old.contains(of) && !reckons
+                    // What counts of an older one that stays was said with this one.
+                    let stays = |(m, f, _): &(MemberKey, Frame, Word)| {
+                        !old.contains(&(*m, *f)) && self.left.contains_key(&(*m, *f))
+                    };
+                    let says_more = *of == (*who, *began) && g.word.older.iter().any(stays);
+                    g.late.is_none() && !old.contains(of) && !reckons || says_more
                 })
             };
             let Some(which) = old.iter().copied().find(rests) else { break };
@@ -751,8 +958,8 @@ impl Present {
     }
 
     /// The presence table's rows (6.6): the setting and everybody's ranges ([`Presences::entries`]); under the key of whose end it
-    /// is and the frame at which it began, big-endian, `flags u8`, 1 with the last statement's number, 2 if they went on and 4 once it
-    /// is known, `that number u64`, `the frame from which on u64` and `what was settled u64` if so, and `how many u8 ‖ the others, 32 each`; and under the same with the
+    /// is and the frame at which it began, big-endian, `flags u8`, 1 with the last statement's number, 2 if they went on, 4 once it
+    /// is known, 8 with the frame at which they had come, unless that is 0, and 16 with the entry that took them out, `that number u64`, `the frame from which on u64`, `what was settled u64`, `when they came u64` and `that entry 32` if so, and `how many u8 ‖ the others, 32 each`; and under the same with the
     /// key of who says so, what they say.
     pub(crate) fn entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         let key = |(who, began): &Which| [&who.0[..], &began.0.to_be_bytes()].concat();
@@ -762,19 +969,21 @@ impl Present {
             ([key(which), by.0.to_vec()].concat(), v)
         };
         let left = |(which, l): (&Which, &Left)| {
-            let flags = [l.until.is_some(), l.on.is_some(), l.known.is_some()];
-            let mut v = vec![(0..3).map(|i| u8::from(flags[i]) << i).sum()];
+            let came = Some(l.came).filter(|f| *f > Frame(0));
+            let flags = [l.until.is_some(), l.on.is_some(), l.known.is_some(), came.is_some(), l.by.is_some()];
+            let mut v = vec![(0..5).map(|i| u8::from(flags[i]) << i).sum()];
             v.extend(
                 l.until
                     .into_iter()
-                    .chain([l.on, l.known].into_iter().flatten().map(|f| f.0))
+                    .chain([l.on, l.known, came].into_iter().flatten().map(|f| f.0))
                     .flat_map(u64::to_le_bytes),
             );
+            v.extend(l.by.iter().flat_map(|by| by.0.0));
             write_members(&mut v, &l.others);
             (key(which), v)
         };
         let ends = self.left.iter().map(left).chain(self.gone.iter().map(gone));
-        self.at.entries().into_iter().chain(ends).collect()
+        self.at.entries().into_iter().chain(ends).chain(self.standing.entries()).collect()
     }
 
     /// Takes the table from its rows; `None` for any that [`Self::entries`] wouldn't write.
@@ -785,17 +994,23 @@ impl Present {
             *k = rest;
             Some((who, Frame(u64::from_be_bytes(*began))))
         };
-        let (of_two, rest): (Vec<_>, Vec<_>) = rows.iter().copied().partition(|(k, _)| k.len() == 72);
+        let (of_settling, rows): (Vec<_>, Vec<_>) =
+            rows.iter().copied().partition(|(k, _)| crate::stands::Standing::is_row(k));
+        let (of_two, rest): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(k, _)| k.len() == 72);
         let (of_left, ranges): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(k, _)| k.len() == 40);
         let mut left = BTreeMap::new();
         for (mut k, mut v) in of_left {
             let which = which(&mut k)?;
-            let flags = byte_of(&mut v).filter(|f| *f < 8)?;
+            let flags = byte_of(&mut v).filter(|f| *f < 32)?;
             let until = if flags & 1 != 0 { Some(u64_of(&mut v)?) } else { None };
             let on = if flags & 2 != 0 { Some(Frame(u64_of(&mut v)?)) } else { None };
             let known = if flags & 4 != 0 { Some(Frame(u64_of(&mut v)?)) } else { None };
+            // Only what is written, or two rows would say the same.
+            let came = if flags & 8 != 0 { Some(u64_of(&mut v)?).filter(|f| *f > 0).map(Frame)? } else { Frame(0) };
+            let by = if flags & 16 != 0 { Some(key_of(&mut v)?) } else { None };
+            let by = by.map(|h| EntryRef(Hash(h)));
             let others = read_members(&mut v).filter(|all| v.is_empty() && !all.contains(&which.0))?;
-            if left.insert(which, Left { at: which.1, until, on, known, others }).is_some() {
+            if left.insert(which, Left { at: which.1, came, until, on, known, others, by }).is_some() {
                 return None;
             }
         }
@@ -808,13 +1023,16 @@ impl Present {
                 return None;
             }
         }
+        let standing = crate::stands::Standing::from_entries(&of_settling)?;
         self.at = Presences::from_entries(&ranges)?;
+        self.standing = standing;
         (self.gone, self.left) = (Arc::new(gone), Arc::new(left));
         Some(())
     }
 
     pub(crate) fn clear(&mut self) {
         (self.at, self.gone, self.left) = (Presences::default(), Arc::default(), Arc::default());
+        self.standing = Default::default();
     }
 
     /// The rows of the table of cells without their real state: `frame u64 ‖ entry u32 ‖ place u32`, big-endian; who said so, 32, and
@@ -905,10 +1123,23 @@ impl Present {
             last,
             reckons_with,
             silent,
+            word: Words { of: Word::new(Frame(1), [(far, Frame(2))]), older: Vec::new() },
+            late: None,
         };
         Arc::make_mut(&mut p.gone).insert((which, a), gone);
-        Arc::make_mut(&mut p.left)
-            .insert(which, Left { at: which.1, until: Some(4), on: None, known: Some(Frame(1)), others: vec![a] });
+        Arc::make_mut(&mut p.left).insert(
+            which,
+            Left {
+                at: which.1,
+                came: Frame(3),
+                until: Some(4),
+                on: None,
+                known: Some(Frame(1)),
+                others: vec![a],
+                by: None,
+            },
+        );
+        p.standing = crate::stands::Standing::sample(a, b);
         let lowest = CellKey { level: pe_seams::presence::ORDINARY, c: [5, 0, -2] };
         Arc::make_mut(&mut p.started).insert((Frame(3), 0, 0), (b, Start::Empty { lowest, size: [2, 3, 1] }));
         let copy = Copied { hash: Hash([5; 32]), step: 1 };
@@ -1068,28 +1299,62 @@ impl World {
         self.present.newest(who).map(|(_, l)| l)
     }
 
+    /// Everybody who was taken out, back or not, with the frame at which that end began and the last one that they have part in, if that is known.
+    pub fn taken_out(&self) -> Vec<(MemberKey, Frame, Option<Frame>)> {
+        let ends = self.ends();
+        let out = self.present.left.iter().filter(|(_, l)| l.until.is_none());
+        out.map(|((m, began), _)| (*m, *began, ends.end(m, *began))).collect()
+    }
+
+    /// Whether what somebody who was taken out had comes too late here: `me` has nothing to say of how they ended, or everybody has said it. They may be back
+    /// since, and what they have as of later than that counts.
+    pub fn is_too_late(&self, me: &MemberKey, from: &MemberKey, at: Frame, has_said: impl Fn(Frame) -> bool) -> bool {
+        self.left(from).is_some_and(|l| {
+            let over = l.until.is_none() && l.on.is_none_or(|on| at < on);
+            over && (l.known.is_some() || !l.others.contains(me) || has_said(l.at))
+        })
+    }
+
     /// What each of the others says of that one.
     pub fn gone(&self, who: &MemberKey) -> impl Iterator<Item = (MemberKey, Gone)> {
         let which = self.present.newest(who).map(|(which, _)| which);
         which.into_iter().flat_map(move |w| self.present.gone.range(all_on(w)).map(|((_, by), g)| (*by, g.clone())))
     }
 
-    /// The ends of which `me` has to say what it knows, each with what it has said. Of one that is known nobody has to say more.
+    /// The ends of which `me` has to say what it knows, each with what it has said. Of one that is known nobody has to say more, but for how much they have of the places of
+    /// whoever was taken out: who hadn't been heard when the others said it does that afterwards ([`Asked::late`]).
     pub fn asked_of(&self, me: &MemberKey) -> Vec<Asked> {
         let of = |(which, l): (&Which, &Left)| Asked {
             who: which.0,
             begun: which.1,
             until: l.until,
+            by: l.by.filter(|_| l.until.is_some()),
             said: self.present.gone.get(&(*which, *me)).map(Gone::parted),
             named: self.present.gone.range(all_on(*which)).map(|((_, by), g)| (*by, g.statement)).collect(),
+            late: l.known.is_some(),
         };
-        self.present.left.iter().filter(|(_, l)| l.known.is_none() && l.others.contains(me)).map(of).collect()
+        let is_late = |which: &Which, l: &Left| {
+            l.until.is_none() && l.on.is_none() && !self.present.gone.contains_key(&(*which, *me))
+        };
+        let asks = |(which, l): &(&Which, &Left)| l.others.contains(me) && (l.known.is_none() || is_late(which, l));
+        self.present.left.iter().filter(asks).map(of).collect()
+    }
+
+    /// Whether `who` has let go of their own part to go on with that of the others, and hasn't yet: they may come with what they had.
+    pub(crate) fn may_come_back(&self, who: &MemberKey) -> bool {
+        self.present.newest(who).is_some_and(|(_, l)| l.until.is_some() && l.on.is_none())
     }
 
     /// Of every end of which all who have to have said what they know ([`Self::left`]), the last frame at which time runs because
     /// of them, and from where on again. It follows from this state's rows alone, so it is the same for everybody.
     pub fn ends(&self) -> Ends {
-        self.present.ends()
+        self.present.ends(self.rate.hz())
+    }
+
+    /// Whether an end isn't known yet, of somebody who was taken out or who let go of their own part: once it is, whatever was stepped since anybody
+    /// had settled last may be another.
+    pub fn waits_for_an_end(&self) -> bool {
+        self.present.left.values().any(|l| l.known.is_none() && !l.others.is_empty())
     }
 
     /// From here on no time runs because of `who`, who is gone. It isn't the work of one entry: which frame that is follows
@@ -1164,12 +1429,20 @@ impl World {
             _ => {}
         }
         let which = (author, frame);
+        let came = self.came(&author);
         Arc::make_mut(&mut self.present.left)
-            .insert(which, Left { at: frame, until: Some(until), on: None, known: None, others });
+            .insert(which, Left { at: frame, came, until: Some(until), on: None, known: None, others, by: None });
         Arc::make_mut(&mut self.present.gone).extend(said.into_iter().map(|(by, g)| ((which, by), g)));
+        // From here on they have none, so their word on it counts for nothing.
+        self.present.standing.drop_word_of(&author);
         // Somebody may have joined and be gone again since.
         self.present.write_known(frame, hz);
         Ok(())
+    }
+
+    /// The frame at which `who`, who is a member, became one. 0 for somebody who isn't.
+    pub fn came(&self, who: &MemberKey) -> Frame {
+        self.gov.members().get(who).map_or(Frame(0), |m| m.since)
     }
 
     /// The author, whose own part has ended, goes on from this frame with that of the others.
@@ -1181,7 +1454,7 @@ impl World {
             // Up to where it counts has to be known, or nobody could tell which frames it left out.
             return Err(invalid());
         };
-        if self.present.ends().end(&author, which.1).is_none_or(|last| last >= frame) {
+        if self.ends().end(&author, which.1).is_none_or(|last| last >= frame) {
             return Err(invalid());
         }
         Arc::make_mut(&mut self.present.left).get_mut(&which).expect("the newest").on = Some(frame);
@@ -1194,8 +1467,20 @@ impl World {
             return Err(Reason::NoPermission);
         }
         // Nobody has a statement of a frame that is still to come, and an end after this one could hold somebody up for ever.
-        if g.fits.max(g.settled) >= frame {
+        if g.fits.max(g.settled) >= frame || g.late.is_some() {
             return Err(invalid());
+        }
+        // Two sides were apart, and one of them has said by itself what counts of somebody who is gone. The other may have more, and then that counts for both
+        // (@diverge-eng, @engine-architect). It changes nothing else of the end: others have settled with that.
+        let has_said = self.present.gone.contains_key(&((g.who, g.began), author));
+        let is_late = |(which, l): (Which, &Left)| {
+            let known = which.1 == g.began && l.known.is_some() && l.until.is_none() && l.on.is_none();
+            known && l.others.contains(&author) && !has_said
+        };
+        if self.present.newest(&g.who).is_some_and(is_late) {
+            let g = Gone { late: Some(frame), ..g };
+            Arc::make_mut(&mut self.present.gone).insert(((g.who, g.began), author), g);
+            return Ok(());
         }
         // Only of somebody's newest end, until it is known, by those who were there with them; and of a part that ends with a
         // statement, only by that one, or by an older one if nobody has it: whatever number they named, the end becomes known.
@@ -1289,6 +1574,7 @@ impl World {
     pub(crate) fn end_frame_presence(&mut self, frame: Frame) {
         // Mostly there is none.
         self.present.write_known(frame, self.rate.hz());
+        self.end_frame_standing(frame);
         let reach = self.sim_range();
         if reach != self.present.at.reach() {
             let members: Vec<MemberKey> = self.members.keys().copied().filter(|m| *m != MemberKey::LOGIC).collect();
@@ -1296,6 +1582,7 @@ impl World {
             self.note_bodies();
             if reach == Reach::Everything {
                 (self.present.gone, self.present.left) = (Arc::default(), Arc::default());
+                self.present.standing = Default::default();
             }
         }
     }
@@ -1322,9 +1609,10 @@ mod tests {
     }
 
     impl World {
-        /// `by` says it, long after all of it.
+        /// `by` says it, once whoever is silent isn't waited for any more, and before whatever the others name counts ([`ALIKE_WITHIN`]).
         fn says(&mut self, by: MemberKey, g: Gone) -> Result<(), Reason> {
-            self.gone_input(Frame(1_000_000), by, g)
+            let at = g.began.0 + (WAITED + ALIKE_WITHIN) / 2 * u64::from(self.rate.hz());
+            self.gone_input(Frame(at), by, g)
         }
     }
 
@@ -1350,6 +1638,12 @@ mod tests {
             last: (Frame(66), 5, EntryRef(Hash([8; 32]))),
             reckons_with: vec![(who(3), Frame(4)), (who(7), Frame(80))],
             silent: vec![who(2), who(5)],
+            word: {
+                let places = [(cell([4, 4, 4]), Frame(66)), (cell([-3, 0, 900]), Frame(61))];
+                let of = Word { from: Frame(9), ..Word::new(Frame(60), places) };
+                Words { older: vec![(who(3), Frame(4), of.clone()), (who(9), Frame(20), Word::default())], of }
+            },
+            late: None,
         };
         let start = vec![
             Start::Empty { lowest: cell([-3, 0, 900]), size: [5, 1, 17] },
@@ -1360,7 +1654,8 @@ mod tests {
             Input::Gone(gone),
             Input::Started(Started::From(start)),
             Input::Started(Started::Here { cell: cell([1, 2, 3]), copy: copy(2, 5), shared: Frame(4), bytes: BYTES }),
-            Input::Parts { until: 700 },
+            Input::Parts { until: 700, gives_up: false },
+            Input::Parts { until: 700, gives_up: true },
             Input::Linked { cells: vec![cell([-9, 0, 4]), cell([1, 2, 3])] },
             Input::Linked { cells: Vec::new() },
             Input::GoesOn,
@@ -1391,8 +1686,13 @@ mod tests {
         let mut by = EntryBuilder::new(&TestKeys::new(1, 1), 0);
         let mut of = |i: &Input| input_phase(&by.next(pe_seams::Class::Input, Frame(4), i.encode().into()));
         assert_eq!(of(&present), 0);
-        let all = [Input::Parts { until: 3 }, Input::GoesOn, Input::Linked { cells: Vec::new() }];
-        assert_eq!(all.map(|i| of(&i)), [0; 3]);
+        let all = [
+            Input::Parts { until: 3, gives_up: false },
+            Input::Parts { until: 3, gives_up: true },
+            Input::GoesOn,
+            Input::Linked { cells: Vec::new() },
+        ];
+        assert_eq!(all.map(|i| of(&i)), [0; 4]);
         assert_eq!(of(&Input::Grab { object: pe_core::ObjectId::from_u128(4), hand: None }), 1);
     }
 
@@ -1698,8 +1998,10 @@ mod tests {
         fn slices(rows: &[(Vec<u8>, Vec<u8>)]) -> Vec<(&[u8], &[u8])> {
             rows.iter().map(|(k, v)| (&k[..], &v[..])).collect()
         }
-        let (rows, started) = (p.entries(), p.started_entries());
-        assert!(rows.is_sorted() && rows.len() == 5 && started.is_sorted() && started.len() == 2);
+        let (mut rows, started) = (p.entries(), p.started_entries());
+        // As the state's tree has them.
+        rows.sort();
+        assert!(rows.len() == 7 && started.is_sorted() && started.len() == 2);
         let mut q = Present::default();
         assert_eq!((q.set_entries(&slices(&rows)), q.set_started(&slices(&started))), (Some(()), Some(())));
         assert_eq!(q, p);
@@ -1729,7 +2031,15 @@ mod tests {
         w.store.set_frame(Frame(5));
         w.leave(who(1), EntryRef(Hash([5; 32]))).unwrap();
         assert!(!w.presences().may_act(&who(1), &cell([0; 3])));
-        let left = Left { at: Frame(5), until: None, on: None, known: None, others: vec![who(2)] };
+        let left = Left {
+            at: Frame(5),
+            came: Frame(0),
+            until: None,
+            on: None,
+            known: None,
+            others: vec![who(2)],
+            by: Some(EntryRef(Hash([5; 32]))),
+        };
         assert_eq!(w.left(&who(1)), Some(&left));
         w.set_member(who(1), crate::perm::EDITOR);
         let said = Gone { began: Frame(5), ..gone(1, 3, 1) };
@@ -1753,6 +2063,177 @@ mod tests {
         assert_eq!(w.says(who(2), said), Err(invalid()), "over");
     }
 
+    /// (Batch 1335) The second one is taken out while the world still loads for them: they had never said where they are. Their end is known at once and lies at that very frame, nobody is asked for it, the third one, for whom
+    /// it still loads too, among them, and a world that is saved and loaded has it as well. Let in again they don't count before they are somewhere, and are held to nothing then. Red with no end kept: then the others
+    /// wait for a statement of theirs.
+    #[test]
+    fn whoever_is_gone_before_they_were_anywhere_has_an_end_at_once() {
+        let mut w = world();
+        let here = || Centres::of(Pos::ORIGIN, ORDINARY).unwrap();
+        w.set_member(who(3), crate::perm::EDITOR);
+        w.present_input(Frame(1), who(1), here(), false).unwrap();
+        let (came, by) = (w.came(&who(2)), EntryRef(Hash([5; 32])));
+        w.store.set_frame(Frame(50));
+        w.leave(who(2), by).unwrap();
+        let known = Some(Frame(50));
+        let left = Left { at: Frame(50), came, until: None, on: None, known, others: vec![], by: Some(by) };
+        assert_eq!(w.left(&who(2)), Some(&left));
+        assert_eq!([1, 3].map(|n| w.asked_of(&who(n)).len()), [0, 0]);
+        let counts = |w: &World, at: [u64; 3]| at.map(|f| w.ends().counts(&who(2), Frame(f)));
+        assert_eq!((w.ends().open_from(), counts(&w, [49, 50, 51])), (None, [true, true, false]));
+        assert!(!w.waits_for_an_end());
+        let rows = w.present.entries();
+        let rows: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        let mut loaded = Present::default();
+        loaded.set_entries(&rows).unwrap();
+        assert_eq!((&loaded.left, loaded.ends(60)), (&w.present.left, w.ends()));
+
+        // Let in again, and gone again the same way: the first end still holds, and one is enough.
+        w.set_member(who(2), crate::perm::EDITOR);
+        w.store.set_frame(Frame(60));
+        w.leave(who(2), EntryRef(Hash([6; 32]))).unwrap();
+        assert_eq!((w.left(&who(2)), w.present.left.len()), (Some(&left), 1));
+        w.set_member(who(2), crate::perm::EDITOR);
+        w.present_input(Frame(70), who(2), here(), false).unwrap();
+        assert_eq!(counts(&w, [51, 69, 70]), [false, false, true]);
+        // Somewhere by now, they leave as anybody does.
+        w.store.set_frame(Frame(80));
+        w.leave(who(2), EntryRef(Hash([7; 32]))).unwrap();
+        assert_eq!(w.left(&who(2)).map(|l| (l.known, l.others.clone())), Some((None, vec![who(1), who(3)])));
+
+        // The only one who is somewhere leaves, and then somebody for whom it still loads. The third one, who loads too, waits for neither for long.
+        let mut nobody = world();
+        nobody.set_member(who(3), crate::perm::EDITOR);
+        nobody.present_input(Frame(1), who(1), here(), false).unwrap();
+        for (n, at) in [(1, 20), (2, 30)] {
+            nobody.store.set_frame(Frame(at));
+            nobody.leave(who(n), by).unwrap();
+        }
+        assert_eq!(nobody.left(&who(2)).and_then(|l| l.known), Some(Frame(30)));
+
+        // Where nobody says where they are no end is kept.
+        let mut whole = World::new(1, crate::BlobStore::default());
+        [1, 2].iter().for_each(|n| whole.set_member(who(*n), crate::perm::EDITOR));
+        whole.leave(who(2), by).unwrap();
+        assert_eq!((whole.left(&who(2)), whole.ends()), (None, Ends::default()));
+    }
+
+    /// The first one is gone, and the third had the newest of their places. Then the third is gone too, once before everybody has spoken of the first and once after it. From the
+    /// third one's end on what counts is the newest that anybody has who is left, and they say that anew: the second had been given some of it by then. Red with what
+    /// somebody said who is gone counting for good, or with nothing said anew (@chunks-reviewer).
+    #[test]
+    fn the_newest_word_may_be_with_somebody_who_goes_as_well() {
+        let word = |all: u64, places: &[(i128, u64)]| {
+            Word::new(Frame(all), places.iter().map(|(x, f)| (cell([*x, 0, 0]), Frame(*f))))
+        };
+        let of = |n: u8, began: u64, of: Word, older: &[(u8, u64, Word)]| {
+            let older = older.iter().map(|(m, f, w)| (who(*m), Frame(*f), w.clone())).collect();
+            Gone { began: Frame(began), word: Words { of, older }, ..gone(n, 3, 1) }
+        };
+        for first_known in [false, true] {
+            let mut w = world();
+            for n in [3, 4] {
+                w.set_member(who(n), crate::perm::EDITOR);
+            }
+            for n in [1, 2, 3, 4] {
+                w.present_input(Frame(1), who(n), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            }
+            w.present.leave(who(1), Frame(0), Frame(10), 60, vec![who(2), who(3), who(4)]);
+            let first = |w: &World| w.ends().word(&who(1), Frame(10)).cloned();
+            w.says(who(3), of(1, 10, word(9, &[]), &[])).unwrap();
+            w.says(who(2), of(1, 10, word(4, &[]), &[])).unwrap();
+            assert_eq!(first(&w), None);
+            if first_known {
+                w.says(who(4), of(1, 10, word(4, &[(1, 5)]), &[])).unwrap();
+                assert_eq!(first(&w), Some(word(9, &[])));
+            }
+            w.present.leave(who(3), Frame(0), Frame(20), 60, vec![who(2), who(4)]);
+            if !first_known {
+                w.says(who(4), of(1, 10, word(4, &[(1, 5)]), &[])).unwrap();
+            }
+            // Until the third one's end is known, nobody has said anew what they have.
+            assert_eq!((first(&w), w.ends().word_said_at(&who(1), Frame(10))), (Some(word(9, &[])), Some(Frame(10))));
+            w.says(who(2), of(3, 20, word(18, &[]), &[(1, 10, word(4, &[(2, 9)]))])).unwrap();
+            w.says(who(4), of(3, 20, word(18, &[]), &[(1, 10, word(4, &[(1, 5)]))])).unwrap();
+            assert_eq!(first(&w), Some(word(4, &[(1, 5), (2, 9)])), "{first_known}");
+            assert_eq!(w.ends().word_said_at(&who(1), Frame(10)), Some(Frame(20)));
+            let rows = w.present.entries();
+            let mut back = Present::default();
+            back.set_entries(&rows.iter().map(|(k, v)| (&k[..], &v[..])).collect::<Vec<_>>()).expect("its own rows");
+            assert_eq!(back.ends(w.rate.hz()), w.ends());
+        }
+    }
+
+    /// Two sides are apart when somebody is taken out, and the one says by itself how it ended and what it has of their places. The other had more of them, and says so once
+    /// they are together again: from then on that counts for both, once for each of them, and the end stays where it was. Red if nothing counts that comes after the end is
+    /// known, or if it is another end by that.
+    #[test]
+    fn whoever_was_apart_says_afterwards_what_they_have() {
+        let mut w = world();
+        w.set_member(who(4), crate::perm::EDITOR);
+        for n in [1, 2, 4] {
+            w.present_input(Frame(1), who(n), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+        }
+        w.present.leave(who(1), Frame(0), Frame(10), 60, vec![who(2), who(4)]);
+        let word = |all| Words { of: Word::new(Frame(all), []), older: Vec::new() };
+        w.says(who(2), Gone { silent: vec![who(4)], word: word(4), ..gone(1, 3, 1) }).unwrap();
+        let all = |w: &World| w.ends().word(&who(1), Frame(10)).map(|w| w.all);
+        let end = w.ends().end(&who(1), Frame(10));
+        assert_eq!((all(&w), end), (Some(Frame(4)), Some(Frame(3))), "it is known without the one who isn't heard");
+        assert!(w.asked_of(&who(2)).is_empty());
+        assert!(matches!(&w.asked_of(&who(4))[..], [a] if a.late && a.who == who(1)));
+        // Their statements were those of another side.
+        w.says(who(4), Gone { word: word(9), ..gone(1, 0, 0) }).unwrap();
+        assert_eq!((all(&w), w.ends().end(&who(1), Frame(10))), (Some(Frame(9)), end));
+        assert_eq!(w.ends().word_said_at(&who(1), Frame(10)), Some(Frame(10 + (WAITED + ALIKE_WITHIN) / 2 * 60)));
+        assert!(w.asked_of(&who(4)).is_empty());
+        for n in [2, 4] {
+            assert_eq!(w.says(who(n), Gone { word: word(50), ..gone(1, 3, 1) }), Err(invalid()), "{n} said it");
+        }
+        let rows = w.present.entries();
+        let mut back = Present::default();
+        back.set_entries(&rows.iter().map(|(k, v)| (&k[..], &v[..])).collect::<Vec<_>>()).expect("its own rows");
+        assert_eq!(back.ends(w.rate.hz()), w.ends());
+    }
+
+    /// What somebody had who was taken out goes in for as long as this machine hasn't said how much it has of theirs, and not after it; nor once everybody has. If they are back,
+    /// only what they have since then goes in. Red without the word that was said.
+    #[test]
+    fn nothing_of_somebody_who_is_gone_comes_after_the_word_on_it() {
+        let mut w = world();
+        for n in [1, 2] {
+            w.present_input(Frame(1), who(n), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+        }
+        let late = |w: &World, me: u8, at: u64, said: bool| w.is_too_late(&who(me), &who(1), Frame(at), |_| said);
+        assert!(!late(&w, 2, 9, true), "they are here");
+        w.present.leave(who(1), Frame(0), Frame(10), 60, vec![who(2)]);
+        assert_eq!([late(&w, 2, 9, false), late(&w, 2, 9, true), late(&w, 3, 9, false)], [false, true, true]);
+        w.says(who(2), gone(1, 3, 1)).unwrap();
+        assert!(late(&w, 2, 9, false), "everybody has spoken");
+        w.set_member(who(1), crate::perm::EDITOR);
+        w.present_input(Frame(30), who(1), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+        assert_eq!([late(&w, 2, 29, true), late(&w, 2, 30, true)], [true, false]);
+    }
+
+    /// Somebody flew through many places, and each is named. Red with only the newest 256 of them.
+    #[test]
+    fn every_place_of_somebody_who_is_gone_is_named() {
+        let places = |n: i128| (0..n).map(|x| (cell([x, 0, 0]), Frame(6 + x as u64)));
+        let said = |n| Parted {
+            word: Words { of: Word::new(Frame(5), places(n)), older: Vec::new() },
+            ..gone(1, 3, 1).parted()
+        };
+        let of = |n| Gone::of(who(1), Frame(10), &said(n));
+        let written = |g: &Gone| Input::Gone(g.clone()).encode();
+        let some = of(3_000);
+        assert_eq!(some.word.of.places.len(), 3_000);
+        assert!(matches!(Input::decode(&written(&some)), Some(Input::Gone(g)) if g == some));
+        // As many as go into one entry, the newest of them.
+        let many = of(300_000);
+        assert!(written(&many).len() <= pe_seams::MAX_PAYLOAD && many.word.of.places.len() > 20_000);
+        assert_eq!(many.word.of.places.last(), places(300_000).next_back().as_ref());
+    }
+
     /// Of `n`'s end that began at frame 10: their statements fit up to `fits`, and the last of them is `statement`.
     fn gone(n: u8, fits: u64, statement: u64) -> Gone {
         let (began, last) = (Frame(10), (Frame(8), 1, EntryRef(Hash([1; 32]))));
@@ -1765,6 +2246,84 @@ mod tests {
             last,
             reckons_with: Vec::new(),
             silent: Vec::new(),
+            word: Words::default(),
+            late: None,
+        }
+    }
+
+    /// (Case 45) Two say what they know of somebody who left. If both name that very leaving as the last thing they did, they were there until then, and else only as far as what they stated fitted. Whoever was taken out by
+    /// somebody else's entry did something else last. The table's rows say it too, and are taken by whoever joins. Red without the entry in the table.
+    #[test]
+    fn somebody_who_left_in_order_was_there_until_then() {
+        let own = EntryRef(Hash([5; 32]));
+        for (last, end) in [([own, own], 10), ([own, EntryRef(Hash([6; 32]))], 3)] {
+            let mut w = world();
+            w.set_member(who(3), crate::perm::EDITOR);
+            for n in [1, 2, 3] {
+                w.present_input(Frame(1), who(n), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            }
+            w.store.set_frame(Frame(10));
+            w.leave(who(1), own).unwrap();
+            for (by, last) in [2, 3].into_iter().zip(last) {
+                w.says(who(by), Gone { last: (Frame(10), 9, last), ..gone(1, 3, 1) }).unwrap();
+            }
+            // Fifteen seconds later whoever names another one isn't waited for any more.
+            w.present.write_known(Frame(10 + 16 * 60), 60);
+            assert_eq!(w.ends().end(&who(1), Frame(10)), Some(Frame(end)), "{last:?}");
+            let rows = w.present.entries();
+            let mut back = Present::default();
+            back.set_entries(&rows.iter().map(|(k, v)| (&k[..], &v[..])).collect::<Vec<_>>()).expect("its own rows");
+            assert_eq!((back.ends(w.rate.hz()), &back.left), (w.ends(), &w.present.left));
+        }
+    }
+
+    /// (@chunks-reviewer) Only the word of somebody who gives up is asked for as their last action. Red with that of everybody who lets go: whoever is slow hasn't stepped the time up to it, and somebody would have to.
+    #[test]
+    fn only_whoever_gives_up_had_their_part_until_their_word() {
+        use pe_seams::test_util::{EntryBuilder, TestKeys};
+        let keys = TestKeys::new(1, 1);
+        for gives_up in [false, true] {
+            let mut w = world();
+            w.set_member(keys.key(0), crate::perm::EDITOR);
+            for who in [keys.key(0), who(2)] {
+                w.present_input(Frame(1), who, Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            }
+            let word = Input::Parts { until: 1, gives_up }.encode();
+            let entry = EntryBuilder::new(&keys, 0).next(pe_seams::Class::Input, Frame(10), word.into());
+            let done = w.apply_input(Frame(10), &entry).0;
+            assert!(matches!(done, pe_seams::Outcome::Applied { .. }), "{done:?}");
+            let by: Vec<_> = w.asked_of(&who(2)).iter().map(|a| a.by).collect();
+            assert_eq!(by, [gives_up.then(|| entry.id())]);
+        }
+    }
+
+    /// (`l46-1123d`) Two say what they know of somebody who let go of their part. If both name that very word of theirs as the last thing they did, they had part in it until then, and else only as far as what they stated
+    /// fitted. They go on after it as ever. The table's rows say it too. Red without the entry in the table, and with only a leaving looked at.
+    #[test]
+    fn somebody_who_let_go_of_their_part_had_it_until_then() {
+        let own = EntryRef(Hash([5; 32]));
+        for (last, end) in [([own, own], 10), ([own, EntryRef(Hash([6; 32]))], 3)] {
+            let mut w = world();
+            w.set_member(who(3), crate::perm::EDITOR);
+            for n in [1, 2, 3] {
+                w.present_input(Frame(1), who(n), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            }
+            w.parts_input(Frame(10), who(1), 1).unwrap();
+            w.present.let_go_by(who(1), Frame(10), own);
+            assert_eq!(w.asked_of(&who(2)).iter().map(|a| a.by).collect::<Vec<_>>(), [Some(own)]);
+            for (by, last) in [2, 3].into_iter().zip(last) {
+                w.says(who(by), Gone { last: (Frame(10), 9, last), ..gone(1, 3, 1) }).unwrap();
+            }
+            let rows = w.present.entries();
+            let mut back = Present::default();
+            back.set_entries(&rows.iter().map(|(k, v)| (&k[..], &v[..])).collect::<Vec<_>>()).expect("its own rows");
+            assert_eq!((back.ends(w.rate.hz()), &back.left), (w.ends(), &w.present.left));
+            assert_eq!(w.ends().end(&who(1), Frame(10)), Some(Frame(end)), "{last:?}");
+            // Known before anybody leaves it: whoever goes on does so from a later frame.
+            w.end_presence(who(1));
+            assert_eq!(w.go_on_input(Frame(end), who(1)), Err(invalid()));
+            w.go_on_input(Frame(20), who(1)).unwrap();
+            assert_eq!([end, end + 1, 19, 20].map(|f| w.ends().counts(&who(1), Frame(f))), [true, false, false, true]);
         }
     }
 
@@ -1818,6 +2377,37 @@ mod tests {
         let of: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
         p.set_entries(&of).unwrap();
         assert_eq!(p, w.present);
+    }
+
+    /// (Cases 26 and 27, @provenance-eng) Nothing has settled since long before somebody came, and they leave again. Their part ends right before it began, and not where the last frame has
+    /// settled: what was stepped before they came stays as it is. The same if they let go of it by themselves. Red with the end at what has settled: all since then is stepped again, and whoever
+    /// joined after that can't.
+    #[test]
+    fn nobody_s_part_ends_before_they_came() {
+        for lets_go in [false, true] {
+            let mut w = world();
+            w.present_input(Frame(1), who(2), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            w.set_member_since(who(3), crate::perm::EDITOR, Frame(6));
+            w.present_input(Frame(6), who(3), Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), false).unwrap();
+            let others: Vec<MemberKey> =
+                w.members.keys().copied().filter(|m| *m != who(3) && *m != MemberKey::LOGIC).collect();
+            w.store.set_frame(Frame(10));
+            match lets_go {
+                true => w.parts_input(Frame(10), who(3), 1).unwrap(),
+                false => drop(w.leave(who(3), EntryRef(Hash([5; 32]))).unwrap()),
+            }
+            for m in &others {
+                let said = Gone { fits: Frame(2), settled: Frame(2), ..gone(3, 2, 1) };
+                w.says(*m, said).unwrap();
+            }
+            assert_eq!(w.ends().end(&who(3), Frame(10)), Some(Frame(5)), "lets go {lets_go}");
+            // It comes back from its rows, and so does one of somebody who was there from the start.
+            w.present.leave(who(2), Frame(0), Frame(11), 60, Vec::new());
+            let rows = w.present.entries();
+            let mut p = Present::default();
+            p.set_entries(&rows.iter().map(|(k, v)| (&k[..], &v[..])).collect::<Vec<_>>()).unwrap();
+            assert_eq!(p, w.present);
+        }
     }
 
     /// Three others and the first member, all at one place since frame 1, in frame 100. The domain's settings say how far things are
@@ -1927,8 +2517,8 @@ mod tests {
         let hz = w.rate.hz();
         for (n, others) in [(2, vec![one, who(3), who(4)]), (3, vec![one, who(4)]), (4, vec![one])] {
             assert!(w.left(&one).is_some(), "{n} is there yet");
-            w.present.leave(who(n), Frame(100 + u64::from(n)), hz, others.clone());
-            said.present.leave(who(n), Frame(100 + u64::from(n)), hz, others);
+            w.present.leave(who(n), Frame(0), Frame(100 + u64::from(n)), hz, others.clone());
+            said.present.leave(who(n), Frame(0), Frame(100 + u64::from(n)), hz, others);
         }
         assert!(w.left(&one).is_none() && w.ends().counts(&one, Frame(104)));
         assert_eq!(w.presences().present(&one, &c), Some(Frame(1)));
@@ -1977,9 +2567,10 @@ mod tests {
             let mut waits = w.clone();
             w.says(who(3), deaf(70)).unwrap();
             assert_eq!(end(&w), Some(70));
-            assert!([2, 3, 4].iter().all(|n| w.asked_of(&who(*n)).is_empty()), "nobody is asked any more, {slow}");
-            // Back again, they come too late: it is known.
-            assert_eq!(w.says(who(4), parted(100, 60)), Err(invalid()));
+            let asked = |n: &u8| w.asked_of(&who(*n)).iter().any(|a| !a.late);
+            assert!(![2, 3, 4].iter().any(asked), "nobody is asked any more, {slow}");
+            // Back again, they come too late: it is known. Of somebody who was taken out they still say what they have, which leaves the end as it is.
+            assert_eq!(w.says(who(4), parted(100, 60)).is_ok(), !slow);
             assert_eq!(end(&w), Some(70));
             // The third heard them, and goes too: what the second says is left.
             waits.store.set_frame(Frame(200));
@@ -2018,8 +2609,10 @@ mod tests {
         w.says(who(3), deaf(70)).unwrap();
         assert_eq!((end(&w), w.ends().open_from()), (Some(70), None));
         assert!(!w.gone(&who(1)).any(|(by, _)| by == who(4)), "what doesn't count isn't kept");
-        assert_eq!(w.says(who(4), newer()), Err(invalid()));
-        assert!([2, 3, 4].iter().all(|n| w.asked_of(&who(*n)).is_empty()), "nobody is asked any more");
+        w.says(who(4), newer()).expect("what they have of the places");
+        assert_eq!((end(&w), w.ends().open_from()), (Some(70), None));
+        let asked = |n: &u8| w.asked_of(&who(*n)).iter().any(|a| !a.late);
+        assert!(![2, 3, 4].iter().any(asked), "nobody is asked any more");
         for (n, f) in [(2, 200), (3, 210)] {
             w.store.set_frame(Frame(f));
             w.leave(who(n), EntryRef(Hash([6; 32]))).unwrap();
@@ -2065,8 +2658,135 @@ mod tests {
         assert_eq!(end(&nobody), Some(2));
     }
 
+    /// (@chunks-reviewer) One has a statement that the others lack, and it never gets to them: nobody has it any more. All have said what they know, so after 15 seconds the end is known,
+    /// where the lowest of them fits, and never below what anybody has settled. Not if somebody who is heard hasn't said anything yet. Whoever is silent and named something newer
+    /// doesn't count then either, and nor does what somebody said who was taken out since. Red with the newest statement waited for as long as it takes: nothing would ever settle
+    /// again. And red with the word of whoever was taken out.
+    #[test]
+    fn a_statement_that_nobody_can_pass_on_is_not_waited_for_forever() {
+        let late = 100 + ALIKE_WITHIN * 60;
+        for (until, settled, silent, is) in
+            [(None, 0, false, 70), (Some(9), 0, false, 70), (None, 75, false, 75), (None, 0, true, 80)]
+        {
+            let mut w = four();
+            assert_eq!(w.rate.hz(), 60);
+            match until {
+                Some(n) => w.parts_input(Frame(100), who(1), n).unwrap(),
+                None => _ = w.leave(who(1), EntryRef(Hash([5; 32]))).unwrap(),
+            }
+            let end = |w: &World| w.ends().end(&who(1), Frame(100)).map(|f| f.0);
+            let deaf = if silent { vec![who(4)] } else { vec![] };
+            let says = |statement, fits| Gone { statement, silent: deaf.clone(), ..parted(100, fits) };
+            w.gone_input(Frame(110), who(2), Gone { settled: Frame(settled), ..says(8, 90) }).unwrap();
+            w.gone_input(Frame(110), who(3), says(7, 80)).unwrap();
+            let mut waits = w.clone();
+            waits.end_frame_presence(Frame(late));
+            assert_eq!(end(&waits).is_some(), silent, "the fourth hasn't said anything, silent {silent}");
+            w.gone_input(Frame(110), who(4), Gone { statement: 9, ..parted(100, 70) }).unwrap();
+            let mut taken_out = w.clone();
+            taken_out.store.set_frame(Frame(200));
+            taken_out.leave(who(4), EntryRef(Hash([6; 32]))).unwrap();
+            assert_eq!(end(&taken_out), None, "the other two name different ones");
+            taken_out.end_frame_presence(Frame(late));
+            assert_eq!(end(&taken_out), Some(80), "where those two fit");
+            w.end_frame_presence(Frame(late - 1));
+            // Whoever only named their last statement is still here, and holds nothing open.
+            let open = until.is_none().then_some(Frame(100));
+            assert_eq!((end(&w), w.ends().open_from()), (None, open), "it may be on its way");
+            w.end_frame_presence(Frame(late));
+            assert_eq!((end(&w), w.ends().open_from()), (Some(is), None));
+        }
+    }
+
+    /// (Case 45) One is taken out, and somebody else has let go of their own part and hasn't gone on: they have no world to compare with, so they say nothing, and nobody gives them another one before the
+    /// end is known. After 15 seconds nobody waits for them any more. What they do say until then counts, and so does it that somebody else hasn't said anything yet. If all who are left have
+    /// let go of theirs, it waits for one of them, and whoever has gone on since is waited for like anybody. Red without that: the end never comes.
+    #[test]
+    fn whoever_has_let_go_of_their_part_holds_no_end_up_for_good() {
+        let late = Frame(100 + ALIKE_WITHIN * 60);
+        let end = |w: &World, n: u8, at: u64| w.ends().end(&who(n), Frame(at)).map(|f| f.0);
+        let ends = |mut w: World| {
+            w.end_frame_presence(Frame(late.0 - 1));
+            let before = end(&w, 1, 100);
+            w.end_frame_presence(late);
+            (before, end(&w, 1, 100))
+        };
+        let mut w = four();
+        w.parts_input(Frame(90), who(4), 5).unwrap();
+        w.leave(who(1), EntryRef(Hash([5; 32]))).unwrap();
+        assert_eq!(w.left(&who(1)).unwrap().others, [who(2), who(3), who(4)]);
+        w.gone_input(Frame(110), who(2), parted(100, 80)).unwrap();
+        assert_eq!(ends(w.clone()), (None, None), "the third has their world still");
+        w.gone_input(Frame(110), who(3), parted(100, 70)).unwrap();
+        let mut nobody = w.clone();
+        assert_eq!(ends(w.clone()), (None, Some(70)));
+        // They say it in time after all.
+        w.gone_input(Frame(120), who(4), parted(100, 60)).unwrap();
+        assert_eq!(end(&w, 1, 100), Some(60));
+
+        // They have gone on since: the others said where their part ended.
+        for n in [2, 3] {
+            nobody.gone_input(Frame(120), who(n), Gone { began: Frame(90), ..gone(4, 50, 5) }).unwrap();
+        }
+        assert_eq!(end(&nobody, 4, 90), Some(50), "whoever was taken out isn't asked");
+        nobody.go_on_input(Frame(130), who(4)).unwrap();
+        assert_eq!(ends(nobody), (None, None));
+
+        // Two have let go, and one still has a world: neither waits for the other's word on their own end (@chunks-reviewer).
+        let mut two = four();
+        two.leave(who(1), EntryRef(Hash([5; 32]))).unwrap();
+        for n in [2, 3] {
+            two.parts_input(Frame(100), who(n), 5).unwrap();
+        }
+        for n in [2, 3] {
+            two.gone_input(Frame(110), who(4), Gone { began: Frame(100), ..gone(n, 50, 5) }).unwrap();
+        }
+        assert_eq!([2, 3].map(|n| end(&two, n, 100)), [None; 2]);
+        two.end_frame_presence(late);
+        assert_eq!([2, 3].map(|n| end(&two, n, 100)), [Some(50); 2]);
+
+        // All have let go of theirs, and only one of them can say anything.
+        let mut all = four();
+        for n in [2, 3, 4] {
+            all.parts_input(Frame(90), who(n), 5).unwrap();
+        }
+        all.leave(who(1), EntryRef(Hash([5; 32]))).unwrap();
+        assert_eq!(ends(all.clone()), (None, None), "nobody has said anything");
+        all.gone_input(Frame(110), who(3), parted(100, 70)).unwrap();
+        assert_eq!(ends(all), (None, Some(70)));
+    }
+
+    /// (Case 45, @chunks-reviewer) The first one lets go of their part, the second and the third say up to where it fits, and the fourth has only just come and begins anew, so they say nothing for as long as they
+    /// are there. After a minute the end is known all the same, by the word of the others. Not without anybody's. The same if somebody was taken out. Red with the fourth waited for: the first one never
+    /// gets another world to go on in.
+    #[test]
+    fn whoever_never_says_anything_holds_no_end_up_for_good() {
+        let last = 100 + ANYBODY_WITHIN * 60;
+        for until in [Some(7), None] {
+            let mut w = four();
+            match until {
+                Some(n) => w.parts_input(Frame(100), who(1), n).unwrap(),
+                None => _ = w.leave(who(1), EntryRef(Hash([5; 32]))).unwrap(),
+            }
+            let end = |w: &World| w.ends().end(&who(1), Frame(100)).map(|f| f.0);
+            let mut nobody = w.clone();
+            nobody.end_frame_presence(Frame(last));
+            assert_eq!(end(&nobody), None, "nobody has said anything");
+            for (n, fits) in [(2, 80), (3, 70)] {
+                w.gone_input(Frame(110), who(n), parted(100, fits)).unwrap();
+            }
+            w.end_frame_presence(Frame(last - 1));
+            assert_eq!(end(&w), None, "they may still say it");
+            let mut says = w.clone();
+            w.end_frame_presence(Frame(last));
+            assert_eq!(end(&w), Some(70), "where the lowest of the others fits");
+            says.gone_input(Frame(last - 1), who(4), parted(100, 60)).unwrap();
+            assert_eq!(end(&says), Some(60), "what they do say counts");
+        }
+    }
+
     /// (@chunks-reviewer) One with a modified game names a statement that nobody has, and calls all others silent. As long as those hear
-    /// one another, they can hold the end up, but not decide it. With only one other nobody can tell which of the two is right; but it
+    /// one another, they can hold the end up for 15 seconds, and make it as low as what the others had settled. With only one other nobody can tell which of the two is right; but it
     /// is never below what that one had settled. Red with only those asked who is silent who name the newest statement, and with only
     /// the words that count kept for what was settled.
     #[test]
@@ -2092,6 +2812,9 @@ mod tests {
             w.gone_input(Frame(130), who(4), honest()).unwrap();
             w.end_frame_presence(after);
             assert!(end(&w).is_none() && w.gone(&who(1)).count() == 3, "all is said, and it isn't known");
+            let mut waited = w.clone();
+            waited.end_frame_presence(Frame(100 + ALIKE_WITHIN * 60));
+            assert_eq!(end(&waited), Some(75), "never below what anybody has settled");
             w.store.set_frame(after);
             w.leave(who(2), EntryRef(Hash([7; 32]))).unwrap();
             assert_eq!(end(&w), Some(80), "it is taken out");

@@ -710,6 +710,18 @@ pub fn invite(
     send_input(chain, agree, domain, p, &input)
 }
 
+/// (Regions) Signs that everything `maker` made goes, in the whole domain (world-model.md 7.8b): the world applies it only from an
+/// admin. Its entry's id if agreement took it.
+pub fn clear(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    maker: MemberKey,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Clear { maker })
+}
+
 /// (Regions, step 3d) Sends what this member knows of the end of `who` that `began` then. Its entry's id if agreement took it.
 pub fn gone(
     chain: &mut Chain,
@@ -746,17 +758,40 @@ pub fn edits(
 }
 
 /// (Regions, step 4) Signs a portion of a place that is put back: the edit that brings it, and right behind it the call that takes
-/// it out everywhere else (world-model.md 7.8c). Without the edit there is no call.
+/// it out everywhere else (world-model.md 7.8c). The edit; or, if agreement didn't take the call behind it, that call. Without the edit
+/// there is none.
 pub fn brings(
     chain: &mut Chain,
     agree: &mut dyn Agreement,
     domain: DomainId,
     p: Frame,
     portion: pe_world::back::Portion,
+) -> Result<EntryRef, Option<pe_world::called::Calls>> {
+    let by = edits(chain, agree, domain, p, &portion.edit).ok_or(None)?;
+    let c = pe_world::called::Calls { by, cells: portion.cells, ids: portion.ids };
+    calls(chain, agree, domain, p, &c).map(|_| by).ok_or(Some(c))
+}
+
+/// (Regions, step 4) Signs a call whose edit is signed already.
+pub fn calls(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    c: &pe_world::called::Calls,
 ) -> Option<EntryRef> {
-    let by = edits(chain, agree, domain, p, &portion.edit)?;
-    let calls = pe_world::called::Calls { by, cells: portion.cells, ids: portion.ids };
-    send_input(chain, agree, domain, p, &Input::Calls(calls))
+    send_input(chain, agree, domain, p, &Input::Calls(c.clone()))
+}
+
+/// (Regions, step R) Signs that what `reader` refers to is nowhere, or that it is here after all (world-model.md 3.5c).
+pub fn looked(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    looked: pe_world::sought::Looked,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Looked(looked))
 }
 
 /// Sends the player's own value of a per-player field (logic.md 7.4). Its entry's id if agreement took it.
@@ -785,20 +820,54 @@ pub fn present(
     send_input(chain, agree, domain, p, &Input::Present { centres, jumps })
 }
 
-/// Says that this player's part ends with their statement `until` (world-model.md 3.5b). Its entry's id if agreement took it.
+/// Says that this player's part ends with their statement `until` (world-model.md 3.5b); `gives_up`: since the others wait for them alone. Its entry's id if agreement took it.
 pub fn part_ends(
     chain: &mut Chain,
     agree: &mut dyn Agreement,
     domain: DomainId,
     p: Frame,
-    until: u64,
+    (until, gives_up): (u64, bool),
 ) -> Option<EntryRef> {
-    send_input(chain, agree, domain, p, &Input::Parts { until })
+    send_input(chain, agree, domain, p, &Input::Parts { until, gives_up })
 }
 
 /// Says that this player goes on from stamp `p` with the others' part (world-model.md 3.5b). Its entry's id if agreement took it.
 pub fn goes_on(chain: &mut Chain, agree: &mut dyn Agreement, domain: DomainId, p: Frame) -> Option<EntryRef> {
     send_input(chain, agree, domain, p, &Input::GoesOn)
+}
+
+/// Says whether anything settles for this player (world-model.md 3.5f). Its entry's id if agreement took it.
+pub fn stands(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    what: pe_world::stands::Stands,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Stands(what))
+}
+
+/// Signs `edit`, which puts things where this player has them (`regions/101`, [`pe_seams::Walks::to_put_right`]). Its entry's id if agreement took it.
+pub fn puts_right(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    edit: &pe_world::edit::Transaction,
+) -> Option<EntryRef> {
+    let entry = chain.entry(domain, p, Class::Edit, edit.encode());
+    chain.submit(agree, entry).ok().map(|signed| signed.id())
+}
+
+/// Says which cells this player is linked to from stamp `p` on, in order (world-model.md 3.5b). Its entry's id if agreement took it.
+pub fn link(
+    chain: &mut Chain,
+    agree: &mut dyn Agreement,
+    domain: DomainId,
+    p: Frame,
+    cells: Vec<pe_seams::CellKey>,
+) -> Option<EntryRef> {
+    send_input(chain, agree, domain, p, &Input::Linked { cells })
 }
 
 /// Says that these places began without their real state from stamp `p` on (world-model.md 3.5b). Its entry's id if agreement
@@ -1189,6 +1258,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![],
+            places: None,
         }
     }
 

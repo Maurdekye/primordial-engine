@@ -953,6 +953,9 @@ with @fable-reviewer's refinements, and):
      smoothed interval between S3's proposals (`AgreeEvent::Proposed`), weighted 1/8 as pe-agree weights its own. The
      bound is taken when the quit starts, so slower views during the wait don't stretch it. pe-agree's leavers
      quit 355-558 ms after their `Leave` on simulated links; a 1.2 s link's views give the 15 s cap [I].
+   - **In a world of parts what others have to store comes first** (`crate::storing`), for 15 s at the most before that bound: a player
+     waits until what only they have is in the file of whoever stores, and whoever stores asks everybody elsewhere once more what has
+     changed. Without an admin the session ends for the others too, and their last half minute would be lost.
    - A second quit request ends the wait at once: Ctrl-C on the console ends the process wherever the quit is.
    - A session change's leave that is cut short (Cancel, a second Quit, or a domain that is lost anyway) still gets
      `leave::CUT_WAIT`, 1 s from the simulation's first tick after the request. That tick sends the `Leave`, and one who
@@ -1161,7 +1164,8 @@ with @fable-reviewer's refinements, and):
    nothing until it has its start, the cut's state and the present. A member shown stays shown until its silence falls
    under the bound it was shown at, so a bound that rises meanwhile can't take it down. Seconds are whole, floored.
    - The status line says "Player 1a2b isn't responding (12 s)" ("Player 1a2b and player 3c4d aren't responding",
-     giving the longest), after this machine's own state ("Behind by …", "Resyncing …", the re-run's "Late actions …")
+     giving the longest), after this machine's own state ("Behind by …", "Bringing in what the others did", "Resyncing …", the re-run's "Late
+     actions …")
      and " · ". From 30 s it adds, at any player count, "— you can keep playing; your changes reach them when
      they're back" ("when each is back" for several). It never says to start another session or to remove anyone.
    - The console and the in-world notices say "Player 1a2b isn't responding." when it starts and "Player 1a2b is
@@ -1216,6 +1220,10 @@ with @fable-reviewer's refinements, and):
    - **Grouped:** two or more pairs that share one member are one part and one notice: "Player 1a2b is out of sync
      with you and 6 other players (12 s)", or "Out of sync with 7 players" on that member's own machine. Otherwise
      this machine's own pairs are one part, and others' pairs are named up to two, then "2 more pairs out of sync".
+   - In a domain with a range no two whole worlds are compared, so nobody is called out of sync there. What a player can't
+     make up for by going over to the others' world is said instead, while it lasts: "Your PC couldn't build the script
+     "Blink", so your world differs from the others'", and for one that hasn't come after 30 s "Your PC hasn't finished the
+     script "Blink" yet. Until it has, your world differs from the others'".
    - The console and the in-world notices say "Out of sync with player 1a2b: your worlds differ." when it starts and
      "Back in sync with player 1a2b, after 40 s." once a later frame has matched and the pair has stayed in step for
      two signature periods (240 frames). A pair that goes out again inside that hold is not told again, so a member
@@ -1595,10 +1603,39 @@ the user's rulings, 11-27; @coordinator-opus).
       the file by its id (`Tracker::unknown`, `ByPlace::those`), so none is ever in it twice.
     - **Of a house that comes only because a box on it does,** the file says in which cell it lies with all its parts
       (`Part::alone`, for `World::alone`): by the parts that are here alone it would lie in a smaller one.
-    - [I: only with `PE_HOME_TABLES=1`, for a trial.]
+    - [I: only with regions, or with `PE_HOME_TABLES=1` for a trial.]
+  - **What friends do far from whoever keeps the file is saved too** (`crate::storing`; regions). That player's machine doesn't
+    compute those places, so it asks for them.
+    - **Every 30 s it asks everybody who is elsewhere what has changed there,** and sooner, 5 s after the last question at the
+      earliest, whoever moves on. It fetches the cells that the file has otherwise, each from one player who has it, and
+      writes them. Only an admin's machine is answered.
+    - **How old such a state is, it says by its own log:** nothing is written before the log reaches that state. Only a guess waits
+      no longer than 5 s, since somebody's silence may hold the log back for minutes.
+    - **Storing a place doesn't take it from anybody's memory** [@engine-architect]. That everybody goes on keeping what they had
+      costs memory only. In the game nothing goes from memory, not even with `PE_LET_GO=1`, which the log says is ignored.
+    - **Whoever leaves the game** waits until what only they have is stored, and whoever keeps the file asks everybody
+      elsewhere once more first: 15 s at the most, and 3 s where nobody asks ("Leaving", 4).
+    - [V, once they have run: `what_a_friend_does_far_away_is_saved_though_nobody_lets_go_of_anything`,
+      `whoever_stores_asks_once_more_before_they_leave`.]
+  - **An old copy never goes over a newer one** [@engine-architect]. Since nobody lets go, a machine still has places as they were when
+    its player left them, while others went on there.
+    - **One rule says which copy is old** (`Walking::is_old`): somebody else had the cell after this player did. Such cells are left
+      out of every save, and the file keeps what it has of them. That the player steps in there again with that copy, or
+      leaves again, makes it no newer. It counts again once a newer copy has taken its place.
+    - **Stepping in, the newest copy counts, whoever has it.** If that is the file's, it takes the place of the one in memory.
+    - **If the file can't be read there,** it is tried again after 1, 2, 4 and 4 s. Then the home's files are copied to `unread-<unix seconds>` beside
+      it, and only after that may what is here be saved over that place. The player is told once a session. If the copy fails, that
+      place isn't saved, and the copy is tried again each minute. One copy does for all such places until others' states
+      are written again.
+    - [V, once it has run: `an_old_copy_never_goes_over_a_newer_one`.]
   - **Two older files stay**, `home.bin.1` and `.2`, one of them at least a day old once there is one. **What a player
     deletes, a picture too, stays in the file until the next base and in the older files after that.** Every save since a
     file's base can still be read from it, though nothing offers that yet.
+  - **The home from before an update stays for good.** Some versions of the game write the file in a form that earlier ones can't
+    read, v0.4.0 among them. Before `home.bin` gets another form, it is copied, flushed, to `home.bin.before-update-<unix seconds>`,
+    which no save replaces or deletes. Without that copy (a full disk) the home keeps the form it has. To play on in an earlier version,
+    copy that file over `home.bin` with the game closed. If neither `home.bin` nor its older files can be read, the
+    newest such copy is what opens. What was in it stays in it, also what the player deletes later.
   - **Keeping or moving an object from another domain** writes only that object. The whole home is read once per visit, on
     a thread of its own, by whichever comes first: My Domain's page or the first keep. After that, each read takes in only
     what was added to the file, by another instance too; a file that was replaced is read whole again.
@@ -1622,7 +1659,7 @@ the user's rulings, 11-27; @coordinator-opus).
   `content.bin`, with its older saves beside it. This one makes `home.bin` from it at the first open and never writes
   any of those files, so an older version goes on opening the home from before, and nothing it does reaches the newer
   one.
-  - **The pick** is `home.bin`, its older saves, then `content.bin` and its older saves: so a `home.bin` damaged straight
+  - **The pick** is `home.bin`, its older saves, the copies from before an update, then `content.bin` and its older saves: so a `home.bin` damaged straight
     after the move still opens the home from before it. Only when none decodes does the home start over.
   - **`home.from`** holds the hash of the `content.bin` the home was made from, or `none`. It is written before
     `home.bin`, so a stop between the two only means the move is made again. When `content.bin` differs from it at a later
@@ -1676,16 +1713,25 @@ the user's rulings, 11-27; @coordinator-opus).
   built meanwhile, or a place gets the real state that was missing. Until an admin agrees, nothing is joined (world-model.md 3.5d).
   - **A card on the Sessions page,** at every admin: who was apart, for how long, where, and how much either side made. Its button,
     Join them, is held until it fills. If the two can't be joined, there is one button for each that could stay. There is no "later":
-    the card waits. Above several that wait there is Join all, the same as a yes to each; a card that comes up meanwhile isn't in it.
+    the card waits. If it turns out only after a yes that they can't be joined, the card asks which one stays, and the versions that are
+    saved already do for that. Above several that wait there is Join all, the same as a yes to each; a card that comes up meanwhile isn't in it.
   - **Both versions are on that admin's disk before the yes is signed** (`home::sides`), as saved versions of the domain with the cells
     they are of. If they can't be kept, nothing is signed, and the card says so; another admin can press instead.
-  - **The simulation never waits for the disk,** and the card says how far the joining is.
+  - **The simulation never waits for the disk,** also not where more places come in after the yes: joining waits until both versions have
+    them, or the admin reads that they couldn't be added. And the card says how far the joining is.
 - **Putting a place back** (`crate::put_back`): a saved version of a place has a button for it on the Domains page, for an admin of that
   domain while it is open. The first press opens the version and says how many things would come back and how many would go. Held until
   it fills, it keeps how the place is now as a version too, and only then the first portion is signed (world-model.md 7.8c). The page
-  says how many things are back. Whatever ends it halfway, pressing again does the rest.
+  says how many things are back, and its button stops it between two portions. Whatever ends it halfway, pressing again does the rest. An
+  admin who is too far away from the place reads that at the first press.
   [V `a_place_comes_back_in_portions_and_can_go_forward_again`, `what_ends_halfway_goes_on_with_another_press`,
+  `what_moves_after_it_came_back_isn_t_brought_again`, `it_can_be_stopped`,
   `nothing_is_signed_without_keeping_how_it_is`]
+- **Where only a part of a domain is loaded,** Keep, Take out and saving as a file work for whatever is here with all its parts
+  (world-model.md 2.5). Otherwise the page says "Not all of the House is here. Go closer and try again.", or, of a guess, "The
+  House may still change. Try again in a moment." If more can stand loose on it than what came along, or a material isn't here, the
+  line says so: "(anything loose on it farther away isn't in your copy)", "(one of its materials isn't here, so that part is
+  plain grey in your copy)".
 - **Everyone's changes count:** the home is saved as it stands, so whatever another player in it leaves, moves or
   deletes is saved too, like the owner's own changes.
 - **What is saved** (C4): every top-level object and its subtree, except the home's scenery (floor, lamp, `World
@@ -1787,7 +1833,8 @@ so.
   matching glyph, and the page says which ("Mic off: no one hears you"). The world mic is open by default (Q14).
 - **Kin** (`crate::people_page`, a pe-render list page) lists the other players in the shown frame: those with a
   body (`FrameView::heads`, not `own`) and the owners of the hands that aren't this player's, so a world without
-  bodies lists them too. Each shows as "Player" and the first 4 bytes of their key until contacts give names. The selected player's right panel
+  bodies lists them too. In a domain with a range it also has everybody else who is in the domain (`player_name::others`), with
+  "far away" in their row: they can be muted, given rights or removed like anybody. Each shows as "Player" and the first 4 bytes of their key until contacts give names. The selected player's right panel
   has Quieter, Louder (10 % steps, 0 to 200 %) and Mute, written to `voice.player.<member key>.volume` and `.muted`;
   the row shows the value, and a muted row is greyed. A player keeps their button ids for the page's life, so a press
   names the player who was shown. The list is read only while Kin shows.
@@ -2251,6 +2298,13 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   thread). A change made while this machine is behind waits, for as long as the session runs, and its line says so
   ("LAN and VPN only: turning it off…"). A newer change of the same setting takes its place. One that was sent, with no
   answer in time, is followed until the world shows it, and sent again after 10 s if the world doesn't show it by then.
+- **How far things are there** (regions; world-model.md 3.5b) is a section of its own after Access, "Distance", in a game that has
+  such domains: **Near** (2 cells), **Far** (4) and **Everything**, one row with a sentence for each (`sessions_page::range_says`).
+  It is an ordinary edit of `SimRange` on `/World settings`, an admin's only, and counts for everybody in the domain. In a domain
+  that is all there "Everything" is that. In one that runs with a range it is the widest one, about 250 m for ordinary things, and
+  the row's sentence says that the whole domain is there once everybody has left and it's opened again. While things around the
+  player are still on their way, the sentence is "More is on its way." Another number of cells, set by an agent, is shown as one,
+  with none of the three marked. A home keeps its range in `domain.toml` (`range = 2`); without the line it is whole.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world
@@ -2507,6 +2561,14 @@ list. References to the Sessions page below refer to this atlas.
   whole; the page says how many. What world logic made is nobody's. It is grey for an admin's things, who may have built the
   domain (somebody away: by the role an admin chose, or whether they held Admin or let friends in before). It reads the
   whole world once to count and up to four times to delete, off the frame's thread and only at those presses.
+  - **In a domain with a range** nobody has all of it (`WorldSnapshot::has_everything`), so the second press signs one act for the whole
+    domain, `Input::Clear` (world-model.md 7.8b). What runs loses their things at once, what stands still when somebody goes
+    there. The question says "at least 214 things", by what is near, and that it can't be undone; it's asked with nothing near too
+    [V, once they have run: `what_is_near_is_not_taken_for_the_whole_domain`,
+    `what_somebody_made_far_away_is_gone_when_a_player_gets_there`].
+  - **The same question elsewhere:** Clear and Clear what I added take what is near and say that there may be more farther away. A
+    domain's list says that it has the things around the player. The hint before leaving never says that somebody has all of the
+    domain. While a whole world is still arriving in portions (`is_part`), counting and clearing wait as before.
 - **Buttons follow the rights** (`crate::may`): one that can't work is grey and the page says why. Access and Invite are the
   admins'; **Take out** and the Archive's **Import** need the right to bring things. Nothing rests on it: the world refuses
   what may not be, and while the table isn't known every button looks open.
@@ -2752,7 +2814,7 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   session's worker runs. The net hook checks once a second, after it sets the card,
   whose network level bounds browsing (pe-net enforces it). A world not in yet keeps the last browsable known.
 - **Off the frame and the network threads:** the hook hands each request to the session's worker (`Serve`), which
-  runs below normal priority and answers from the session's newest published snapshot; the hook sends the answers on
+  steps back behind the game's threads (on Linux only, see replica.md, "Threaded") and answers from the session's newest published snapshot; the hook sends the answers on
   its next tick. At most 16 wait; past that the answer is `Busy`.
 - **One answer for every reason it won't answer**, `Unavailable`: not browsable, not answering here, its world isn't in,
   another line (the card's, `StatusCard::line`) or another build. So nothing is probed.
@@ -2775,7 +2837,9 @@ session's socket, connected sessions too, from its own replica; nothing is a wor
   change's caps, 8 KiB and 768 KiB), which keeps a copy far under pe-net's `L_browse_copy`. A root that isn't is listed
   so, and its copy is refused `TooLarge` before anything is copied. Slice 3b's row inserts a listed copy. An object that
   holds a file (a picture, a sound) is never placeable, since only members fetch a file's bytes: the list says so, its copy
-  is refused `Files`, and the page says "Join this domain to take out an object with files".
+  is refused `Files`, and the page says "Join this domain to take out an object with files". One that this machine hasn't got all
+  of, in a domain of which it has only a part, or that is a guess (world-model.md 2.5), is listed as placeable and refused
+  `NotHere` when asked for: "Not all of the House is loaded in Sam's domain now. Join it and go there to take it out".
 - **Copies taken from this machine:** each copy served is noted on this machine only, in `copies-taken.txt` beside the
   identity: who (the key), what (the object's name), how often and when last; repeats of one key and object fold into
   one line, at most 1,000 lines, newest first. A copy is noted when its answer is built, so a copy whose transfer was

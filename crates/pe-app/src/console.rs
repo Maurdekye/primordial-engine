@@ -2,7 +2,7 @@
 //! and SIGHUP on unix. The first request runs the same graceful quit as the end of a run, so a member in a shared
 //! world leaves (its `Leave` goes out and it votes until the others confirm, or the quit's bound passes) instead of
 //! vanishing and stalling the others' finality. A second request ends the process at once, which is also how a quit
-//! already under way is cut short (`SimThread::leave_and_stop`).
+//! already under way is cut short (`SimThread::leave_and_stop`). Only what nobody else has is written first ([`crate::left_apart`]).
 //!
 //! The shutdown runs exactly once, on whichever thread gets it first ([`Quit`] takes it out of its slot):
 //! - before pe-app has a shutdown to run (setting up, or waiting for an invite's reply code), a request exits at once;
@@ -216,6 +216,7 @@ impl Quit {
     fn handle_from(self: &Arc<Self>, closing: bool, why: &str) {
         match self.request() {
             Action::ExitNow => {
+                crate::left_apart::waits();
                 crate::log::end_at_once();
                 #[cfg(test)]
                 if let Some((_, gate)) = EXIT_RACE.get() {
