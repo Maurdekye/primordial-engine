@@ -415,6 +415,12 @@ pub fn newer_format(head: &[u8]) -> Option<u16> {
     (!is_log(head) && v != GOES_ON && v > crate::content::VERSION).then_some(v)
 }
 
+/// The form of the saved home that starts with `head`, in one piece or growing: a build from before that form can't read it. A home in
+/// several files has one form.
+pub fn form(head: &[u8]) -> Option<u16> {
+    version(head).map(|v| if v == GOES_ON { TABLES } else { v })
+}
+
 /// Whether `head` starts a growing file that this build reads.
 pub fn is_log(head: &[u8]) -> bool {
     version(head).is_some_and(known)
@@ -1647,7 +1653,7 @@ impl State {
             unsure: self.unsure.things.iter().map(|(n, s)| (*n, Some(*s))).collect(),
             unsure_cells: self.unsure.cells.iter().map(|(c, s)| (*c, Some(*s))).collect(),
             absent: self.unsure.absent.iter().map(|(n, s)| (*n, Some(*s))).collect(),
-            freed: self.freed.iter().map(|(x, r)| (*x, Some(*r))).collect(),
+            freed: self.freed.iter().map(|(x, r)| (x, Some(r))).collect(),
             ..Change::default()
         }
     }

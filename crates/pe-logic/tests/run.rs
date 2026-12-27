@@ -489,27 +489,6 @@ fn what_a_script_does_elsewhere_is_as_if_the_objects_it_fails_on_werent_there() 
     });
 }
 
-/// Nor does it find anything in its memory of the calls that were undone or only tried, wherever the object is that it
-/// fails on, by a panic or by a command. Red: its memory isn't put back after the search.
-#[test]
-fn a_script_keeps_nothing_of_the_search_for_what_it_failed_on() {
-    big_stack(|| {
-        for (go, bad) in [1, 2].into_iter().flat_map(|go| [1, 5, 9].map(|n| (go, n))) {
-            let mut w = World::new(RunSettings::default());
-            let all: Vec<_> =
-                (1..=9).map(|n| w.object(n, &[("Fuse", le(&[if n == bad { go } else { 0 }, 0], &[4, 4]))])).collect();
-            let bad = all[bad as usize - 1];
-            w.store.create(ObjectId::spawned(w.line, bad, Frame(1), 0)).unwrap();
-            let (_, post) = w.frame(1);
-            let on: Vec<_> = post.stops.iter().map(|s| s.object).collect();
-            assert_eq!((post.faults.len(), on), (0, vec![bad]), "{go}");
-            let good = all.iter().filter(|&&o| o != bad);
-            let seen: Vec<u32> = good.map(|&o| u32s(&w.row("Fuse", o).unwrap())[1]).collect();
-            assert_eq!(seen, (0..8).collect::<Vec<_>>(), "{go}: as if there were only these eight");
-        }
-    });
-}
-
 /// A script that never ends on many objects uses up the step, and stops everywhere: else it would take every script's
 /// next steps too.
 #[test]

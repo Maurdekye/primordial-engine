@@ -48,9 +48,15 @@ pub struct Part {
 }
 
 impl Part {
-    /// What `who` has of the world in `snap`, or this machine with `None`; `None` for all of it. That costs nothing in a
-    /// world that is whole.
+    /// What `who` has of the world in `snap`, or this machine with `None`; `None` for all of it. Where every player holds the whole domain
+    /// ([`pe_world::here::SOME_LACK_PARTS`]) that is all of it, however far away and whatever the map of cells says is right by now: so what is far, or
+    /// too small to be near anybody, is found and changed from a list.
     pub fn of(snap: &Arc<WorldSnapshot>, who: Option<MemberKey>) -> Option<Part> {
+        if pe_world::here::SOME_LACK_PARTS { Part::within(snap, who) } else { None }
+    }
+
+    /// The same where somebody may lack a part of the domain. It costs nothing in a world that is whole.
+    pub(crate) fn within(snap: &Arc<WorldSnapshot>, who: Option<MemberKey>) -> Option<Part> {
         let all = Some(Range::everywhere(pe_core::Frame(0)));
         let range = match (snap.ranges(), who) {
             (Some(ranges), Some(who)) => ranges.range(&who).cloned(),
@@ -363,7 +369,7 @@ pub(crate) mod tests {
     }
 
     fn view(w: &World, who: MemberKey) -> WorldView {
-        WorldView::of(w.snapshot(pe_core::Frame(4)), None, who.into())
+        WorldView::within(w.snapshot(pe_core::Frame(4)), None, who.into())
     }
 
     fn named(v: &WorldView, ids: &[ObjectId]) -> Vec<String> {
@@ -488,9 +494,10 @@ pub(crate) mod tests {
         assert!(whole(&used, 60) && whole(&used, 61));
     }
 
-    /// A house is copied with what is loose in it, in a real world: the button on its wall works the copied door, and the crate on a
-    /// crate on its shelf has the copied shelf in view. What hangs on it farther away stays out. Undone, nothing of it is left, and
-    /// the house is as it was. Red without the links from one copy to another.
+    /// A house is copied with all that hangs on it, in a real world, however far away and out of range: the button on its wall works
+    /// the copied door, and the crate on a crate on its shelf has the copied shelf in view. Undone, nothing of it is left, and the
+    /// house is as it was. A change to what is copied, earlier in the same change, is in the copy. Red with the links left as they
+    /// were.
     #[test]
     fn a_copied_house_works_like_the_first_one() {
         use pe_world::edit::{Actor, Transaction};
@@ -538,42 +545,52 @@ pub(crate) mod tests {
         let ops = json!([linked(41, [43, 10]), linked(45, [42, 44]), linked(43, [41, 43])]);
         let (_, _, _, before) = done(&w.snapshot(pe_core::Frame(4)), 1, ops);
 
-        let ops = json!([{"op": "duplicate", "id": text(40), "parent": text(35)}]);
-        // Not after a change to what it is linked to or made of, in the same change. Nor after it was taken out of a folder, which
-        // brings along all that is in it.
-        let set = |n, field, value| json!({"op": "set", "id": text(n), "field": field, "value": value});
-        for (first, n) in [
-            (set(41, "Links.two", json!([text(10), null])), 40),
-            (set(43, "Body.kind", json!("static")), 40),
-            (json!({"op": "reparent", "id": text(48), "parent": text(35)}), 48),
-        ] {
-            let copy = json!({"op": "duplicate", "id": text(n), "parent": text(35)});
-            let tx = serde_json::from_value(json!({ "label": "t", "ops": [first, copy] })).unwrap();
-            let f = crate::resolve::resolve_tx(&see(&before), &tx, &|_| None).unwrap_err();
-            assert_eq!((f.code, f.op), (pe_seams::world_api::RefusalCode::Invalid, Some(1)), "{first}: {}", f.message);
-        }
-        let (made, undo, said, after) = done(&before, 2, ops);
-        let names: Vec<_> = made.iter().map(|x| after.info(*x).unwrap().name.unwrap()).collect();
-        assert_eq!(names, ["House", "Button", "Shelf", "Door", "Crate", "Small crate"]);
+        let copy = |n| json!({"op": "duplicate", "id": text(n), "parent": text(35)});
+        let (made, undo, said, after) = done(&before, 2, json!([copy(40)]));
+        let names = |s: &WorldSnapshot, made: &[CoreId]| -> Vec<String> {
+            made.iter().map(|x| s.info(*x).unwrap().name.unwrap()).collect()
+        };
+        let whole = ["House", "Button", "Shelf", "Crate", "Small crate", "Door", "Far crate"];
+        assert_eq!(names(&after, &made), whole);
         let above: Vec<_> = made.iter().map(|x| after.parent(*x).unwrap()).collect();
-        assert_eq!(above, [id(35), made[0], made[0], made[0], made[2], made[4]]);
-        let two = |x: CoreId| see(&after).fields(x.into(), "Links", &ObjRef("parent".into())).unwrap()["two"].clone();
+        assert_eq!(above, [id(35), made[0], made[0], made[2], made[3], made[0], made[0]]);
+        let read = |s: &Arc<WorldSnapshot>, x: CoreId, of: &str, field: &str| {
+            see(s).fields(x.into(), of, &ObjRef("parent".into())).unwrap()[field].clone()
+        };
+        let two = |x| read(&after, x, "Links", "two");
         let ids = |of: [CoreId; 2]| json!(of.map(|x| ObjectId::from(x).to_string()));
-        assert_eq!(two(made[1]), ids([made[3], id(10)]), "it works its own door, and the box they share");
-        assert_eq!(two(made[5]), ids([made[2], made[4]]));
-        assert_eq!(two(made[3]), ids([made[1], made[3]]));
+        assert_eq!(two(made[1]), ids([made[5], id(10)]), "it works its own door, and the box they share");
+        assert_eq!(two(made[4]), ids([made[2], made[3]]));
+        assert_eq!(two(made[5]), ids([made[1], made[5]]));
         assert_eq!(two(id(41)), ids([id(43), id(10)]), "the first one is as it was");
-        assert_eq!(
-            said.unwrap(),
-            "Copied \"House\" and the 2 loose things on it that are here. Anything farther away isn't copied. The copy \
-             is still linked to one thing that wasn't copied."
-        );
+        assert_eq!(said, None, "all of it was copied");
 
         let undo = Transaction::decode(&undo.unwrap()).unwrap();
         let (o, back) = after.dry_run_state(after.frame(), &draft(3), &undo);
         assert!(matches!(o, pe_seams::Outcome::Applied { .. }), "{o:?}");
         assert!(made.iter().all(|x| back.info(*x).is_none()));
         assert_eq!(back.all(), before.all());
+
+        // After a change to what it is linked to or made of, in the same change, and after it was taken out of a folder.
+        let set = |n, field, value| json!({"op": "set", "id": text(n), "field": field, "value": value});
+        let shelf = set(41, "Links.two", json!([text(42), text(10)]));
+        let (made, _, _, after) = done(&before, 4, json!([shelf, copy(40)]));
+        assert_eq!(names(&after, &made), whole);
+        assert_eq!(read(&after, made[1], "Links", "two"), ids([made[2], id(10)]), "the new link, to its own shelf");
+        assert_eq!(read(&after, id(41), "Links", "two"), ids([id(42), id(10)]));
+        let (made, _, _, after) = done(&before, 5, json!([set(43, "Body.kind", json!(body_kind::STATIC)), copy(40)]));
+        assert_eq!(names(&after, &made), whole);
+        assert_eq!(
+            [made[5], id(43)].map(|x| read(&after, x, "Body", "kind")),
+            [json!(body_kind::STATIC), json!(body_kind::STATIC)]
+        );
+        let out = json!({"op": "reparent", "id": text(48), "parent": text(35)});
+        let (made, _, _, after) = done(&before, 6, json!([out, copy(48)]));
+        assert_eq!(names(&after, &made), ["Hutch", "Rabbit"]);
+        assert_eq!(
+            [made[0], made[1], id(48), id(49)].map(|x| after.parent(x).unwrap()),
+            [id(35), made[0], id(35), id(48)]
+        );
     }
 
     /// Which fields hold links, and which links an edit can point elsewhere: not those of a script's earlier version, and none to
@@ -605,13 +622,27 @@ pub(crate) mod tests {
         assert_eq!((is(20.0), is(64.0)), (Is::Here, Is::Arriving));
     }
 
+    /// Every player holds the whole domain: an agent and a panel are shown all of it, also what is out of range, and while the map of cells doesn't have
+    /// everything as right. Red with what is in range alone, and with the map asked whether all is here: it isn't said so where there is a range.
+    #[test]
+    fn everybody_is_shown_the_whole_domain() {
+        let mut w = town();
+        for here in [w.here().clone(), without(&[-2], &[2])] {
+            w.set_here(here);
+            let v = WorldView::of(w.snapshot(pe_core::Frame(4)), None, ALICE.into());
+            assert!(v.reach().is_none());
+            assert_eq!(named(&v, &v.all()), ["Near box", "Edge box", "Past box", "Town", "Near lamp", "Far lamp"]);
+            assert_eq!(named(&v, &v.children(id(20).into())), ["Near lamp", "Far lamp"]);
+        }
+    }
+
     /// With the whole world here and in everybody's range there is no part, and nothing is worked out.
     #[test]
     fn a_whole_world_has_no_part() {
         let mut w = World::new(1, BlobStore::default());
         w.set_member(ALICE, 0);
-        assert!(Part::of(&w.snapshot(pe_core::Frame(0)), Some(ALICE)).is_none());
+        assert!(Part::within(&w.snapshot(pe_core::Frame(0)), Some(ALICE)).is_none());
         w.set_here(Here::only_from(ORDINARY));
-        assert!(Part::of(&w.snapshot(pe_core::Frame(0)), Some(ALICE)).is_some(), "not all is here");
+        assert!(Part::within(&w.snapshot(pe_core::Frame(0)), Some(ALICE)).is_some(), "not all is here");
     }
 }

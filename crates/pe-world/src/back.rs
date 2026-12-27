@@ -20,10 +20,10 @@ use pe_core::coords::{CellKey, MAX_LEVEL, cell_size};
 use pe_core::{ObjectId, Pos};
 use pe_sim::{ComponentId, Node, Transform};
 
-use crate::components::BlobRef;
+use crate::components::{BlobRef, Protection};
 use crate::content::{empty, object_rows, row_at_rest};
 use crate::edit::{MAX_OPS, Op, Row, Target, Transaction};
-use crate::here::{CellState, Here, Known};
+use crate::here::{CellState, Found, Here, Known};
 use crate::inline;
 use crate::saved_scripts::row_fits;
 use crate::script::is_kept_for_it;
@@ -51,6 +51,9 @@ pub struct Back {
     /// How many things come back, and how many objects go in all.
     pub back: usize,
     pub gone: usize,
+    /// How many things stay though they were made since: somebody protects them, and something older hangs in them that nobody else may
+    /// take out (7.8).
+    pub stuck: usize,
     /// How many rows of scripts are left out: the domain doesn't have that script any more, or in another form.
     pub skipped: usize,
 }
@@ -74,16 +77,21 @@ impl Place<'_> {
             || std::iter::successors(Some(c), |c| Some(c.parent())).take_while(wide).any(|c| cells.contains(&c))
     }
 
-    /// The objects of `w` that lie in it, with everything below them, but for the domain's own (`w`'s settings and floor) and
-    /// players' bodies.
+    /// The objects of `w` that lie in it, with everything below them, also what is in a folder, but for the domain's own (`w`'s settings and
+    /// floor) and players' bodies.
     fn objects(&self, w: &World) -> BTreeSet<ObjectId> {
         let cells: BTreeSet<CellKey> = self.cells.iter().copied().collect();
         let (s, places) = (w.store(), w.places());
         let own = w.with_all_below(crate::preset::home::scenery_ids());
         let here = s.objects().filter(|&x| places.cell(x).is_some_and(|c| self.has(&cells, c)));
         let all = w.with_all_below(here.collect::<Vec<_>>());
-        all.into_iter().filter(|&x| !own.contains(&x) && !w.inert(x) && of_no_body(w, x)).collect()
+        all.into_iter().filter(|&x| !own.contains(&x) && of_no_body(w, x)).collect()
     }
+}
+
+/// Whether `x` has a protection of its own.
+fn protects(s: &pe_sim::SimStore, x: ObjectId) -> bool {
+    s.get::<Protection>(x).is_some()
 }
 
 /// Whether `x` is no player's body or hand, and in none.
@@ -95,6 +103,13 @@ impl Back {
     /// What it takes for `now` to have in `place` what `was` has there, the version opened as a world of its own. It goes over all
     /// of both worlds, for whoever asks for it.
     pub fn of(now: &World, was: &World, place: &Place<'_>) -> Back {
+        Back::of_rest(now, was, place, &BTreeSet::new(), false)
+    }
+
+    /// [`Back::of`] but for the things `over`, which came back already, or can't, or can't go: they are left as they are by now.
+    /// Something falls, a script moves it or somebody takes it, and it would be brought again and again, and nothing after it ever.
+    /// `apart`: whatever needn't go together is an edit of its own, to find the one that is refused.
+    pub fn of_rest(now: &World, was: &World, place: &Place<'_>, over: &BTreeSet<ObjectId>, apart: bool) -> Back {
         let mut out = Back::default();
         let (want, here) = (place.objects(was), place.objects(now));
         let (ws, ns) = (was.store(), now.store());
@@ -111,12 +126,14 @@ impl Back {
             let all: Vec<ObjectId> = ws.subtree(top).into_iter().filter(|x| want.contains(x)).collect();
             // Under a group that lies elsewhere, if that is still there.
             let under = ws.parent(top).filter(|&p| ns.exists(p) && !here.contains(&p));
-            let wants = |x: ObjectId| {
+            // Nobody puts anything into a group that somebody protects but its owner (7.8): from there it comes back by itself.
+            let put = under.filter(|&p| now.protected_by(p).is_none());
+            let wants = |x: ObjectId, under: Option<ObjectId>| {
                 let (mut rows, skipped) = rows_of(was, now, x);
                 // Where it stood, also if the group has moved since or isn't there any more.
                 let frame = |w: &World| ws.parent(top).and_then(|p| w.store().world_transform(p));
                 if x == top
-                    && frame(was) != frame(now)
+                    && (frame(was) != frame(now) || under.is_none() && ws.parent(x).is_some())
                     && let Some(t) = ws.world_transform(x)
                     && let Some(r) = rows.iter_mut().find(|r| r.component == ComponentId::TRANSFORM)
                 {
@@ -125,24 +142,26 @@ impl Back {
                 }
                 (rows, skipped)
             };
-            let parent = |x: ObjectId| if x == top { under } else { ws.parent(x) };
-            let as_it_was = |x: ObjectId| {
+            let parent = |x: ObjectId, under| if x == top { under } else { ws.parent(x) };
+            let as_it_was = |x: ObjectId, under| {
                 let (a, b) = (ws.node(x), ns.node(x));
                 here.contains(&x)
-                    && ns.parent(x) == parent(x)
-                    && (parent(x).is_none() || a.place == b.place)
+                    && ns.parent(x) == parent(x, under)
+                    && (parent(x, under).is_none() || a.place == b.place)
                     && a.creator == b.creator
                     && !is_held(x)
-                    && same_rows(&wants(x).0, &rows_of(now, now, x).0)
+                    && same_rows(&wants(x, under).0, &rows_of(now, now, x).0)
             };
-            if all.iter().all(|&x| as_it_was(x)) {
+            if all.iter().any(|x| over.contains(x))
+                || [under, put].iter().any(|&u| all.iter().all(|&x| as_it_was(x, u)))
+            {
                 continue;
             }
             let ops = all.iter().map(|&x| {
-                let (n, (rows, skipped)) = (ws.node(x), wants(x));
+                let (n, (rows, skipped)) = (ws.node(x), wants(x, put));
                 out.skipped += skipped;
-                let index = parent(x).map(|_| n.place);
-                let parent = parent(x).map_or(Target::Root, Target::Existing);
+                let index = parent(x, put).map(|_| n.place);
+                let parent = parent(x, put).map_or(Target::Root, Target::Existing);
                 Op::Bring { id: x, parent, index, creator: n.creator, made: n.made, rows }
             });
             things.insert(top, ops.collect());
@@ -155,11 +174,30 @@ impl Back {
         let parted = Node::made_at(place.parted).max(1);
         let goes =
             |x: ObjectId| !want.contains(&x) && (removed.contains(&x) || ns.node(x).made >= parted) && !is_held(x);
-        let gone: BTreeSet<ObjectId> = here.iter().copied().filter(|&x| goes(x)).collect();
+        let left = |x: ObjectId| std::iter::successors(Some(x), |&a| ns.parent(a)).any(|a| over.contains(&a));
+        let mut gone: BTreeSet<ObjectId> = here.iter().copied().filter(|&x| goes(x) && !left(x)).collect();
+        // Nobody but its owner takes out of a protected thing what others made.
+        let stuck: Vec<ObjectId> = (gone.iter().copied())
+            .filter(|&x| now.protected_by(x).is_some())
+            .filter(|&x| ns.children(x).any(|c| !gone.contains(&c) && !called.contains_key(&c) && !protects(ns, c)))
+            .collect();
+        for x in stuck {
+            let top = std::iter::successors(Some(x), |&a| ns.parent(a).filter(|p| gone.contains(p))).last();
+            let Some(top) = top.filter(|t| gone.contains(t)) else { continue };
+            ns.subtree(top).iter().for_each(|x| {
+                gone.remove(x);
+            });
+            out.stuck += 1;
+        }
         out.gone = gone.len();
         let stays = |x: &ObjectId| !gone.contains(x) && !called.contains_key(x);
+        // What comes back out of a protected one is out of it once it is there. Until then that one can't go.
+        let waits = |top: ObjectId| {
+            let mut all = ns.subtree(top).into_iter().filter(|x| called.contains_key(x));
+            all.any(|x| now.protected_by(x).is_some() && !protects(ns, x))
+        };
         let mut going: BTreeMap<ObjectId, Vec<Op>> = BTreeMap::new();
-        for &top in gone.iter().filter(|&&x| ns.parent(x).is_none_or(|p| !gone.contains(&p))) {
+        for &top in gone.iter().filter(|&&x| ns.parent(x).is_none_or(|p| !gone.contains(&p)) && !waits(x)) {
             let loose = |x: &ObjectId| stays(x) && ns.parent(*x).is_some_and(|p| !stays(&p));
             let loose = ns.subtree(top).into_iter().filter(loose);
             let mut ops: Vec<Op> = loose
@@ -180,7 +218,7 @@ impl Back {
 
         let mut batch = Batch::default();
         let mut portion = |batch: &mut Batch| {
-            let Some(edit) = batch.end(was) else { return };
+            let Some(edit) = batch.end(was, now) else { return };
             let ids: BTreeSet<ObjectId> = edit
                 .ops
                 .iter()
@@ -204,19 +242,19 @@ impl Back {
             let first: Vec<ObjectId> = going.keys().copied().filter(meets).collect();
             let mut ops: Vec<Op> = first.iter().flat_map(|x| going.remove(x).unwrap_or_default()).collect();
             ops.extend(together.iter().flat_map(|x| things.remove(x).unwrap_or_default()));
-            if batch.is_full_with(&ops, was) {
+            if batch.is_full_with(&ops, now, apart) {
                 portion(&mut batch);
-            }
-            batch.take(ops, was);
-        }
-        portion(&mut batch);
-        for ops in going.into_values() {
-            if batch.is_full_with(&ops, now) {
-                out.goes.extend(batch.end(now));
             }
             batch.take(ops, now);
         }
-        out.goes.extend(batch.end(now));
+        portion(&mut batch);
+        for ops in going.into_values() {
+            if batch.is_full_with(&ops, now, apart) {
+                out.goes.extend(batch.end(was, now));
+            }
+            batch.take(ops, now);
+        }
+        out.goes.extend(batch.end(was, now));
         out
     }
 
@@ -244,19 +282,60 @@ fn same_rows(a: &[Row], b: &[Row]) -> bool {
         })
 }
 
+impl World {
+    /// (`regions/101`) The edit that puts things where they are here, also for whoever has them otherwise: each of `all` with whether some may not have it at all, so that it is brought whole, with all that hangs on it.
+    /// The first of them, as many as fit in one entry, and at least one. Gives which those are too. What isn't here is passed over.
+    pub fn puts_as_here(&self, all: &[(ObjectId, bool)]) -> (Vec<ObjectId>, Option<Transaction>) {
+        let s = self.store();
+        let brings = |y: ObjectId| {
+            let (n, (rows, _)) = (s.node(y), rows_of(self, self, y));
+            let parent = s.parent(y);
+            let index = parent.map(|_| n.place);
+            let parent = parent.map_or(Target::Root, Target::Existing);
+            Op::Bring { id: y, parent, index, creator: n.creator, made: n.made, rows }
+        };
+        let (mut batch, mut out) = (Batch::default(), Vec::new());
+        for &(x, whole) in all.iter().filter(|(x, _)| s.exists(*x)) {
+            let ops: Vec<Op> = match s.get::<pe_sim::Transform>(x) {
+                _ if whole => s.subtree(x).into_iter().map(brings).collect(),
+                Some(t) => vec![Op::SetRow { id: Target::Existing(x), row: Row::of(t) }],
+                None => continue,
+            };
+            if batch.is_full_with(&ops, self, false) {
+                break;
+            }
+            batch.take(ops, self);
+            out.push(x);
+        }
+        (out, batch.end(self, self))
+    }
+}
+
 /// The rows of `x` as a saved home has them, in the order of their components, those of scripts too that `now` has in the same form;
-/// and how many of a script it hasn't.
+/// and how many of a script it hasn't. One that was changed since has other components, and nobody can write the old ones (7.9): if `x`
+/// has those now, it keeps them as they are.
 fn rows_of(w: &World, now: &World, x: ObjectId) -> (Vec<Row>, usize) {
     let own = object_rows(w, x, None).map(|r| r.0).unwrap_or_default();
     let mut rows: Vec<Row> = own.into_iter().map(|(component, bytes)| Row { component, instance: 0, bytes }).collect();
     let mut skipped = 0;
+    let mut changed: BTreeSet<crate::script::AssetId> = BTreeSet::new();
     let scripts = |d: &&pe_sim::ComponentDesc| d.id().0 >= ComponentId::FIRST_USER && !is_kept_for_it(d.name());
     for d in w.store().registry().iter().filter(scripts) {
         let Some(row) = w.store().get_raw(d.id(), x) else { continue };
-        match now.store().registry().get(d.id()).is_some_and(|n| n.schema_hash() == d.schema_hash() && row_fits(n, row))
-        {
+        let fits = |n: &pe_sim::ComponentDesc| n.schema_hash() == d.schema_hash() && row_fits(n, row);
+        match now.superseded(d.id()).is_ok() && now.store().registry().get(d.id()).is_some_and(fits) {
             true => rows.push(Row { component: d.id(), instance: 0, bytes: row.to_vec() }),
-            false => skipped += 1,
+            false => {
+                skipped += 1;
+                changed.extend(now.script_ids.get(&d.id()));
+            }
+        }
+    }
+    for d in now.store().registry().iter().filter(scripts).filter(|_| !changed.is_empty()) {
+        let its = now.script_ids.get(&d.id()).is_some_and(|a| changed.contains(a));
+        let Some(row) = now.store().get_raw(d.id(), x).filter(|_| its) else { continue };
+        if rows.iter().all(|r| r.component != d.id()) {
+            rows.push(Row { component: d.id(), instance: 0, bytes: row.to_vec() });
         }
     }
     rows.sort_by_key(|r| r.component);
@@ -311,45 +390,59 @@ struct Batch {
     bytes: usize,
 }
 
-/// About how many bytes `ops` take in an entry, with the blobs that travel along from `from`.
-fn size(ops: &[Op], from: &World) -> usize {
+/// About how many bytes `ops` take in an entry for `now`, with the blobs that travel along.
+fn size(ops: &[Op], now: &World) -> usize {
     let rows = |op: &Op| match op {
         Op::Bring { rows, .. } => rows.iter().map(|r| r.bytes.len() + 32).sum::<usize>() + 96,
         _ => 64,
     };
-    let blobs = inline::introduced(from.store().registry(), &Transaction { ops: ops.to_vec(), ..empty() });
+    let blobs = inline::introduced(now.store().registry(), &Transaction { ops: ops.to_vec(), ..empty() });
     ops.iter().map(rows).sum::<usize>() + blobs.iter().map(|b| b.len as usize + 4).sum::<usize>()
 }
 
 impl Batch {
-    fn is_full_with(&self, ops: &[Op], from: &World) -> bool {
-        !self.ops.is_empty() && (self.bytes + size(ops, from) > PORTION || self.ops.len() + ops.len() > MAX_OPS)
+    fn is_full_with(&self, ops: &[Op], now: &World, apart: bool) -> bool {
+        !self.ops.is_empty() && (apart || self.bytes + size(ops, now) > PORTION || self.ops.len() + ops.len() > MAX_OPS)
     }
 
-    fn take(&mut self, ops: Vec<Op>, from: &World) {
-        self.bytes += size(&ops, from);
+    fn take(&mut self, ops: Vec<Op>, now: &World) {
+        self.bytes += size(&ops, now);
         self.ops.extend(ops);
     }
 
-    /// The edit with all that was taken, if there is any.
-    fn end(&mut self, from: &World) -> Option<Transaction> {
+    /// The edit with all that was taken, if there is any. What a script that was changed since names is in `now`.
+    fn end(&mut self, was: &World, now: &World) -> Option<Transaction> {
         let ops = std::mem::take(&mut self.ops);
         self.bytes = 0;
         if ops.is_empty() {
             return None;
         }
         let mut tx = Transaction { ops, ..empty() };
-        let blobs = inline::introduced(from.store().registry(), &tx);
-        tx.inline = blobs.iter().filter_map(|b| from.blobs().get(b)).map(|b| b.to_vec()).collect();
+        let blobs = inline::introduced(now.store().registry(), &tx);
+        let bytes = |b: &BlobRef| was.blobs().get(b).or_else(|| now.blobs().get(b));
+        tx.inline = blobs.iter().filter_map(bytes).map(|b| b.to_vec()).collect();
         tx.inline.sort_by_key(|b| BlobRef::of(b).hash);
         Some(tx)
     }
 }
 
 impl crate::WorldSnapshot {
-    /// [`Back::of`] this world.
-    pub fn back(&self, was: &World, place: &Place<'_>) -> Back {
-        Back::of(&self.world, was, place)
+    /// [`Back::of_rest`] of this world.
+    pub fn back(&self, was: &World, place: &Place<'_>, over: &BTreeSet<ObjectId>, apart: bool) -> Back {
+        Back::of_rest(&self.world, was, place, over, apart)
+    }
+
+    /// Whether any of `ids` is what the edit `by` made of it, so that the edit counted: it is one thing, all of it or nothing.
+    pub fn has_of(&self, by: pe_core::EntryRef, ids: &[ObjectId]) -> bool {
+        let s = self.world.store();
+        ids.iter().any(|&x| s.exists(x) && s.node(x).version_entry == by.0.0)
+    }
+
+    /// What `was` has in the place and this world knows to be deleted, in order. Not what was only carried away: whoever puts the place back
+    /// to how it is now would take that out where it is.
+    pub fn deleted_of(&self, was: &World, place: &Place<'_>) -> Vec<ObjectId> {
+        let gone = |x: &ObjectId| matches!(self.world.find(*x), Found::Gone { .. } | Found::Never);
+        place.objects(was).into_iter().filter(gone).collect()
     }
 
     /// Takes over the blobs that `ids` name in `was`: whoever lacks one that no entry carries asks this machine for it.

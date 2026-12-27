@@ -3,7 +3,7 @@
 
 use pe_seams::acting::{ActAt, ActPlaces, ActsOf, ActsThere, AskActs, MAX_ACT_RUNS};
 use pe_seams::statement::{Lack, MAX_LACKS, MAX_THINGS, Short, Stated, With, are_places};
-use pe_seams::told::{Cause, Leap, MAX_ASKED, MAX_STATE, MAX_TOLD, Said, State, Told};
+use pe_seams::told::{Cause, Leap, MAX_ASKED, MAX_SOUGHT, MAX_STATE, MAX_TOLD, Said, Seen, State, Told};
 use pe_seams::{
     CellKey, ChainHead, ChainId, Class, EntryRef, Frame, Hash, LineId, MAX_MEMBERS, MemberKey, ObjectId, Signature,
     SignedEntry,
@@ -87,7 +87,7 @@ pub fn frame_sig_signing_bytes(line: LineId, s: &FrameSig) -> Vec<u8> {
 
 /// What a [`Statement`]'s signer signs: a domain tag, the line, then the statement without its signature.
 pub fn statement_signing_bytes(line: LineId, s: &Statement) -> Vec<u8> {
-    let mut w = W(b"pe.agree.statement.v1".to_vec());
+    let mut w = W(b"pe.agree.statement.v2".to_vec());
     w.b32(&line.0.0);
     w.statement(s);
     w.0
@@ -136,6 +136,17 @@ pub struct Named {
     pub chain: ChainId,
     pub seq: u64,
 }
+
+/// Which part of all that is told anew a message has ([`Wire::Told`]): the `nr`th from 0 on, of `of`. `id` is the same in all of them, and another one each time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub id: u32,
+    pub nr: u32,
+    pub of: u32,
+}
+
+/// The most parts of one: with about 64 KB each, more than anybody may send at once.
+pub const MAX_PARTS: u32 = 1 << 12;
 
 /// Everything pe-agree sends.
 #[allow(clippy::large_enum_variant)] // decoded one at a time, never stored in bulk
@@ -193,17 +204,23 @@ pub enum Wire {
     Statement(Statement),
     /// (Regions, step 3) What `teller` tells `to` of things that come near them ([`crate::node`]'s `telling`). Unsigned: it is
     /// taken from its teller, or from whom the receiver asked to pass on what is theirs, and what was told is in the
-    /// teller's signed statements. `anew`: all of it from that frame on, in place of what was told before.
+    /// teller's signed statements. `anew`: all of it from that frame on, in place of what was told before; `part`: this is
+    /// one part of that, and it counts once all of them are here.
     Told {
         teller: MemberKey,
         to: MemberKey,
         anew: Option<Frame>,
+        part: Option<Part>,
         told: Vec<Told>,
     },
     /// (Regions, step 3) Ask for states by their hashes ([`pe_seams::told::state_hash`]), at most [`MAX_ASKED`].
     FetchStates(Vec<Hash>),
     /// (Regions, step 3) The answer: those the sender has.
     States(Vec<State>),
+    /// (Regions, step R) Ask where the receiver last saw these things, at most [`MAX_SOUGHT`].
+    Sought(Vec<ObjectId>),
+    /// (Regions, step R) The answer, `None` for what the sender knows nothing of. A hint, so unsigned.
+    Seen(Vec<(ObjectId, Option<Seen>)>),
     /// (Regions, step 5) Entries of `author`'s own for `to`, each with its number among all that went to them. `named`: what is
     /// under other numbers asked for, no longer in its memory. From its author, or from whom the receiver asked to pass on what
     /// is theirs.
@@ -226,6 +243,25 @@ pub enum Wire {
     FetchActs(AskActs),
     /// (Regions, step 5) The answer. Only names: what is new to whoever asked, they ask for by [`Wire::FetchRange`].
     Acts(ActsThere),
+    /// (Every player holds the whole domain) Whoever joins asks the receiver what of its own `chain` past `after`, stamped before `before`, is for everybody ([`crate::node`]'s
+    /// `for_all`).
+    FetchForAll {
+        chain: ChainId,
+        after: u64,
+        before: Frame,
+    },
+    ForAll(ForAll),
+}
+
+/// What of its sender's `chain` past `after` is for everybody, up to `through` (a place and the id of what is there): there is nothing else. `None` if the sender can't say. `more`: the next is asked for
+/// from there. Unsigned: it is taken from the chain's author alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForAll {
+    pub chain: ChainId,
+    pub after: u64,
+    pub through: Option<(u64, EntryRef)>,
+    pub more: bool,
+    pub entries: Vec<SignedEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,11 +285,14 @@ const T_TOLD: u8 = 28;
 const T_STATES: u8 = 29;
 const T_FETCH_STATES: u8 = 30;
 const T_FETCH_NUMBERS: u8 = 31;
-// 32 and 33 ask where a thing was last seen (regions, step R).
+const T_SOUGHT: u8 = 32;
+const T_SEEN: u8 = 33;
 const T_NUMBERED: u8 = 34;
 const T_COUNTS: u8 = 35;
 const T_FETCH_ACTS: u8 = 36;
 const T_ACTS: u8 = 37;
+const T_FETCH_FOR_ALL: u8 = 38;
+const T_FOR_ALL: u8 = 39;
 
 struct W(Vec<u8>);
 
@@ -312,17 +351,18 @@ impl W {
         }
     }
     fn statement(&mut self, s: &Statement) {
-        let Stated { frame, settled, actions, common, with, lacks, open, more, vouched } = &s.stated;
+        let Stated { frame, settled, from, actions, common, with, lacks, open, more, vouched, copies } = &s.stated;
         self.b32(&s.signer.0);
         self.u64(s.number);
         self.u64(frame.0);
         self.var(u128::from(frame.0.saturating_sub(settled.0)));
+        self.var(u128::from(frame.0.saturating_sub(from.0)));
         self.b32(&actions.0);
         self.short(common);
         self.u8(with.len() as u8);
-        for With { member, both, told, got, acts, since } in with {
+        for With { member, both, left, told, got, acts, since } in with {
             self.b32(&member.0);
-            for h in [both, told, got, acts] {
+            for h in [both, left, told, got, acts] {
                 self.short(h);
             }
             self.var(u128::from(since.0));
@@ -331,6 +371,11 @@ impl W {
         self.things(open);
         self.u8(u8::from(*more));
         self.things(vouched);
+        self.var(copies.len() as u128);
+        for (x, right) in copies {
+            self.thing(x);
+            self.var(u128::from(frame.0.saturating_sub(right.0)));
+        }
     }
     fn thing(&mut self, x: &ObjectId) {
         self.0.extend_from_slice(&x.to_u128().to_le_bytes());
@@ -343,16 +388,17 @@ impl W {
     fn told(&mut self, all: &[Told]) {
         self.var(all.len() as u128);
         let mut last = 0;
-        for Told { at, what, said, state, leap } in all {
+        for Told { at, what, said, state, leap, apart } in all {
             self.signed_var(i128::from(at.0) - last);
             last = i128::from(at.0);
             self.thing(what);
             let Some(Said { hash, open, large }) = said else {
-                self.u8(0);
+                self.u8(u8::from(*apart) << 5);
                 continue;
             };
-            let [open, has, leaps, large] = [*open, state.is_some(), leap.is_some(), *large].map(u8::from);
-            self.u8(1 | open << 1 | has << 2 | leaps << 3 | large << 4);
+            let [open, has, leaps, large, apart] =
+                [*open, state.is_some(), leap.is_some(), *large, *apart].map(u8::from);
+            self.u8(1 | open << 1 | has << 2 | leaps << 3 | large << 4 | apart << 5);
             self.b32(&hash.0);
             if let Some(b) = state {
                 self.bytes(b);
@@ -488,8 +534,11 @@ impl<'a> R<'a> {
     }
     fn statement(&mut self) -> Result<Statement, DecodeError> {
         let (signer, number, frame) = (MemberKey(self.b32()?), self.u64()?, Frame(self.u64()?));
-        let behind = u64::try_from(self.var()?).map_err(|_| DecodeError)?;
-        let settled = Frame(frame.0.checked_sub(behind).ok_or(DecodeError)?);
+        let earlier = |r: &mut Self| -> Result<Frame, DecodeError> {
+            let behind = u64::try_from(r.var()?).map_err(|_| DecodeError)?;
+            Ok(Frame(frame.0.checked_sub(behind).ok_or(DecodeError)?))
+        };
+        let (settled, from) = (earlier(self)?, earlier(self)?);
         let (actions, common) = (self.hash()?, self.short()?);
         let n = usize::from(self.u8()?);
         if n >= MAX_MEMBERS {
@@ -497,14 +546,16 @@ impl<'a> R<'a> {
         }
         let one = |r: &mut Self| {
             let member = MemberKey(r.b32()?);
-            let [both, told, got, acts] = [r.short()?, r.short()?, r.short()?, r.short()?];
+            let [both, left, told, got, acts] = [r.short()?, r.short()?, r.short()?, r.short()?, r.short()?];
             let since = Frame(u64::try_from(r.var()?).map_err(|_| DecodeError)?);
-            Ok(With { member, both, told, got, acts, since })
+            Ok(With { member, both, left, told, got, acts, since })
         };
         let with = (0..n).map(|_| one(self)).collect::<Result<_, _>>()?;
         let lacks = self.places()?;
         let (open, more, vouched) = (self.things()?, self.flag()?, self.things()?);
-        let stated = Stated { frame, settled, actions, common, with, lacks, open, more, vouched };
+        let n = self.var_count(MAX_THINGS)?;
+        let copies = (0..n).map(|_| Ok((self.thing()?, earlier(self)?))).collect::<Result<_, DecodeError>>()?;
+        let stated = Stated { frame, settled, from, actions, common, with, lacks, open, more, vouched, copies };
         if !stated.is_well_formed(&signer) {
             return Err(DecodeError);
         }
@@ -541,17 +592,17 @@ impl<'a> R<'a> {
             let (at, what) = (Frame(u64::try_from(last).map_err(|_| DecodeError)?), r.thing()?);
             let kind = r.u8()?;
             // What is too large to be sent isn't.
-            if kind > 31 || kind != 0 && kind & 1 == 0 || kind & 20 == 20 {
+            if kind > 63 || kind & 31 != 0 && kind & 1 == 0 || kind & 20 == 20 {
                 return Err(DecodeError);
             }
-            let said = if kind == 0 {
+            let said = if kind & 1 == 0 {
                 None
             } else {
                 Some(Said { hash: r.hash()?, open: kind & 2 != 0, large: kind & 16 != 0 })
             };
             let state = if kind & 4 == 0 { None } else { Some(r.state()?) };
             let leap = if kind & 8 == 0 { None } else { Some(r.leap()?) };
-            Ok(Told { at, what, said, state, leap })
+            Ok(Told { at, what, said, state, leap, apart: kind & 32 != 0 })
         };
         (0..n).map(|_| one(self)).collect()
     }
@@ -659,13 +710,17 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.statement(s);
             w.sig(&s.sig);
         }
-        Wire::Told { teller, to, anew, told } => {
+        Wire::Told { teller, to, anew, part, told } => {
             w.u8(T_TOLD);
             w.b32(&teller.0);
             w.b32(&to.0);
-            w.u8(u8::from(anew.is_some()));
+            let part = part.filter(|_| anew.is_some());
+            w.u8(u8::from(anew.is_some()) + u8::from(part.is_some()));
             if let Some(f) = anew {
                 w.u64(f.0);
+            }
+            if let Some(p) = part {
+                [p.id, p.nr, p.of].iter().for_each(|n| w.u32(*n));
             }
             w.told(told);
         }
@@ -673,6 +728,23 @@ pub fn encode(m: &Wire) -> Vec<u8> {
             w.u8(T_FETCH_STATES);
             w.u32(hashes.len() as u32);
             hashes.iter().for_each(|h| w.b32(&h.0));
+        }
+        Wire::Sought(ids) => {
+            w.u8(T_SOUGHT);
+            w.things(ids);
+        }
+        Wire::Seen(all) => {
+            w.u8(T_SEEN);
+            w.var(all.len() as u128);
+            for (id, seen) in all {
+                w.thing(id);
+                w.u8(u8::from(seen.is_some()));
+                if let Some(Seen { cell, at }) = seen {
+                    w.u8(cell.level as i8 as u8);
+                    cell.c.iter().for_each(|c| w.signed_var(*c));
+                    w.u64(at.0);
+                }
+            }
         }
         Wire::States(all) => {
             w.u8(T_STATES);
@@ -729,6 +801,29 @@ pub fn encode(m: &Wire) -> Vec<u8> {
                     w.u8(2);
                     w.places(cells);
                 }
+            }
+        }
+        Wire::FetchForAll { chain, after, before } => {
+            w.u8(T_FETCH_FOR_ALL);
+            w.b32(&chain.0.0);
+            w.u64(*after);
+            w.u64(before.0);
+        }
+        Wire::ForAll(ForAll { chain, after, through, more, entries }) => {
+            w.u8(T_FOR_ALL);
+            w.b32(&chain.0.0);
+            w.u64(*after);
+            // 0: they can't say. 1: that is all. 2: there is more.
+            w.u8(through.map_or(0, |_| 1 + u8::from(*more)));
+            if let Some((seq, id)) = through {
+                w.u64(*seq);
+                w.b32(&id.0.0);
+            }
+            w.u32(entries.len() as u32);
+            for e in entries {
+                let b = e.encode();
+                w.u32(b.len() as u32);
+                w.0.extend_from_slice(&b);
             }
         }
         Wire::Acts(ActsThere { nr, upto, acts }) => {
@@ -874,6 +969,27 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
             };
             Wire::FetchActs(AskActs { nr, from, to, places })
         }
+        T_FETCH_FOR_ALL => Wire::FetchForAll { chain: ChainId(r.hash()?), after: r.u64()?, before: Frame(r.u64()?) },
+        T_FOR_ALL => {
+            let (chain, after) = (ChainId(r.hash()?), r.u64()?);
+            let says = r.u8()?;
+            let through = match says {
+                0 => None,
+                1 | 2 => Some((r.u64()?, EntryRef(r.hash()?))),
+                _ => return Err(DecodeError),
+            };
+            let n = r.count(MAX_FETCH)?;
+            // Whoever can't say sends nothing, and nobody says that there is less than was asked after.
+            if through.map_or(n > 0, |(seq, _)| seq < after) {
+                return Err(DecodeError);
+            }
+            let mut entries = Vec::with_capacity(n);
+            for _ in 0..n {
+                let len = r.u32()? as usize;
+                entries.push(SignedEntry::decode(r.take(len)?).map_err(|_| DecodeError)?);
+            }
+            Wire::ForAll(ForAll { chain, after, through, more: says == 2, entries })
+        }
         T_ACTS => {
             let (nr, upto) = (r.u32()?, Frame(r.u64()?));
             // As many runs in all as in one answer, however they are spread over the chains.
@@ -940,12 +1056,36 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
         T_STATEMENT => Wire::Statement(r.statement()?),
         T_TOLD => {
             let (teller, to) = (MemberKey(r.b32()?), MemberKey(r.b32()?));
-            let anew = if r.flag()? { Some(Frame(r.u64()?)) } else { None };
-            Wire::Told { teller, to, anew, told: r.told()? }
+            let kind = r.u8()?;
+            let anew = match kind {
+                0 => None,
+                1 | 2 => Some(Frame(r.u64()?)),
+                _ => return Err(DecodeError),
+            };
+            let part = if kind == 2 { Some(Part { id: r.u32()?, nr: r.u32()?, of: r.u32()? }) } else { None };
+            if part.is_some_and(|p| p.nr >= p.of || !(2..=MAX_PARTS).contains(&p.of)) {
+                return Err(DecodeError);
+            }
+            Wire::Told { teller, to, anew, part, told: r.told()? }
         }
         T_FETCH_STATES => {
             let n = r.count(MAX_ASKED)?;
             Wire::FetchStates((0..n).map(|_| r.hash()).collect::<Result<_, _>>()?)
+        }
+        T_SOUGHT => {
+            let n = r.var_count(MAX_SOUGHT)?;
+            Wire::Sought((0..n).map(|_| r.thing()).collect::<Result<_, _>>()?)
+        }
+        T_SEEN => {
+            let n = r.var_count(MAX_SOUGHT)?;
+            let seen = |r: &mut R| {
+                let level = i32::from(r.u8()? as i8);
+                let cell = CellKey { level, c: [r.signed_var()?, r.signed_var()?, r.signed_var()?] };
+                let there = cell != pe_seams::cubes::EVERYTHING && pe_seams::cubes::is_cube(&cell);
+                if there { Ok(Seen { cell, at: Frame(r.u64()?) }) } else { Err(DecodeError) }
+            };
+            let one = |r: &mut R| Ok((r.thing()?, if r.flag()? { Some(seen(r)?) } else { None }));
+            Wire::Seen((0..n).map(|_| one(&mut r)).collect::<Result<_, DecodeError>>()?)
         }
         T_STATES => {
             let n = r.count(MAX_ASKED)?;
@@ -977,6 +1117,7 @@ mod tests {
         let with = |n: u8| With {
             member: MemberKey([n; 32]),
             both: Short([n; 16]),
+            left: Short([n + 4; 16]),
             told: Short([n + 1; 16]),
             got: Short([n + 2; 16]),
             acts: Short([n + 3; 16]),
@@ -985,6 +1126,7 @@ mod tests {
         let stated = Stated {
             frame: Frame(360),
             settled: Frame(300),
+            from: Frame(180),
             actions: Hash::of("t", b"a"),
             common: Short([9; 16]),
             with: vec![with(1), with(8)],
@@ -997,6 +1139,7 @@ mod tests {
             open: vec![ObjectId::from_u128(5), ObjectId::from_u128(u128::MAX)],
             more: true,
             vouched: vec![ObjectId::from_u128(6)],
+            copies: vec![(ObjectId::from_u128(7), Frame(311)), (ObjectId::from_u128(9), Frame(0))],
         };
         Statement { signer: MemberKey([5; 32]), number: (3 << 32) | 4, stated, sig: Signature([8; 64]) }
     }
@@ -1007,17 +1150,21 @@ mod tests {
         let line = LineId(Hash::of("t", b"line"));
         let first = statement_signing_bytes(line, &statement());
         type Change = fn(&mut Statement);
-        let changes: [Change; 10] = [
+        let changes: [Change; 14] = [
             |s| s.signer = MemberKey([6; 32]),
             |s| s.number += 1,
             |s| s.stated.frame = Frame(378),
             |s| s.stated.settled = Frame(301),
+            |s| s.stated.from = Frame(198),
             |s| s.stated.with[1].got = Short([0; 16]),
             |s| s.stated.with[1].acts = Short([0; 16]),
+            |s| s.stated.with[1].left = Short([0; 16]),
             |s| s.stated.with[1].since = Frame(299),
             |s| s.stated.lacks[0].within ^= true,
             |s| s.stated.more = false,
             |s| s.stated.vouched.clear(),
+            |s| s.stated.copies.clear(),
+            |s| s.stated.copies[0].1 = Frame(312),
         ];
         for (i, change) in changes.iter().enumerate() {
             let mut s = statement();
@@ -1049,6 +1196,21 @@ mod tests {
         assert_eq!(decode(&encode(&Wire::Statement(s.clone()))), Ok(Wire::Statement(s)));
     }
 
+    /// (@engine-architect) A statement with as many guesses as there may be, as many vouched for and as many copies goes there and back, and takes a fifth of the largest message.
+    #[test]
+    fn a_statement_with_all_the_things_it_may_name_fits() {
+        let all = |from: u128| (from..).take(MAX_THINGS).map(|n| ObjectId::from_u128(n << 64)).collect::<Vec<_>>();
+        let mut s = statement();
+        (s.stated.open, s.stated.vouched) = (all(1), all(9_000));
+        s.stated.copies = all(18_000).into_iter().map(|x| (x, Frame(0))).collect();
+        let bytes = encode(&Wire::Statement(s.clone()));
+        println!("{} bytes", bytes.len());
+        assert!(bytes.len() < pe_seams::MAX_PAYLOAD / 5, "{} bytes", bytes.len());
+        assert_eq!(decode(&bytes), Ok(Wire::Statement(s.clone())));
+        s.stated.open.push(ObjectId::from_u128(u128::MAX));
+        assert_eq!(decode(&encode(&Wire::Statement(s))), Err(DecodeError), "one too many");
+    }
+
     #[test]
     fn a_number_has_one_form() {
         for v in [0, 1, -1, 63, 64, -65, i128::from(i64::MAX), i128::MAX, i128::MIN] {
@@ -1068,6 +1230,7 @@ mod tests {
             said,
             state: state.map(Into::into),
             leap: None,
+            apart: false,
         };
         let from = CellKey { level: -3, c: [-1, 0, i128::from(i64::MAX)] };
         let at = ActAt { author: MemberKey([5; 32]), chain: ChainId(Hash([6; 32])), seq: 1 << 40 };
@@ -1080,6 +1243,8 @@ mod tests {
             one(u64::MAX, 3, said(3, true), Some(&[])),
             leaps(Cause::Script, one(5, 4, said(4, false), None)),
             leaps(Cause::Act { at, by: ObjectId::from_u128(9) }, one(5, 5, said(5, true), Some(&[1]))),
+            Told { apart: true, ..one(6, 6, said(6, false), Some(&[7])) },
+            Told { apart: true, ..one(6, 7, None, None) },
         ]
     }
 
@@ -1089,8 +1254,14 @@ mod tests {
         let told = |level, x| {
             let leap = Some(Leap { from: CellKey { level, c: [x, 0, 0] }, cause: Cause::Script });
             let said = Some(Said { hash: Hash([1; 32]), open: false, large: false });
-            let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said, state: None, leap };
-            encode(&Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, told: vec![one] })
+            let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said, state: None, leap, apart: false };
+            encode(&Wire::Told {
+                teller: MemberKey([1; 32]),
+                to: MemberKey([2; 32]),
+                anew: None,
+                part: None,
+                told: vec![one],
+            })
         };
         assert!(decode(&told(5, -7)).is_ok());
         for (level, x) in [(5, i128::MAX), (5, i128::MIN), (i32::MAX, 0), (i32::MIN, 0)] {
@@ -1101,13 +1272,21 @@ mod tests {
     /// Kinds that say something twice are refused: open or with a state, and yet taken back; too large, and yet with a state.
     #[test]
     fn what_is_taken_back_says_nothing_else() {
-        let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said: None, state: None, leap: None };
+        let one =
+            Told { at: Frame(1), what: ObjectId::from_u128(1), said: None, state: None, leap: None, apart: false };
         let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
-        let mut bytes = encode(&Wire::Told { teller: a, to: b, anew: None, told: vec![one] });
+        let mut bytes = encode(&Wire::Told { teller: a, to: b, anew: None, part: None, told: vec![one] });
         assert_eq!(bytes.pop(), Some(0));
-        for kind in [2, 4, 6, 8, 16, 21, 32] {
+        for kind in [2, 4, 6, 8, 16, 21, 34, 40, 64] {
             let bad = [&bytes[..], &[kind], &[0; 40]].concat();
             assert_eq!(decode(&bad), Err(DecodeError), "{kind}");
+        }
+        for large in [false, true] {
+            let said = Some(Said { hash: Hash([1; 32]), open: false, large });
+            let state = Some([7; 9][..].into());
+            let one = Told { at: Frame(1), what: ObjectId::from_u128(1), said, state, leap: None, apart: false };
+            let got = decode(&encode(&Wire::Told { teller: a, to: b, anew: None, part: None, told: vec![one] }));
+            assert_eq!(got.is_err(), large, "a state of something that is said to be too large: {large}");
         }
     }
 
@@ -1173,13 +1352,43 @@ mod tests {
             Wire::FetchEntries(vec![EntryRef(h(b"1")), EntryRef(h(b"2"))]),
             Wire::Entries(Vec::new()),
             Wire::FetchRange { author: MemberKey([3; 32]), chain: ChainId(h(b"c")), from_seq: 7, count: 12 },
+            Wire::FetchForAll { chain: ChainId(h(b"c")), after: 7, before: Frame(12) },
+            Wire::ForAll(ForAll {
+                chain: ChainId(h(b"c")),
+                after: 7,
+                through: Some((9, EntryRef(h(b"e")))),
+                more: true,
+                entries: Vec::new(),
+            }),
+            Wire::ForAll(ForAll { chain: ChainId(h(b"c")), after: 7, through: None, more: false, entries: Vec::new() }),
             Wire::RelayFor { author: MemberKey([3; 32]), on: true },
             Wire::RelayFor { author: MemberKey([4; 32]), on: false },
             Wire::RelayRefused { author: MemberKey([5; 32]) },
             Wire::Statement(statement()),
-            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: Some(Frame(3)), told: told() },
-            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, told: Vec::new() },
+            Wire::Told {
+                teller: MemberKey([1; 32]),
+                to: MemberKey([2; 32]),
+                anew: Some(Frame(3)),
+                part: None,
+                told: told(),
+            },
+            Wire::Told {
+                teller: MemberKey([1; 32]),
+                to: MemberKey([2; 32]),
+                anew: Some(Frame(3)),
+                part: Some(Part { id: u32::MAX, nr: 2, of: 3 }),
+                told: told(),
+            },
+            Wire::Told { teller: MemberKey([1; 32]), to: MemberKey([2; 32]), anew: None, part: None, told: Vec::new() },
             Wire::FetchStates(vec![h(b"3"), h(b"4")]),
+            Wire::Sought(vec![ObjectId::from_u128(5), ObjectId::from_u128(3)]),
+            Wire::Seen(vec![
+                (ObjectId::from_u128(5), None),
+                (
+                    ObjectId::from_u128(3),
+                    Some(Seen { cell: CellKey { level: -5, c: [-7, 0, 1 << 40] }, at: Frame(77) }),
+                ),
+            ]),
             Wire::FetchNumbers {
                 author: MemberKey([1; 32]),
                 by: MemberKey([2; 32]),

@@ -12,15 +12,19 @@
 //! What counts for a thing is its group's row, or else the latest mark of the cells it lies in. Both are in steps of the domain,
 //! which count on from one session to the next.
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use pe_core::commit::Hasher;
-use pe_core::coords::CellKey;
+use pe_core::coords::{CellKey, Offset, Pos, cell_size};
 use pe_core::idmap::Row;
-use pe_core::{EntryRef, Frame, Hash, IdMap, ObjectId};
+use pe_core::{EntryRef, Frame, Hash, IdMap, MemberKey, ObjectId};
 use pe_seams::presence::Presences;
 
-use crate::stones::Trace;
+use crate::here::{CellState, Here, REACHES_OUT};
+use crate::places::Places;
+use crate::stones::{Stones, Trace};
 use crate::world::World;
 
 /// The step from which on a group has stood still.
@@ -33,6 +37,102 @@ impl Row for Since {
     fn same(&self, other: &Self) -> bool {
         self == other
     }
+}
+
+/// For which objects time stands still in one step, asked as it begins and the same for all of that step ([`World::standing`]): their scripts don't run in it.
+#[derive(Debug)]
+pub struct Standing {
+    of: Of,
+    /// Tells it from every other one here.
+    number: u64,
+    /// What [`Self::since`] said last, and since which: many ask for the same.
+    since: Mutex<Option<(u64, MayRun)>>,
+}
+
+/// The things that may not stand any more though they did; `None` if any may.
+type MayRun = Option<Arc<Vec<ObjectId>>>;
+
+#[derive(Debug)]
+enum Of {
+    Live {
+        present: Presences,
+        places: Places,
+        stones: Arc<Stones>,
+        /// What moves in this step, in id order: something it touches lies where somebody is.
+        moves: Vec<ObjectId>,
+        /// The cells that were asked for already.
+        cells: Mutex<BTreeMap<CellKey, bool>>,
+    },
+    /// In the lone world of a place that wakes: what waits for its own step.
+    Lone(BTreeSet<ObjectId>),
+}
+
+impl Standing {
+    fn new(of: Of) -> Standing {
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        Standing { of, number: NUMBER.fetch_add(1, Ordering::Relaxed), since: Mutex::default() }
+    }
+
+    /// For a lone world in which `waits` stand.
+    pub fn lone(waits: BTreeSet<ObjectId>) -> Standing {
+        Standing::new(Of::Lone(waits))
+    }
+
+    /// Which of the things that stood by `was` may not stand by this one, each with all that hangs below it: those that lie elsewhere now, and those that move on now. `None` if any of them may:
+    /// somebody is present elsewhere, or a place has another mark. While nobody goes anywhere it costs what moves, and nothing for what stands.
+    pub fn since(&self, was: &Standing) -> MayRun {
+        if self.number == was.number {
+            return Some(Arc::default());
+        }
+        let mut last = self.since.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((number, all)) = &*last
+            && *number == was.number
+        {
+            return all.clone();
+        }
+        let all = self.may_run_since(was).map(Arc::new);
+        *last = Some((was.number, all.clone()));
+        all
+    }
+
+    fn may_run_since(&self, was: &Standing) -> Option<Vec<ObjectId>> {
+        let (
+            Of::Live { present, places, stones, moves, .. },
+            Of::Live { present: p, places: pl, stones: s, moves: m, .. },
+        ) = (&self.of, &was.of)
+        else {
+            return None;
+        };
+        if !Arc::ptr_eq(stones, s) || present != p {
+            return None;
+        }
+        let (homes, things) = places.differ(pl);
+        let went = |x: &ObjectId| places.cell(*x) != pl.cell(*x);
+        let begins = moves.iter().filter(|x| m.binary_search(x).is_err());
+        Some(homes.into_iter().chain(things).filter(went).chain(begins.copied()).collect())
+    }
+
+    /// Whether time stands still for `x`: nobody is present in its cell, or that wasn't woken yet, and it isn't something that moves on, nor hangs on such a thing. What
+    /// lies nowhere, and what was only made in this step, runs. An old copy where somebody is doesn't stand: they say what its scripts do.
+    pub fn stands(&self, x: ObjectId) -> bool {
+        let Of::Live { present, places, stones, moves, cells } = &self.of else {
+            return matches!(&self.of, Of::Lone(waits) if waits.contains(&x));
+        };
+        let Some(c) = places.cell(x) else { return false };
+        let runs = || present.runs([c]) && stands_since(stones, &c).is_none();
+        if *cells.lock().unwrap_or_else(|e| e.into_inner()).entry(c).or_insert_with(runs) {
+            return false;
+        }
+        let moves = |x: ObjectId| moves.binary_search(&x).is_ok();
+        // What it hangs below takes it along.
+        let thing = |x: ObjectId| places.home(x).and_then(|h| h.thing);
+        !moves(x) && !std::iter::successors(thing(x), |t| places.hangs_below(*t)).any(moves)
+    }
+}
+
+/// The step from which on `c` has stood, by the marks among `stones`.
+fn stands_since(stones: &Stones, c: &CellKey) -> Option<u64> {
+    stones.trace(&mark_of(c)).filter(|t| t.cell == Some(*c)).map(|t| t.frame.0)
 }
 
 /// The table: a row for each group that stopped, by its least member.
@@ -49,10 +149,88 @@ pub(crate) fn mark_of(c: &CellKey) -> ObjectId {
     ObjectId::from_u128(u128::from_le_bytes(b[..16].try_into().expect("16 of 32 bytes")))
 }
 
+/// Whether what is here of `c` is only an older copy, or nothing, that stands in since nobody could give the place: it was begun without its real state, and nobody is there who goes on with it. That says
+/// nothing of how the place really is. Where somebody is, what they work out is how it goes on for all.
+pub(crate) fn stands_in(here: &Here, now: &Presences, c: &CellKey) -> bool {
+    here.known(c).is_some_and(|k| matches!(k.state, CellState::Started { .. })) && !now.runs([*c])
+}
+
+/// Whether what a machine has of `c` is surely as it really is there, for all that `me`, its player, was told: they have it in range, or the
+/// things of it came by themselves (`here` hasn't got the cell). Of any other cell that goes for a copy from after they were anywhere at all
+/// ([`Range::told_since`](pe_seams::presence::Range::told_since)), if nobody is present in it and nobody has been since. In doubt it isn't.
+/// A cell's mark counts the steps of every session, and `before` are those of the ones before this.
+pub(crate) fn is_sure(
+    here: &Here,
+    (stones, before): (&Stones, u64),
+    now: &Presences,
+    me: &MemberKey,
+    c: &CellKey,
+) -> bool {
+    let Some(range) = now.range(me).filter(|_| !now.has(me, c) && here.has(c)) else { return true };
+    let since = match here.known(c).map(|k| k.state) {
+        Some(CellState::Whole { since } | CellState::Started { since }) => since,
+        // One of a level that everybody has all of.
+        _ => return true,
+    };
+    let stood = stones.trace(&mark_of(c)).is_none_or(|t| Frame(t.frame.0.saturating_sub(before)) <= since);
+    now.in_cell(c).next().is_none() && stood && range.told_since() <= since
+}
+
 impl World {
+    /// [`is_sure`] of the cell `x` lies in. Not of what isn't there any more, however right that place is ([`World::is_astray`]).
+    pub fn has_surely(&self, me: &MemberKey, x: ObjectId) -> bool {
+        let cell = self.places().cell(x).or_else(|| self.went_from(x));
+        !self.is_astray(x) && cell.is_none_or(|c| self.is_sure_of(me, &c))
+    }
+
+    /// [`is_sure`].
+    pub fn is_sure_of(&self, me: &MemberKey, c: &CellKey) -> bool {
+        is_sure(self.here(), (&self.tombstones, self.steps_before()), &self.presences(), me, c)
+    }
+
+    /// Whether all that lies or reaches into the box from `lo` to `hi` is here, and [`is_sure`], in the cells that count
+    /// ([`Presences::counts_to`]). A small one that they only still keep doesn't: nobody can have changed it since. Once it is here it costs the entries of the map,
+    /// and the cubes far around everything that the box meets.
+    pub fn has_surely_around(&self, me: &MemberKey, lo: Pos, hi: Pos) -> bool {
+        let here = self.here();
+        // As far out as [`Here::around`] looks.
+        let meets = |c: &CellKey| {
+            let out = cell_size(c.level).map(|edge| Offset([edge * REACHES_OUT; 3]));
+            let lo = out.and_then(|out| lo.checked_sub(out).ok()).unwrap_or(lo).cell(c.level);
+            let hi = out.and_then(|out| hi.checked_add(out).ok()).unwrap_or(hi).cell(c.level);
+            lo.zip(hi).is_none_or(|(lo, hi)| (0..3).all(|a| (lo.c[a]..=hi.c[a]).contains(&c.c[a])))
+        };
+        let now = self.presences();
+        let counts = |c: &CellKey| now.counts_to(me, c);
+        here.around_but(lo, hi, &counts, &|_| false).is_here() && {
+            let before = self.steps_before();
+            // Somebody may have built by now in what was empty far around.
+            let near = here.entries().map(|(c, _)| c).filter(meets).chain(here.beyond_in(lo, hi));
+            near.filter(counts).all(|c| is_sure(here, (&self.tombstones, before), &now, me, &c))
+        }
+    }
+
+    /// Whether what is here of `c` only stands in for it ([`stands_in`]).
+    pub fn only_stands_in(&self, c: &CellKey) -> bool {
+        stands_in(self.here(), &self.presences(), c)
+    }
+
     /// The step from which on time has stood still in `c`; `None` if it runs there or nothing was in it.
     pub fn cell_stands(&self, c: &CellKey) -> Option<u64> {
-        self.tombstones.trace(&mark_of(c)).filter(|t| t.cell == Some(*c)).map(|t| t.frame.0)
+        stands_since(&self.tombstones, c)
+    }
+
+    /// The cells of `zone` in which time stands still, each with the step from which on ([`Self::cell_stands`]). It costs the cells there
+    /// that anything went from: a cell's mark is one of those.
+    pub fn cells_that_stand(&self, zone: &pe_seams::presence::walking::Zone) -> Vec<(CellKey, u64)> {
+        let gone = self.cubes().with_gone(&|c| zone.meets(c), &|c| zone.holds(c));
+        gone.into_iter().filter_map(|c| Some((c, self.cell_stands(&c)?))).collect()
+    }
+
+    /// For whom time stands still in the step that begins. `moves`: what the physics moves in it, in id order.
+    pub fn standing(&self, moves: Vec<ObjectId>) -> Standing {
+        let (present, places, stones) = (self.presences(), self.places(), Arc::clone(&self.tombstones));
+        Standing::new(Of::Live { present, places, stones, moves, cells: Mutex::default() })
     }
 
     /// Whether time runs in `c` for those who are present as `now` says: somebody is, and the cell was woken since it last stood.
@@ -60,9 +238,31 @@ impl World {
         now.runs([*c]) && self.cell_stands(c).is_none()
     }
 
+    /// Whether `c` is waking: somebody is present there as `now` says, and it is on its way until its minute is in. That one is made with its mark, so this stays till then.
+    pub fn is_waking(&self, now: &Presences, c: &CellKey) -> bool {
+        let comes = self.here().known(c).is_some_and(|k| k.state == CellState::Coming);
+        comes && self.cell_stands(c).is_some() && now.runs([*c])
+    }
+
+    /// Those of `ids` that in `came`, how somebody else had some places earlier, are the marks of places in which time runs here by now: they were woken since, or never stood here.
+    /// Each with its place. With one of these put in, nothing would run there any more, and nothing would wake it: that is only done in the frame in which somebody comes
+    /// ([`Self::cells_to_wake`]). It comes out alike for all, also where a place is only a copy, since they all know who is where. It costs the marks among `ids`.
+    pub fn marks_of_awake(&self, came: &World, ids: &BTreeSet<ObjectId>) -> BTreeMap<ObjectId, CellKey> {
+        let marks = ids.iter().filter_map(|x| Some((*x, came.went_from(*x)?))).filter(|(x, c)| mark_of(c) == *x);
+        let marks: BTreeMap<ObjectId, CellKey> = marks.collect();
+        if marks.is_empty() {
+            return marks;
+        }
+        let now = self.presences();
+        marks.into_iter().filter(|(_, c)| now.runs([*c]) && !self.is_waking(&now, c)).collect()
+    }
+
     /// The entries of this frame are in, and `before` is who was present until then: each cell that the last one of them left
     /// with something in it stands still from this step on. Gives those. It costs the cells with something in them that somebody
     /// has left, and nothing where nobody did.
+    ///
+    /// Not one that is on its way: what lies in it isn't all there is, whoever gives it says since when it stands, and with a mark it would look like one that waits to be woken here
+    /// (@chunks-reviewer). One that does wait for that has its mark already.
     pub fn leave_cells(&mut self, before: &Presences) -> Vec<CellKey> {
         let now = self.presences();
         let steps = self.steps();
@@ -76,7 +276,11 @@ impl World {
         }
         left.sort_unstable();
         left.dedup();
-        left.retain(|c| self.cell_stands(c).is_none() && self.holds_things(c));
+        left.retain(|c| self.cell_stands(c).is_none() && self.here().has(c));
+        if !left.is_empty() {
+            let filled = self.cubes();
+            left.retain(|c| filled.holds_things(c));
+        }
         self.stands_from(&left, steps);
         left
     }
@@ -93,6 +297,18 @@ impl World {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The part of whoever was in `cells` ended with the state of `last`. Those of them where nobody is now, that hold something and have no mark stand since the step from
+    /// that state on, as they do for everybody who had something in them then already. As in [`Self::leave_cells`] not one that is on its way: they may only have guessed what they gave of it.
+    pub fn stand_since_the_end(&mut self, cells: &[CellKey], last: Frame) {
+        let (now, filled) = (self.presences(), self.cubes());
+        let bare = |c: &&CellKey| {
+            filled.holds_things(c) && !now.runs([**c]) && self.cell_stands(c).is_none() && self.here().has(c)
+        };
+        let bare: Vec<CellKey> = cells.iter().filter(bare).copied().collect();
+        drop(filled);
+        self.stands_from(&bare, self.steps_before().saturating_add(last.0));
     }
 
     /// Time has stood still in `cells` since step `since`, the first that wasn't made there: for a place that comes in as somebody
@@ -202,14 +418,15 @@ mod tests {
     use crate::components::{Folder, Playback, RigidBody, body_kind};
     use crate::here::{CellState, Here, Known};
     use crate::{BlobStore, GENESIS, perm};
-    use std::collections::BTreeSet;
 
     use pe_core::MemberKey;
-    use pe_core::coords::{MAX_LEVEL, Offset, Pos};
-    use pe_seams::presence::{Centres, ORDINARY, Reach};
+    use pe_core::coords::MAX_LEVEL;
+    use pe_seams::presence::{Centres, ORDINARY, Reach, SMALL};
     use pe_sim::Transform;
 
     const ME: MemberKey = MemberKey([1; 32]);
+    /// Comes only at frame 200, where a test has them.
+    const LATE: MemberKey = MemberKey([7; 32]);
 
     fn oid(n: u128) -> ObjectId {
         ObjectId::from_u128(n)
@@ -281,6 +498,150 @@ mod tests {
         w.wake_cells([&a]);
         w.forget_stops([&oid(1)]);
         assert!(w.time_runs(&w.presences(), &a) && w.stands_since(&[oid(1)]).is_none());
+    }
+
+    /// (@chunks-reviewer, @world-model) A place that is on its way gets no mark, whoever leaves it, and though somebody whose part has ended gave what they guess of it: a mark on such a place says that it
+    /// waits to be woken here, with all there is in it. One that is here gets it. Red with either of the two not asking whether it is here.
+    #[test]
+    fn a_place_on_its_way_gets_no_mark() {
+        for is_here in [true, false] {
+            let mut w = world();
+            let a = w.places().cell(oid(1)).expect("it lies somewhere");
+            let mut here = Here::only_from(MAX_LEVEL + 1);
+            let state = if is_here { CellState::Whole { since: Frame(0) } } else { CellState::Coming };
+            here.set(a, Known { state, within: false });
+            w.set_here(here);
+            let before = w.presences();
+            w.set_frame(Frame(90));
+            w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+            let mut ended = w.clone();
+            assert_eq!(w.leave_cells(&before).contains(&a), is_here, "here {is_here}: left");
+            assert_eq!(w.cell_stands(&a).is_some(), is_here, "here {is_here}: left");
+            ended.stand_since_the_end(&[a], Frame(80));
+            assert_eq!(ended.cell_stands(&a).is_some(), is_here, "here {is_here}: given by somebody who is gone");
+        }
+    }
+
+    /// Somebody hears of all that comes into places where nobody is, however far away, but only since they are there themselves: a copy from before says nothing, nor does one
+    /// of the next place, from which something may reach into the box. Red with whatever is here taken for sure, with only the box's own cells asked, and
+    /// with only the entries of the map asked.
+    #[test]
+    fn an_old_copy_around_is_not_sure() {
+        let mut w = world();
+        w.set_member(LATE, perm::EDIT);
+        w.set_frame(Frame(200));
+        w.present_input(Frame(200), LATE, there(5.0), true).expect("they come");
+        let in_middle = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+        // Their range goes up to 96 m, and the ring around it up to 128 m.
+        let [beside, beyond] = [110.0, 130.0].map(|x| in_middle(x).cell(ORDINARY).expect("a cell"));
+        let map = |since: &[(CellKey, u64)]| {
+            let mut here = Here::only_from(ORDINARY + 1);
+            for (c, f) in since {
+                here.set(*c, Known { state: CellState::Whole { since: Frame(*f) }, within: true });
+            }
+            here
+        };
+        let mut is = |since: &[(CellKey, u64)], x: f64| {
+            w.set_here(map(since));
+            w.has_surely_around(&LATE, in_middle(x), in_middle(x + 1.0))
+        };
+        assert!(!is(&[], 110.0), "it isn't here");
+        assert!(!is(&[(beside, 199)], 110.0), "a copy from before");
+        assert!(is(&[(beside, 200)], 110.0));
+        assert!(is(&[(beside, 200), (beyond, 200)], 110.0), "the next one is 17 m away");
+        assert!(!is(&[(beside, 200)], 126.0), "what lies in the next one may reach here");
+        assert!(!is(&[(beside, 200), (beyond, 199)], 126.0), "a copy from before of that one");
+        assert!(is(&[(beside, 200), (beyond, 200)], 126.0), "they would have heard of it");
+        // The same where the next one has no entry of its own.
+        let mut far = |x: f64| {
+            w.set_here(map(&[(beside, 200)]).with_beyond([-100; 3], [100; 3], Frame(0)));
+            w.has_surely_around(&LATE, in_middle(x), in_middle(x + 1.0))
+        };
+        assert!(far(110.0));
+        assert!(!far(126.0) && !far(2_000.0), "it was empty before they came");
+    }
+
+    /// (@home-eng, @engine-architect) A place that nobody had is here without what is smaller in it, and nobody asks for more than the player's
+    /// smallest level: that is enough to be sure of what stands there. It isn't where somebody else takes part in something smaller, for whatever this
+    /// player isn't told of. Red with a look down to the smallest level there is: whoever came to new ground stayed a guess.
+    #[test]
+    fn what_is_smaller_than_a_player_takes_part_in_is_not_lacking() {
+        const OTHER: MemberKey = MemberKey([9; 32]);
+        let mut w = world();
+        w.set_member(OTHER, perm::EDIT);
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, Centres::of(at(5.0), SMALL).expect("a place"), true).expect("a jump");
+        w.set_frame(Frame(200));
+        let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+        // One that begins, or stands in.
+        let whole = |c: CellKey, here: &mut Here| {
+            here.set(c, Known { state: CellState::Started { since: Frame(200) }, within: false });
+        };
+        let mut here = Here::only_from(ORDINARY + 1);
+        whole(CellKey { level: ORDINARY, c: [0; 3] }, &mut here);
+        for level in [ORDINARY - 1, SMALL] {
+            let all = 1 << (ORDINARY - level);
+            let cells = (0..all * all * all).map(|n| [n / all / all, n / all % all, n % all]);
+            cells.for_each(|c| whole(CellKey { level, c }, &mut here));
+        }
+        w.set_here(here.clone());
+        assert!(!w.here().around(at(16.0), at(17.0)).is_here(), "nothing smaller is here");
+        assert!(w.has_surely_around(&ME, at(16.0), at(17.0)));
+        // An old copy of something smaller changes nothing.
+        let small = at(16.0).cell(ORDINARY - 3).expect("a cell");
+        here.set(small, Known { state: CellState::Whole { since: Frame(1) }, within: true });
+        w.set_here(here);
+        assert!(w.has_surely_around(&ME, at(16.0), at(17.0)));
+        // Somebody stands there who takes part in smaller things.
+        let centres = Centres::of(at(16.0), ORDINARY - 3).expect("a place");
+        w.present_input(Frame(200), OTHER, centres, true).expect("a jump");
+        assert!(!w.has_surely_around(&ME, at(16.0), at(17.0)));
+    }
+
+    /// (@chunks-reviewer, @engine-architect) Somebody stands on new ground and takes part in small things, but only close by. What is small and lies
+    /// further off, in nobody's ring, isn't lacking there, and an old copy of it that they kept is no reason for doubt. In somebody else's ring it is
+    /// lacking, also if they aren't present there: they have what lies there. Red with the player's smallest level for every place, with the others'
+    /// ranges alone, and with only the player's own ring.
+    #[test]
+    fn what_is_small_and_in_nobody_s_ring_is_not_lacking() {
+        const OTHER: MemberKey = MemberKey([9; 32]);
+        let mut w = world();
+        w.set_member(OTHER, perm::EDIT);
+        w.set_member(LATE, perm::EDIT);
+        w.set_frame(Frame(200));
+        let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 16.0, 16.0])).expect("in range");
+        let stands = |x: f64, floor: i32| Centres::of(at(x), floor).expect("a place");
+        w.present_input(Frame(200), LATE, stands(16.0, ORDINARY - 6), true).expect("they come");
+        // All of their ring has begun, each place without what is smaller in it.
+        let mut here = Here::only_from(ORDINARY + 1);
+        for level in (ORDINARY - 6..=ORDINARY).rev() {
+            let c = at(16.0).cell(level).expect("a cell").c;
+            for n in 0..7 * 7 * 7 {
+                let cell = CellKey { level, c: [c[0] + n / 49 - 3, c[1] + n / 7 % 7 - 3, c[2] + n % 7 - 3] };
+                here.set(cell, Known { state: CellState::Started { since: Frame(200) }, within: false });
+            }
+        }
+        w.set_here(here.clone());
+        // 10 m away: places of 4 m are in their ring there, those of 2 m aren't.
+        let (lo, hi) = (at(26.5), at(27.5));
+        let small = at(27.0).cell(ORDINARY - 4).expect("a cell");
+        assert!(!w.here().has(&small) && !w.here().around_from(lo, hi, small.level).is_here());
+        assert!(w.has_surely_around(&LATE, lo, hi));
+        here.set(small, Known { state: CellState::Whole { since: Frame(1) }, within: true });
+        w.set_here(here);
+        assert!(!w.is_sure_of(&LATE, &small) && w.has_surely_around(&LATE, lo, hi), "one that they kept");
+        // What is no smaller than 8 m counts wherever it is: here only the place of 32 m around it has begun.
+        assert!(!w.has_surely_around(&LATE, at(79.0), at(81.0)), "nobody's ring, but places of 16 m and 8 m");
+        // Not to somebody so fast that they take part in none of those. It is the same spot, so no jump: a second one would come too soon.
+        let mut fast = w.clone();
+        fast.present_input(Frame(200), LATE, stands(16.0, ORDINARY), false).expect("the same spot");
+        assert!(fast.has_surely_around(&LATE, at(79.0), at(81.0)));
+        for (x, present) in [(32.5, false), (27.0, true), (1_000.0, false)] {
+            let mut w = w.clone();
+            w.present_input(Frame(200), OTHER, stands(x, small.level), true).expect("a jump");
+            assert_eq!(w.presences().in_cell(&small).next().is_some(), present, "{x}");
+            assert_eq!(w.has_surely_around(&LATE, lo, hi), x > 100.0, "somebody at {x}");
+        }
     }
 
     /// What stops in a cell that nobody was ever in leaves the mark there, so that somebody who comes finds it to be woken. Where
@@ -364,5 +725,26 @@ mod tests {
             let there = [1, 3, 4].map(|x| woken.world.store().exists(oid(x)));
             assert_eq!(there, [true, stays, stays], "a ball that stood since {ball}");
         }
+    }
+
+    /// Whose scripts stand: whatever lies where nobody is, unless it moves on, since something that it touches lies where somebody is, or hangs on such a thing. What lies nowhere doesn't stand. In a lone
+    /// world those that wait do. Red with what moves on asked by its cell alone, and with what lies nowhere taken for alone.
+    #[test]
+    fn whose_scripts_stand_still() {
+        let mut w = world();
+        for (id, below, x) in [(3, None, 6.0), (4, Some(oid(3)), 0.5), (5, None, 1_005.0)] {
+            w.create(oid(id), below, ME, GENESIS).expect("made");
+            let t = if below.is_some() { Transform::local([x, 0.0, 0.0]) } else { Transform::at(at(x)) };
+            w.insert(oid(id), t).expect("placed");
+        }
+        w.create(oid(6), None, ME, GENESIS).expect("made");
+        let all = [3, 4, 5, 6, 7].map(oid);
+        assert_eq!(all.map(|x| w.standing(Vec::new()).stands(x)), [false, false, true, false, false]);
+        w.set_frame(Frame(90));
+        w.present_input(Frame(90), ME, there(1_005.0), true).expect("a jump");
+        assert_eq!(all.map(|x| w.standing(Vec::new()).stands(x)), [true, true, false, false, false]);
+        assert_eq!(all.map(|x| w.standing(vec![oid(3)]).stands(x)), [false; 5]);
+        let lone = Standing::lone([oid(3)].into());
+        assert_eq!(all.map(|x| lone.stands(x)), [true, false, false, false, false]);
     }
 }

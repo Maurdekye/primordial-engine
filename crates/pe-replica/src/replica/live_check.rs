@@ -449,7 +449,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // The live line is wrong from here up to the swap, at the floor too.
             self.rerun_late = true;
             self.play.repairing = Some(from);
-            self.rerun_change(from, source);
+            self.rerun_change(from, Brings::Action, source);
         }
         if !lost {
             // The wrong line's states show in no heads, as each holds exactly the entries its heads name: nothing from
@@ -460,7 +460,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     /// Whether the live line stepped every entry the source holds below the floor: none waits for a re-run or its swap,
-    /// was lost, or is held back. Above the floor `stepped` says what it did.
+    /// was lost, or is held back. Above the floor `stepped` says what it did. A loss that was let be counts here too: the source still has
+    /// what the line never stepped.
     fn live_check_ready(&self, source: &dyn EntrySource) -> bool {
         let floor = self.floor_frame();
         !self.rerun_late && self.rerun_lost.is_none() && source.held_from().is_none_or(|h| h >= floor)
@@ -563,6 +564,7 @@ impl<W: WorldModel + Clone> ReplicaImpl<W> {
                 logs: (false, false),
                 notes: false,
                 arrivals: self.cells.arrivals.held_from(b.frame),
+                laid: self.cells.laid,
                 // Nobody is told anything of what a check finds.
                 telling: Default::default(),
                 world: self.world.clone(),

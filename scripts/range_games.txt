@@ -1,20 +1,17 @@
-# The games of pe-app that a landing doesn't have to pass while regions are switched off: the group `range` of
-# scripts/candidate_checks.sh (coordinator, 2026-12-25). Each plays in a domain with a range, where a player has only
-# what lies near them; its line says what in it needs one. No player gets such a domain while regions are off. Side by
-# side in the group `sim`, these games took up to two hours each, and most of them were red (batch 212, 2026-12-25).
+# The games of pe-app that play in a domain with a range and take long: the group `range` of scripts/candidate_checks.sh.
+# Whoever is in such a domain simulates and draws only what lies near them; a game's line says what in it needs that. The
+# group is a part of its own in .github/workflows/candidate.yml, on both systems, and plays them one at a time: side by
+# side in the group `sim`, they took up to two hours each (2026-12-25). Regions are on in pe-app, so a landing has to pass
+# it; candidate_checks.sh's step `regions-off` fails if the workflow doesn't have the part.
 #
 # Only a game that sets a range itself belongs here (`set_sim_range`, or `a_row_of_crates`, which sets one). A slow or
 # red game without a range stays in `sim`, and so do the games with a range that are quick and green.
-#
-# WHEN REGIONS ARE SWITCHED ON, the group is required again, and green: `range` goes into the list of parts in
-# .github/workflows/candidate.yml, on both systems. A landing that switches them on without it fails by itself, at
-# candidate_checks.sh's step `regions-off`.
 #
 # One game a line: its name below sim::tests::, a colon, and why it needs a range.
 a_last_edit_of_a_thing_far_from_whoever_has_it_reaches_who_has_the_thing: the two others share no place, so nothing they compare shows the edit
 a_last_edit_that_one_of_two_has_is_found_by_their_statements: the edit names a place that the two others don't share
 a_place_is_stored_by_somebody_who_isn_t_there: whoever has the file never has the place, and somebody else's game lets go of it
-a_player_joins_a_domain_of_cells_with_what_lies_around_them: a newcomer starts with what is near them, and nobody has all of it
+a_player_joins_with_the_whole_domain: a newcomer gets the whole domain, though only what is near them is simulated
 a_slow_player_in_a_domain_of_cells_goes_on_where_the_others_are: a slow player's part of the world ends, 60 m from the other player's
 after_a_short_time_apart_what_they_did_goes_in_as_late_actions: two players come together again place by place
 an_old_game_goes_in_once_an_admin_has_said_yes: an old game goes in place by place, once an admin has agreed

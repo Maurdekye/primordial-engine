@@ -177,3 +177,39 @@ fn an_entry_that_names_a_place_goes_only_to_those_it_is_said_to_concern() {
     on(&mut s);
     assert_eq!([missing(&s, 1, 0), missing(&s, 2, 0)], [0, 0]);
 }
+
+/// To whom an entry goes that names a place is said some frames after its own, once that frame is stepped. Until then nobody hears that all from before a later frame was sent
+/// to them: whoever puts two sides together waits for that, and would do it without the last frames. Once it is said, it goes on, also for somebody whom the entry
+/// doesn't concern. Red with the counts going up to the next frame to be stamped.
+#[test]
+fn nobody_says_that_all_was_sent_before_it_is_known_to_whom_it_goes() {
+    let mut s = Sim::with(3, 67, |c| (c.state_every, c.parts_only) = (18, true));
+    s.every_ms = vec![0; 3];
+    s.run(2_000);
+    let (zero, one, two) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+    let now = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("it runs");
+    let act = |s: &mut Sim| {
+        let at = now(s);
+        let e = s.builders[0].next_at(Class::Input, at, Bytes::from_static(b"act"), vec![Before { place: 3, last: 0 }]);
+        let e = s.nodes[0].submit(e).expect("its own").entry;
+        (e.stamp, ActAt { author: e.author, chain: e.chain, seq: e.seq })
+    };
+    let first = act(&mut s).0;
+    Carries::said_whom_below(&mut s.nodes[0], first.next());
+    let on = |s: &mut Sim| {
+        let now = s.now / MS;
+        s.run(now + 1_000);
+    };
+    on(&mut s);
+    let (stamp, at) = act(&mut s);
+    assert!(stamp > first);
+    on(&mut s);
+    let whole = |s: &Sim| [1, 2].map(|i: usize| s.nodes[i].whole_from(&zero).expect("counted"));
+    assert_eq!(whole(&s), [stamp; 2], "up to the one of which nobody said anything yet");
+    s.nodes[0].send_act(&at, &[one]);
+    let said = now(&s);
+    Carries::said_whom_below(&mut s.nodes[0], said);
+    on(&mut s);
+    assert_eq!([1, 2].map(|i: usize| s.nodes[i].has_act(&at)), [true, false]);
+    assert!(whole(&s).iter().all(|f| *f > stamp), "{:?}, {two:?} isn't concerned", whole(&s));
+}

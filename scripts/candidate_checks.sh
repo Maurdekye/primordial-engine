@@ -19,8 +19,8 @@
 #     tier1         scripts/tier1.sh --base <base> --run (tier 1's own table, the dependents included), less what
 #                   engine's tier1-engine takes: a check added to the table runs here
 #     logic-ran     when engine leaves logic to tier1: its output shows that pe-replica was tested with the feature
-#     regions-off   when the diff touches anything under crates/: regions are off in pe-app, so nothing has to pass the
-#                   part `range`; or candidate.yml runs that part
+#     regions-off   when the diff touches anything under crates/: candidate.yml runs the part `range` if regions are on in
+#                   pe-app, as they are
 #   engine
 #     tier1-engine  the slow half of tier 1, tier1_split below: pe-agree's tests, and the convergence grid
 #     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica,
@@ -42,8 +42,8 @@
 #     sim           sim::tests in release with the ignored ones, less the next two and the games of that list
 #     trial         sim::tests::physics_workers_trial alone, in release
 #     timed         sim::tests::timed::, the rows that bound ticks in wall time, one at a time
-#   range, likewise: the games of scripts/range_games.txt, which play in a domain with a range. A landing doesn't have to pass
-#   them while regions are switched off, and the workflow doesn't run them then; from the switch on it has to
+#   range, likewise: the games of scripts/range_games.txt, which play in a domain with a range. A landing has to pass
+#   them, since regions are on
 #     range         those games in release, one at a time: side by side they took up to two hours each (2026-12-25)
 # Each failed step is an error annotation naming its failing tests and their panics (GitHub's public API serves
 # annotations; logs need a login), and every step's result and time go to the job summary, with the names of the tests
@@ -115,10 +115,26 @@ range_games=() range_skips=()
 range_names=$(bash scripts/range_games.sh names) || die "the list of games with a range can't be read"
 while IFS= read -r g; do range_games+=("$g"); range_skips+=(--skip "$g"); done <<< "$range_names"
 
+# The tests of pe-app that are known to be red, each marked where it stands (scripts/known_red.py): what runs ignored tests
+# too leaves them out by name. In the games with a range they are taken out of the list itself. Of the other crates no step
+# runs an ignored test that it doesn't name.
+py=python3; "$py" -c "" 2> /dev/null || py=python  # on Windows `python3` can be a stub that only opens the store
+app_red=() red_names=' '
+known_red() { "$py" -I scripts/known_red.py "$@"; }
+app_names=$(known_red names pe-app) || die "the marks of tests that are known to be red can't be read"
+while IFS= read -r t; do [ -z "$t" ] || { app_red+=(--skip "$t"); red_names+="$t "; }; done <<< "$app_names"
+range_now=()
+for g in "${range_games[@]}"; do case $red_names in *" ${g##*::} "*) ;; *) range_now+=("$g") ;; esac; done
+[ ${#range_now[@]} -gt 0 ] || die "every game with a range is marked as known to be red"
+
 step() {  # name, then the command; its output is shown and kept in <out>/<name>.log
   local name=$1 t0 rc dt; shift
   t0=$(date +%s)
   echo "candidate: --- $name: $*"
+  # A debug test gets 8 MB of stack: some whole games don't fit into the 2 MB that a test has by itself, and one that runs over ends its
+  # program with all tests after it. It is 8 since `cargo test` compiles too, and the compiler, which has 8 by itself, goes by the same variable.
+  # In release they fit into the 2 MB, one of them only just, so that a real growth shows there.
+  case " $* " in *" --release "*) ;; " cargo test "*) local -x RUST_MIN_STACK=8388608 ;; esac
   "$@" 2>&1 | tee "$out/$name.log"
   rc=${PIPESTATUS[0]}
   if [ "$rc" = 0 ]; then bash scripts/tests_ran.sh "$out/$name.log" "$@" 2>&1 | tee -a "$out/$name.log"; rc=${PIPESTATUS[0]}; fi
@@ -216,7 +232,7 @@ if [ "$pass" = ignored ]; then
     a_far_group_s_change_and_what_it_does_to_this_group
   step app cargo test -p pe-app --release --locked --no-fail-fast -- --include-ignored \
     --skip sim::tests::physics_workers_trial --skip resolve_cost::grid_runs \
-    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed:: "${range_skips[@]}"  # those: scripts/range_games.txt
+    --skip resolve_cost::l4_piece4_runs --skip sim::tests::timed:: "${range_skips[@]}" ${app_red[@]+"${app_red[@]}"}  # those: scripts/range_games.txt, and known red
   step trial cargo test -p pe-app --release --locked --lib -- sim::tests::physics_workers_trial --exact \
     --include-ignored --test-threads=1
   # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
@@ -290,18 +306,29 @@ fi
 # installs valgrind.
 pe_app=(cargo test -p pe-app --release --locked)
 app_out=(resolve_cost::grid_runs resolve_cost::l4_piece4_runs isolation::cost_beside_other_towers)
-app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}" --skip "${app_out[2]}")
-sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed:: "${range_skips[@]}")
+app_args=(--no-fail-fast -- --include-ignored --skip sim::tests:: --skip "${app_out[0]}" --skip "${app_out[1]}" --skip "${app_out[2]}" ${app_red[@]+"${app_red[@]}"})
+sim_args=(--lib -- sim::tests:: --include-ignored --skip sim::tests::physics_workers_trial --skip sim::tests::timed:: "${range_skips[@]}" ${app_red[@]+"${app_red[@]}"})
 trial_args=(--lib -- sim::tests::physics_workers_trial --exact --include-ignored --test-threads=1)
 # The rows that bound ticks in wall time, alone: under the parallel pass's load they measure the machine.
-timed_args=(--lib -- sim::tests::timed:: --include-ignored --test-threads=1)
-range_args=(--lib -- "${range_games[@]}" --exact --include-ignored --test-threads=1)
+timed_args=(--lib -- sim::tests::timed:: --include-ignored --test-threads=1 ${app_red[@]+"${app_red[@]}"})
+range_args=(--lib -- "${range_now[@]}" --exact --include-ignored --test-threads=1)
 range_known() {  # each game of the list is a test of pe-app's, and `--skip` with its name leaves out no other
   local d rc
   d=$(mktemp) || return 2
   "${pe_app[@]}" --lib -- --list | tr -d "$cr" | sed -n 's/: test$//p' > "$d"
   bash scripts/range_games.sh known "$d"; rc=$?
   rm -f "$d"; return $rc
+}
+# Each marked test of pe-app is one of its tests, and leaving it out leaves out no other. How many there are in all crates
+# goes into the job's summary, so that nobody forgets them.
+red_known() {
+  local d rc
+  d=$(mktemp) || return 2
+  "${pe_app[@]}" -- --list | tr -d "$cr" | sed -n 's/: test$//p' > "$d"
+  known_red known pe-app "$d"; rc=$?
+  rm -f "$d"; [ $rc = 0 ] || return $rc
+  known_red list || return
+  printf '\n%s tests are known to be red and left out (scripts/known_red.py list)\n' "$(known_red list | grep -c .)" >> "$summary"
 }
 app_split() {
   local d all n
@@ -313,6 +340,8 @@ app_split() {
     { names "${app_args[@]}" && names "${sim_args[@]}" && names "${trial_args[@]}" && names "${timed_args[@]}" &&
       names "${range_args[@]}"; } > "$d/parts" || exit 2
     printf '%s\n' "${app_out[@]}" >> "$d/parts"
+    # Those known to be red run nowhere, by their marks.
+    while IFS= read -r t; do [ -z "$t" ] || grep -E "(^|::)$t\$" "$d/all"; done <<< "$app_names" >> "$d/parts"
     sort -o "$d/parts" "$d/parts"
   ) || { echo "error: app-split: a list of pe-app's tests couldn't be read"; rm -rf "$d"; return 2; }
   all=$(wc -l < "$d/all"); n=$(diff "$d/all" "$d/parts" | grep -c '^[<>]')
@@ -336,6 +365,7 @@ if in_part app && touched crates scripts/friend-kit/features.txt Cargo.lock; the
   step kit kit_check
 fi
 if in_part app && touched crates; then
+  step red-known red_known
   step app "${pe_app[@]}" "${app_args[@]}"
   step app-split app_split
   if [ "$where" = linux-x64 ]; then

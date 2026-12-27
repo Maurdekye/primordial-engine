@@ -143,6 +143,22 @@ pub const MAX_LEAVE_ENDS: usize = 7;
 /// A closed chain's end in a `Leave`: its chain id, its last seq (little-endian) and that entry's id.
 const LEAVE_END: usize = 32 + 8 + 32;
 
+/// Comes last in a `Leave` of somebody who goes by the clock ([`leave_payload_out`]).
+const OUT: u8 = 1;
+
+/// (Regions, step 4; divergence.md 4.5s) The payload of a `Leave` of somebody whose return never got in, and who goes on in the others' world: what they did apart is saved as their own version, and from here
+/// on it waits for an admin's word ([`crate::holding::HeldBack::out`]).
+pub fn leave_payload_out(closed: &[ChainHead]) -> Vec<u8> {
+    let mut out = leave_payload(closed);
+    out.push(OUT);
+    out
+}
+
+/// Whether `e` is a `Leave` of that kind.
+pub fn is_out(e: &SignedEntry) -> bool {
+    is_leave(e) && (e.entry.payload.len() - LEAVE.len()) % LEAVE_END == 1
+}
+
 /// The payload of a `Leave` whose author closed the chains with these last entries ([`Agreement::closed_ends`]).
 pub fn leave_payload(closed: &[ChainHead]) -> Vec<u8> {
     let mut out = LEAVE.to_vec();
@@ -161,8 +177,9 @@ pub fn is_leave(e: &SignedEntry) -> bool {
 
 /// Whether a Protocol entry with this payload is a `Leave`.
 pub(crate) fn is_leave_payload(payload: &[u8]) -> bool {
-    (payload.strip_prefix(LEAVE))
-        .is_some_and(|b| b.len().is_multiple_of(LEAVE_END) && b.len() / LEAVE_END <= MAX_LEAVE_ENDS)
+    let Some(b) = payload.strip_prefix(LEAVE) else { return false };
+    let ends = b.strip_suffix(&[OUT]).filter(|_| b.len() % LEAVE_END == 1).unwrap_or(b);
+    ends.len().is_multiple_of(LEAVE_END) && ends.len() / LEAVE_END <= MAX_LEAVE_ENDS
 }
 
 /// The ends of the closed chains the `Leave` `e` names; `None` if it isn't one.
@@ -792,12 +809,24 @@ pub trait Agreement: EntrySource + Send {
         None
     }
 
+    /// The `Admit` that let this game in, if it wasn't a `Return` nor the start of the session: then the player has no body yet, whoever has one of an earlier
+    /// game of theirs. A world in which they are a member since before that has them from an earlier visit, and that one's end is still to come there.
+    fn let_in_anew(&self) -> Option<Frame> {
+        None
+    }
+
     /// (Join alignment A2/A3, @engine-architect's join-alignment.md) When this member last took any message signed
     /// by `key` (an announcement of its heads included, relayed or direct), on this member's own clock: whether `key`
     /// is alive at all, for the joiner kicks (the user's C2 (a)). Local, and never part of any agreed state; not
     /// `not_heard`, which says whether a member's game is acting. `None` when nothing from `key` was taken, and in a
     /// source that doesn't track it.
     fn last_heard(&self, key: MemberKey) -> Option<HostTime> {
+        let _ = key;
+        None
+    }
+
+    /// (Regions) The newest frame of which `key` has stated its part of the world, as far as it came here: it has a world since then. `None` where nobody states parts.
+    fn newest_stated(&self, key: &MemberKey) -> Option<Frame> {
         let _ = key;
         None
     }
@@ -897,6 +926,13 @@ pub trait Agreement: EntrySource + Send {
     /// nothing has come from for a while: how far this member has everything but them. Only an upper bound to ask a world
     /// at; nothing is signed or final by it.
     fn horizon_but_held(&self) -> Option<Frame> {
+        self.horizon()
+    }
+
+    /// (`regions/101`) The settled frame as if `gone` weren't here, whose part of the world has ended: how far this member has what all the others did. Once all began anew it is by that that they tell each
+    /// other how their places are, or one who only fell silent would hold it up for as long as they are a member. What still comes from them is an edit that came late, like any other.
+    fn horizon_without(&self, gone: &std::collections::BTreeSet<MemberKey>) -> Option<Frame> {
+        let _ = gone;
         self.horizon()
     }
 
@@ -1179,6 +1215,41 @@ pub struct NotHeard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leaving says whether its player goes since their return never got in, with the ends of closed chains or without. Anything else behind them is none.
+    #[test]
+    fn a_leaving_says_whether_its_player_goes_out() {
+        let end = |n: u8| ChainHead {
+            chain: ChainId(Hash([n; 32])),
+            author: MemberKey([7; 32]),
+            seq: u64::from(n),
+            entry: EntryRef(Hash([n + 1; 32])),
+        };
+        let leave = |payload: Vec<u8>| SignedEntry {
+            entry: Entry {
+                line: LineId::default(),
+                author: MemberKey([7; 32]),
+                chain: ChainId::default(),
+                seq: 1,
+                prev: None,
+                nonce: None,
+                domain: crate::DomainId::default(),
+                stamp: Frame(5),
+                class: crate::Class::Protocol,
+                payload: payload.into(),
+                places: Vec::new(),
+            },
+            sig: crate::Signature([0; 64]),
+        };
+        let most: Vec<ChainHead> = (0..MAX_LEAVE_ENDS as u8).map(end).collect();
+        for ends in [&most[..0], &most[..1], &most[..]] {
+            let (plain, out) = (leave(leave_payload(ends)), leave(leave_payload_out(ends)));
+            assert_eq!((is_leave(&plain), is_out(&plain), is_leave(&out), is_out(&out)), (true, false, true, true));
+            assert_eq!((leave_ends(&plain).as_deref(), leave_ends(&out).as_deref()), (Some(ends), Some(ends)));
+            let more = |b: &[u8]| leave([&leave_payload(ends)[..], b].concat());
+            assert!([&[0u8][..], &[1, 1], &[2]].iter().all(|b| !is_leave(&more(b)) && !is_out(&more(b))));
+        }
+    }
 
     #[test]
     fn quorum_matches_the_ruling() {

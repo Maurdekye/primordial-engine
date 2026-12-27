@@ -21,6 +21,8 @@ struct Made {
     w: World,
     by: [EntryBuilder; 2],
     doings: [Vec<SignedEntry>; 2],
+    /// The frame at which they meet, and of the time after [`MEET`] those from before which a state is kept.
+    meet: (u64, &'static [u64]),
 }
 
 impl Made {
@@ -34,7 +36,7 @@ impl Made {
             w.set_member(keys.key(m), perm::EDITOR | perm::ADMIN);
         }
         let by = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-        let mut m = Made { w, by, doings: Default::default() };
+        let mut m = Made { w, by, doings: Default::default(), meet: (MEET, &[]) };
         let half = WIDE * CELLS as f64 / 2.0;
         m.fixed(FLOOR, None, Transform::at(pos(half, -0.5, 8.0)), [half as f32 + 20.0, 0.5, 30.0]);
         m
@@ -130,7 +132,7 @@ impl Made {
 
     fn check_in(&self, present: [BTreeSet<CellKey>; 2], how: How) -> (Machines, Tally) {
         let mut tally = Tally::default();
-        let machines = compare(0, &self.w, &self.doings, Some(present), None, how, &mut tally);
+        let machines = compare_at(self.meet, 0, &self.w, &self.doings, Some(present), None, how, &mut tally);
         assert!(tally.failed.is_empty(), "{how:?}: {:?}", tally.failed);
         assert!(
             tally.wrong.is_empty(),
@@ -396,4 +398,37 @@ fn two_small_worlds_whose_things_come_near_each_other_become_one() {
     assert!(sides.iter().all(|m| at(m, 100) < 64.0 && at(m, 101) > 96.0), "nobody saw them leave their places");
     assert!(at(&truth, 101) - at(&truth, 100) < 20.0 && at(&truth, 100) < at(&truth, 101), "they met");
     assert_eq!(tally.full, 1, "one small world with both");
+}
+
+/// (Case 4, @provenance-eng) They are apart for longer than the mark of a deletion lasts, 90 s for what hung on something that went along. A deleted a group with a wall early on, which B still has. After the mark has ended,
+/// a box slides through where it stood, or B moves it: it is gone all the same, and B's move counts for nothing. The mark ends before the last kept state
+/// or after it. Red where only the mark says that something went here: the wall is back, or the small world takes it in again and again
+/// ([`Failed::Stuck`]). Red with B's move where an action about it finds that it isn't known here, and asks for it.
+#[test]
+fn what_went_long_ago_doesn_t_come_back() {
+    const LASTS: u64 = 90 * 60;
+    const LATE: u64 = 200 + LASTS;
+    const KEPT: u64 = LATE - 60;
+    for (deleted, moved) in [(80, false), (180, false), (180, true)] {
+        let mut m = Made::new();
+        m.meet = (LATE + 160, &[KEPT]);
+        // A box beside the way, with the wall on it. It has a place, and that is the wall's too: only then the wall's mark ends that soon.
+        m.fixed(300, None, Transform::at(pos(44.0, 0.25, 10.5)), [0.1, 0.25, 0.1]);
+        m.fixed(200, Some(300), Transform::local([0.0, 0.0, -2.5]), WALL);
+        m.cube(100, 41.5, 8.0);
+        m.cube(101, 44.0, 13.0);
+        m.edit(A, deleted, &[], Op::Delete { id: Target::Existing(oid(300)) });
+        if moved {
+            m.put(B, LATE, &[], oid(200), Transform::local([3.0, 0.0, -2.5]));
+        } else {
+            m.push(A, LATE, 100, 8.0);
+        }
+        m.push(B, LATE + 40, 101, 2.0);
+        let (truth, sides) = m.check_ways(&[How::Whole, How::Asking], &[]);
+        let there = |m: &Machine| state(&m.r, oid(200)).is_some();
+        assert_eq!([&truth, &sides[A], &sides[B]].map(there), [false, false, true], "deleted at {deleted}");
+        assert!(truth.world().went_from(oid(200)).is_none(), "its mark is there still");
+        assert!(truth.world().went_from(oid(300)).is_some(), "what it stood on has one, for half an hour");
+        assert!(deleted + LASTS < LATE && (deleted + LASTS < KEPT) == (deleted == 80), "it isn't what it says");
+    }
 }

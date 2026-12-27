@@ -6,7 +6,8 @@
 //! A part of a thing lies in that thing's cell anyway.
 //!
 //! **Inputs go by the same rule** (8.1): what somebody grabs, pushes or publishes to, and where they put a hand by its place in the
-//! world. Not what only ends a hold, nor what goes along with their body, wherever that is.
+//! world. What they hold already counts also where its cells are only too small for how fast they move
+//! ([`World::held_lies_within`]). Not what only ends a hold, nor what goes along with their body, wherever that is.
 //!
 //! In a domain that everybody has whole nothing of this is asked.
 
@@ -130,6 +131,27 @@ impl World {
         }
         self.note_table(crate::putback::Read::Presence(who));
         if self.lies_within(who, object, &self.places()) { Ok(()) } else { Err(Reason::TooFar { object }) }
+    }
+
+    /// [`Self::acts_within`] for what `who` holds already: whether they may go on holding it.
+    pub(crate) fn holds_on_within(&self, who: MemberKey, object: ObjectId) -> Result<(), Reason> {
+        if !self.in_parts() {
+            return Ok(());
+        }
+        self.note_table(crate::putback::Read::Presence(who));
+        if self.held_lies_within(who, object, &self.places()) { Ok(()) } else { Err(Reason::TooFar { object }) }
+    }
+
+    /// Whether `object`, which `who` holds, lies where they may act, by the `places` of this state. What is small lies in small
+    /// cells, and whoever moves takes part in none that they pass in less than a second (`pe_seams::presence::Going`). Their hand
+    /// carries it along all the same, so it counts by the cell around it on their smallest level.
+    pub(crate) fn held_lies_within(&self, who: MemberKey, object: ObjectId, places: &Places) -> bool {
+        let Some(mut cell) = places.cell(object) else { return true };
+        let floor = self.present.at.signed(&who).map_or(cell.level, |c| c.floor());
+        while cell.level < floor {
+            cell = cell.parent();
+        }
+        self.present.at.may_act(&who, &cell)
     }
 
     /// Whether `object` lies where `who` may act, by the `places` of this state.

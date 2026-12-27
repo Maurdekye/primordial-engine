@@ -645,6 +645,91 @@ fn what_comes_in_from_far_back_is_stepped_beside_the_live_line() {
     assert!(came >= 9 && swaps >= 6, "{came}, {swaps}");
 }
 
+/// Somebody brings a script that this world never had while a place is on its way: the place is as of a frame before that, and is read only after it. It goes in all the same.
+#[test]
+fn a_place_from_before_a_script_s_first_version_goes_in() {
+    use pe_seams::Hash;
+    use pe_world::edit::AssetTarget;
+    use pe_world::script::{pack_source, tag_desc};
+    let keys = TestKeys::new(5, 2);
+    let genesis = genesis(&keys);
+    let mut everything = genesis.clone();
+    everything.set_here(map(0..SITES));
+    let archive: Bytes = pack_source(&[("src/lib.rs", b"// one".as_slice())]).expect("an archive").into();
+    let tag = tag_desc(&Hash(pe_world::BlobRef::of(&archive).hash));
+    let [a, b, module] = [1, 2, 3].map(|n| Hash([n; 32]));
+    let ops = vec![
+        Op::Register { components: vec![tag.clone()], modes: vec![] },
+        Op::commit_script(AssetTarget::New(0), None, archive, a, b, module, 44),
+    ];
+    let t =
+        Transaction { inline: vec![], actor: Actor::Person, label: None, preconditions: vec![], ops, blobs: vec![] };
+    for commits in [false, true] {
+        let (mut w, mut p) = (Machine::new(everything.clone()), Machine::new(part(&genesis, &[0])));
+        if commits {
+            let e = EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(44), Bytes::from(t.encode()));
+            [&mut w, &mut p].into_iter().for_each(|m| m.source.add(e.clone()));
+        }
+        w.to(50);
+        p.to(50);
+        let knows = p.world().store().registry().get(tag.id()).is_some();
+        assert_eq!(knows, commits, "it came");
+        let bytes = w.r.cells_at(Frame(40), &cells(1)).and_then(|a| a.to_bytes()).expect("a kept state");
+        p.r.arrive(p.r.read_arrival(&bytes).expect("right")).expect("kept");
+        p.r.advance(Frame(56), &mut p.source);
+        println!("FIRST commits {commits}: {} faults, here {}", p.r.faults(), p.world().here().has(&cells(1)[0].0));
+        w.to(56);
+        same(&format!("commits {commits}"), &p, &w, &[0, 1].into());
+        assert_eq!(p.r.faults(), 0, "commits {commits}");
+    }
+}
+
+/// What another player said of a place some time ago is stepped beside the live line and lacks nobody an action: it says that it is only for that. With a late
+/// action, alone or beside a place that comes in, it doesn't.
+#[test]
+fn a_re_run_that_only_brings_in_a_place_says_so() {
+    let keys = TestKeys::new(5, 2);
+    let genesis = genesis(&keys);
+    let mut everything = genesis.clone();
+    everything.set_here(map(0..SITES));
+    let (mut w, mut p) = (Machine::new(everything), Machine::beside(part(&genesis, &[0]), CUT));
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut f = 0;
+    for (site, late) in [(Some(1), false), (None, true), (Some(2), true)] {
+        for _ in 0..100 {
+            f += 1;
+            w.to(f);
+            p.to(f);
+        }
+        if let Some(site) = site {
+            let from = Frame((f - 40) / 16 * 16);
+            p.r.arrive(w.r.cells_at(from, &cells(site)).expect("a kept state")).expect("kept");
+        }
+        if late {
+            let e = push(&mut b, f - 30, brick(0, HIGH - 1), [10.0, 0.0, 0.0]);
+            [&mut w, &mut p].into_iter().for_each(|m| m.source.add(e.clone()));
+        }
+        let (mut said, mut turns) = (BTreeSet::new(), 0);
+        loop {
+            turns += 1;
+            assert!(turns < 30_000, "{site:?}, {late}: {:?}", p.r.rerun_status());
+            if turns % 100 == 1 {
+                f += 1;
+                w.to(f);
+            }
+            p.r.advance(Frame(f), &mut p.source);
+            let s = p.r.rerun_status();
+            said.extend(s.job.map(|j| j.for_places));
+            if s.job.is_none() && !s.under_way && p.r.frame() == Frame(f) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(said, BTreeSet::from([!late]), "{site:?}, a late action: {late}");
+        assert_eq!(p.r.faults(), 0);
+    }
+}
+
 /// Two machines of 5 sites, one with all of them, one with the first two; site 2 was pushed about up to the frame its state is
 /// from.
 fn left_alone(keys: &TestKeys, pushes: &[(u64, ObjectId, [f32; 3])], at: u64) -> (Machine, Machine, Arrival) {
@@ -1200,11 +1285,28 @@ fn a_box_comes_without_its_house() {
             q.r.arrive(q.r.read_arrival(&bytes).expect("right")).expect("kept");
             // Whether it's a guess goes along.
             let size = pe_world::open::Size { since: Frame(40), at: cell_of_house(w.world()) };
-            let marks = pe_world::open::Open { sizes: [(oid(HOUSE), size)].into(), ..Default::default() };
+            // So does whether a cell is one only for what lay in it.
+            let [visited, other] = [0, 1].map(|x| CellKey { level: SITE, c: [x, 0, 0] });
+            let marks = pe_world::open::Open {
+                sizes: [(oid(HOUSE), size)].into(),
+                cells: [(visited, Frame(40)), (other, Frame(41))].into(),
+                visited: [visited].into(),
+                ..Default::default()
+            };
             let mut guess = from_p.clone();
             guess.world.open_too(&marks);
             let read = q.r.read_arrival(&guess.to_bytes().expect("bytes")).expect("right");
             assert_eq!((read.world.open(), read.world.alone()), (&marks, from_p.world.alone()));
+            // But not if something lay in it that doesn't come along: whoever reads it couldn't know what it waits for.
+            let been = pe_world::open::Been { cells: [visited].into(), reached: None };
+            guess.world.open_too(&pe_world::open::Open {
+                cells: [(visited, Frame(40))].into(),
+                visited: [visited].into(),
+                been: [(oid(9_999), been)].into(),
+                ..Default::default()
+            });
+            let read = q.r.read_arrival(&guess.to_bytes().expect("bytes")).expect("right");
+            assert_eq!(read.world.open(), &pe_world::open::Open { visited: BTreeSet::new(), ..marks.clone() });
             // A size no cell has is refused.
             for level in [pe_core::coords::MIN_LEVEL - 1, pe_core::coords::MAX_LEVEL + 1] {
                 let mut odd = from_p.clone();
@@ -1283,4 +1385,127 @@ fn a_house_keeps_its_body_until_the_last_box_goes() {
     p.to(141);
     assert!([HOUSE, SHELF].iter().chain(&BOXES).all(|&x| !p.world().store().exists(oid(x))));
     assert!(!p.r.physics().has_body(oid(HOUSE)) && p.world().alone().is_empty());
+}
+
+/// After a full place came, a thread hashes it: whoever asks next which things lie in a cell doesn't, in their step. Red without
+/// that thread.
+#[test]
+fn a_full_place_is_hashed_beside_the_steps() {
+    const THINGS: u128 = 300;
+    let keys = TestKeys::new(5, 2);
+    let mut g = genesis(&keys);
+    for n in 0..THINGS {
+        let id = oid(5_000_000 + n);
+        let at = pos(middle(3) - 14.0 + 0.28 * (n % 100) as f64, 2.0, 2.0 + 0.28 * (n / 100) as f64);
+        g.create(id, None, keys.key(0), GENESIS).expect("made");
+        g.insert(id, Transform::at(at)).expect("placed");
+        g.insert(id, RigidBody::STATIC_DEFAULT).expect("a body");
+        g.insert(id, cuboid([0.1; 3])).expect("a shape");
+    }
+    let mut everything = g.clone();
+    everything.set_here(map(0..SITES));
+    let mut p = Machine::new(part(&g, &[0, 1]));
+    p.r = p.r.with_sig_thread(None);
+    let mut w = Machine::new(everything);
+    [&mut p, &mut w].into_iter().for_each(|m| (1..=10).for_each(|f| m.to(f)));
+    p.r.finish_sig_roots();
+    p.r.arrive(w.r.cells_at(Frame(8), &cells(3)).expect("a kept state")).expect("kept");
+    p.to(11);
+    p.r.finish_sig_roots();
+    let of: Vec<_> = cells(3).into_iter().map(|(c, k)| (c, k.within)).collect();
+    let before = pe_seams::trie::nodes_hashed();
+    assert!(p.world().things_in(&of).len() >= THINGS as usize);
+    let hashed = pe_seams::trie::nodes_hashed() - before;
+    assert!(hashed < 30, "{hashed} nodes hashed for a question about {THINGS} things");
+}
+
+/// Lies near the border to the third site, and another one, which is pushed over that border 5 cm beside it.
+const LIES: u128 = 50;
+const SLIDES: u128 = 51;
+
+/// Two machines: one with everything, and one that let the third site go once all of it was at rest, so that what lies near it is no guess. Then a
+/// crate slides over that border, past another one, up to the first frame at which it is over there, the physics has the two near each other and they
+/// don't touch. `held`: another push stops it for whoever has everything, and the other one never hears of that.
+fn past_what_lies_there(held: bool) -> (Machine, Machine) {
+    let keys = TestKeys::new(5, 2);
+    let mut genesis = genesis(&keys);
+    for (id, x, z) in [(LIES, 63.5, 10.0), (SLIDES, 62.0, 10.55)] {
+        genesis.create(oid(id), None, keys.key(0), GENESIS).expect("made");
+        genesis.insert(oid(id), Transform::at(pos(x, 0.25, z))).expect("placed");
+        genesis.insert(oid(id), dynamic()).expect("a body");
+        genesis.insert(oid(id), cuboid([0.25; 3])).expect("a shape");
+    }
+    genesis.set_here(map(0..SITES));
+    let (mut w, mut p) = (Machine::new(genesis.clone()), Machine::new(genesis));
+    let mut b = EntryBuilder::new(&keys, 0);
+    let pushed = push(&mut b, 125, oid(SLIDES), [130.0, 0.0, 0.0]);
+    [&mut w, &mut p].into_iter().for_each(|m| m.source.add(pushed.clone()));
+    if held {
+        w.source.add(push(&mut b, 125, oid(SLIDES), [-130.0, 0.0, 0.0]));
+    }
+    [&mut w, &mut p].into_iter().for_each(|m| (1..=120).for_each(|f| m.to(f)));
+    p.r.let_go(cells(2).into_iter().map(|(c, k)| (c, k.within)));
+    let there = cells(2)[1].0;
+    let (near, touches) = (false, true);
+    for f in 121..=240u64 {
+        [&mut w, &mut p].into_iter().for_each(|m| m.to(f));
+        let open = |x: u128| p.world().open().things.contains_key(&oid(x));
+        assert!(!open(LIES), "frame {f}: nothing touched it, and it rests");
+        assert!(!p.world().here().has(&there), "frame {f}: that place went");
+        let with = |only: bool| p.r.physics().group_of(&[oid(SLIDES)], only).expect("a body").0.contains(&oid(LIES));
+        let over = p.world().places().cell(oid(SLIDES)).is_some_and(|c| c.c[0] == there.c[0]);
+        if over && open(SLIDES) && with(near) && !with(touches) {
+            return (w, p);
+        }
+    }
+    panic!("it slides past the other one, over the border, without a touch");
+}
+
+/// Where a crate is, how fast, and whether it is awake.
+fn state(m: &Machine, x: u128) -> impl PartialEq + std::fmt::Debug + use<> {
+    let ph = m.r.physics();
+    (ph.pose(oid(x)).ok(), ph.velocity(oid(x)).ok(), ph.is_awake(oid(x)).ok())
+}
+
+/// A crate is pushed over the border into a place that isn't here, past another one that lies 5 cm beside its way: it is a guess, and the other
+/// one isn't, for they never touch. But to the physics the two are near each other. The place comes in all the same, and both are what they are
+/// for everybody. Red with only the guess taken out, which is refused as the other one is near it: then the place never comes in.
+#[test]
+fn a_place_comes_in_beside_what_only_lies_near_a_guess() {
+    let (mut w, mut p) = past_what_lies_there(false);
+    let f = p.r.frame();
+    let a = w.r.cells_at(f, &cells(2)).expect("a kept state");
+    assert!(a.ids.contains(&oid(SLIDES)), "{f:?}");
+    p.r.arrive(a).expect("a kept state");
+    [&mut w, &mut p].into_iter().for_each(|m| m.to(f.0 + 80));
+    for x in [LIES, SLIDES] {
+        assert!(p.r.physics().has_body(oid(x)));
+        assert_eq!(state(&p, x), state(&w, x), "{x}");
+    }
+    same("after it", &p, &w, &BTreeSet::from([0, 1, 2]));
+}
+
+/// The same with a guess that isn't true: the crate that slid over the border here was held up elsewhere, by an action that this machine lacks. So
+/// what comes doesn't have it, and it goes, though the other one is near it and stays. That one is no guess for it. Red as before.
+#[test]
+fn a_guess_that_was_never_there_goes_from_beside_what_stays() {
+    let (mut w, mut p) = past_what_lies_there(true);
+    let f = p.r.frame();
+    let a = w.r.cells_at(f, &cells(2)).expect("a kept state");
+    assert!(!a.ids.contains(&oid(SLIDES)), "{f:?}: for the others it never came there");
+    p.r.arrive(a).expect("a kept state");
+    [&mut w, &mut p].into_iter().for_each(|m| m.to(f.0 + 80));
+    assert!(!p.world().store().exists(oid(SLIDES)) && !p.r.physics().has_body(oid(SLIDES)));
+    assert_eq!(state(&p, LIES), state(&w, LIES));
+    // For the others it still is where it came from: that place is in doubt now, no other one, and once it comes anew all is as it is for them.
+    let doubt: Vec<_> = p.world().open().cells.keys().copied().collect();
+    assert_eq!(doubt, [cells(1)[1].0]);
+    let f = p.r.frame();
+    p.r.arrive(w.r.cells_at(f, &cells(1)).expect("a kept state")).expect("a kept state");
+    [&mut w, &mut p].into_iter().for_each(|m| m.to(f.0 + 40));
+    for x in [LIES, SLIDES] {
+        assert!(p.r.physics().has_body(oid(x)));
+        assert_eq!(state(&p, x), state(&w, x), "{x}");
+    }
+    same("after both", &p, &w, &BTreeSet::from([0, 1, 2]));
 }

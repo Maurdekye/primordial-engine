@@ -21,7 +21,7 @@ use pe_render::testing::{OneImage, TestRenderer};
 use pe_seams::{
     Appearance, Blend, BlobRef, DomainId, Drawn, Face, Frame, FrameView, Hash, Health, HostTime, Light, LightKind,
     Maps, Material, MemberKey, ObjectClass, ObjectId, Offset, Pos, RigTransform, Shape, Shows, ViewCounters, ViewFlags,
-    ViewObject,
+    ViewObject, ViewPlaces,
 };
 
 const SIZE: [u32; 2] = [256, 144];
@@ -230,6 +230,44 @@ fn a_thing_keeps_its_look_until_fades_are_ready() {
     }
 }
 
+/// Where the view says that this machine has only a part of the world, fades are on without anybody switching them on, and what
+/// it names as gone with its place fades out. In a world that is here whole nothing does.
+#[test]
+fn a_view_of_a_part_of_the_world_fades_what_goes() {
+    for in_part in [true, false] {
+        let Some(mut r) = renderer(false, 0) else { return };
+        let (mut keeper, mut display) = (SceneKeeper::default(), DisplayLayer::new(DisplaySettings::default()));
+        let mut picture = |f: u64, ids: &[u128], gone: &[u128]| {
+            let now = HostTime(f as i64 * 16_666_667);
+            let with_place = Arc::new(gone.iter().map(|&n| ObjectId::from_u128(n)).collect());
+            let places = ViewPlaces { me: Pos::ORIGIN, ranged: true, around: 2, cells: Arc::default(), with_place };
+            let mut v = FrameView::clone(&view(f, now, ids.iter().map(|&n| object(n, 0.0)).collect()));
+            v.places = in_part.then_some(places);
+            let v = Arc::new(v);
+            let local = LocalPresentation { display_time: now, hands: [None, None] };
+            let volumes = [ahead().volume()];
+            let d = display.frame(FrameInput { view: &v, display_time: now, volumes: &volumes, local: &local });
+            keeper.set_edge(Edge::of(&v));
+            keeper.picture(&v, &d, &Default::default(), &Default::default())
+        };
+        let (here, empty) = (picture(1, &[1], &[]), Scene::default());
+        let there = ready(&mut r, &here, ahead(), 10.0);
+        let bare = draw(&mut r, &empty, ahead(), 20.0);
+        ready(&mut r, &here, ahead(), 30.0);
+        let goes = picture(2, &[], &[1]);
+        assert_eq!(goes.kept.len(), usize::from(in_part));
+        draw(&mut r, &goes, ahead(), 40.0);
+        let half = draw(&mut r, &goes, ahead(), 40.15);
+        let off = |a: &Image, b: &Image| a.rgba.iter().zip(&b.rgba).filter(|(x, y)| x.abs_diff(**y) > 24).count();
+        assert!(off(&there, &bare) > 300, "it is seen: {}", off(&there, &bare));
+        if in_part {
+            assert!(off(&half, &there) > 50 && off(&half, &bare) > 50, "half of it is there");
+        } else {
+            assert_eq!(off(&half, &bare), 0, "gone at once");
+        }
+    }
+}
+
 /// A new renderer (as VR starts, or after the card was reset) shows at once what came long ago.
 #[test]
 fn a_new_renderer_fades_nothing_in() {
@@ -356,6 +394,7 @@ fn view(frame: u64, now: HostTime, objects: Vec<ViewObject>) -> Arc<FrameView> {
         hits_from: None,
         unlisted_corrections: None,
         heads: vec![],
+        places: None,
     })
 }
 

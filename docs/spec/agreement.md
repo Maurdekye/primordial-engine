@@ -76,6 +76,41 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     it goes to everybody; what an author did before it numbered anything for this game, between a newcomer's world and
     their admission; and what came and found no room here, or left memory before a re-base. If nobody is left who could fill
     one (the author is no member, silent for 3 s, or this player's own earlier game), it is passed over after five asks.
+  - **What has settled stays.** An entry that comes where its place was passed over, and is stamped below the last settled frame, is kept, to be
+    handed on, and has no effect: it isn't served, no frame changes, and its place counts as passed over still (`Node::fill`). A frame settles once
+    everything meant for this member is here by its author's own numbers, and all have stated the same. Such an entry comes all the same, since two
+    whose statements don't fit ask each other what was done where both were (`AskActs`), and the cells beside count too. Taken in, it set back what had
+    settled, and the world was stepped again from the oldest state there was, which was a later one: the gap never closed, and that member stated
+    nothing any more (case 27, all rounds). Not so with what somebody did apart from this member (4c), until that is in; what comes only after that, from before the frame as of which it went in, is like anything of
+    anybody's that comes late (`Apart::is_apart_at`; @chunks-reviewer): aside if it has settled, else in effect, and then the place it names is old in this member's world and is asked for again (replica.md, `leave_out_places`).
+    Held back, nothing took it out again: whoever did it never counted any more, nor did anybody who had it (the small game, `17fe772cf`) [test: `what_comes_of_a_time_apart_that_is_in_already_is_not_held_back`; not run yet]. Nor with what somebody silent did after
+    the last frame at which their statement fitted, as long as nobody knows how far their part goes. Once that is known, what they did after the
+    end of it stays aside like all else (`Node::has_settled_for_good`; @engine-architect): all who are left have stated the same without
+    them. The same goes for the last thing somebody did, of whom no later number is known here (`Node::pass_over_the_last`): its place is passed over as it comes.
+    Taken in, each action of somebody who had gone over to the others' world set back what had settled for everybody (case 27 on form 14). How long somebody hasn't been heard says
+    nothing: after a tick of some seconds that is everybody. Once what had settled has to settle again, what is kept from there on goes in (`Node::fill_again`): nobody sends it
+    a second time, and those who have it in state something else. Nothing that had settled goes in from before the oldest state that the replica still has: no
+    frame there is stepped again, so it would only count as lost (case 29). If what had settled hasn't settled again
+    after 15 s, and the statements say that it is the actions that differ, somebody else has it in by now, and it goes in after all (`Node::let_the_old_in`). Until then no re-run steps it either: its place isn't on the path
+    (`Node::on_path`). An entry that was meant for this member and comes from before the oldest state is *lost*
+    (replica.md): this member says so, and gets its places anew.
+    If this member's world was put together with somebody's since then, what is older than its start never goes in, also when what had settled goes back to a stated frame
+    before that start (`Gaps`, `is_another_world_from`): the world isn't stepped there, so each of those would count as lost right after the return (case 4).
+  - *Whoever leaves and is back at once hears of their last visits from the others* (`Node::begins_before_own_end`; cases 26 and 45). Their start may be from before they left, or, while nothing settles, even from before
+    they came. What they did then, and that they left, is on the chains of those earlier games alone. So a game whose start lies before an earlier membership of its own player's asks for these chains, also for more than one.
+    Without that the player stayed on their earlier visit for good: no body, no presence signed, and counted by nobody but themselves [M: 890].
+  - *It states no frame from before it was let in* (`Node::states_at`): what was there is the earlier game's word, and the others spoke of that one (@chunks-reviewer).
+  - *What an author did before a newcomer's start is asked of the author alone, and only what is for everybody* (`node/for_all.rs`; case 26, 9 s after
+    one minute, and it grew with the session). Whoever gave the start was sent only what concerned them, so of somebody far away they know the chain up
+    to the last action that named no place. The newcomer asks for what comes after that and is stamped before their start. The author sends what names
+    no place (members, rights, settings, ends) and the last action up to where there is nothing else; the rest is passed over like any gap, but not before
+    all that was sent is here. What it changed isn't lost: every place that may be old at the giver's is named with the start (replica.md), also where
+    the actions never came, for that goes by who was where; and what was changed elsewhere the author names in the next exchange. An author who has left,
+    is silent for 3 s, or whose game didn't begin the chain says nothing: then everything is asked for, of anybody, as the next point has it.
+  - *What a newcomer gets from before their admission* can be minutes of it: whoever gave them the start had known somebody far away only up to
+    long before (case 27: 7,800 actions, 23 s, and nothing is stated until all are here). So it is asked for without the wait for what may be on its
+    way, and each author may have as much checked at once as they can have done until then (`Node::let_in_the_old`). And it is told of apart from every
+    other change (`EntrySource::take_changed_before`): it lies before all that the newcomer has stepped, so nothing is stepped again for it.
   - *Nothing else is asked for by place,* and what another member's receipts name says nothing of what this one lacks.
   - *For the replica* a place passed over is explained like a void one (`EntrySource::voided_on`), until something comes for it.
   - **Open:** a back-stamp can only be seen against entries that are here. Two members with different parts of a dishonest
@@ -88,7 +123,8 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
   the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
   settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
   keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
-  the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's.
+  the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's. In a domain of cells one that
+  names where it acts isn't told of: whoever gave the base may never have been sent it, and it comes with the place (divergence.md 4.5i).
   (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
   report of a merge (divergence.md 4.5d) and for the check of an offered world. It has the kicks and admissions among them
   too that lie below this member's own base, which its fold takes no notice of. `vouched` says whether someone besides those
@@ -1290,8 +1326,8 @@ The per-author rate budget is in section 2, and what counts as a fault in sectio
 
 ## 3b. Statements about parts of a world (regions, step 3d)
 
-**Off unless `NodeConfig::state_every` is set** (pe-app: `PE_REGIONS=1`, or `--range` in whoever opens the world, until regions are
-switched on; everybody in a domain needs the same). Where everybody holds the whole world, frame signatures over its root
+**Off unless `NodeConfig::state_every` is set** (pe-app sets it, unless a test turns regions off with `PE_REGIONS=0`;
+everybody in a domain needs the same). Where everybody holds the whole world, frame signatures over its root
 (divergence.md 3) say all there is to say.
 
 With regions nobody holds the whole world, so there is no root to compare, and having all actions isn't enough to know
@@ -1305,10 +1341,11 @@ grid.
 |---|---|
 | its number | one more with every statement, whatever frame it is for; it goes on after a restart (`boot << 32`, as signatures' revisions) |
 | up to where all is settled for it | when it signed this; nobody is ever taken to end below that |
+| from where on what it stated can be put right | 0 as a rule; what it stated of earlier frames before saying so may be wrong, and it can't state them anew |
 | the actions | the set digest of the state there, as long as everybody gets every action; zeros once they don't (step 5) |
 | what is common | a hash over what lies in no cell and follows from the actions alone |
 | for each other member who counts there | four hashes of 16 bytes: what both have, all I told them, all they told me, all actions that both were to have; and from which frame on what was told counts |
-| the places I lack | cells, or cubes with all in them; at most 512 |
+| the places I lack | cells, or cubes with all in them; at most 512. Whoever lacks more names the smallest by the cubes around them, until they fit: too much is left out of the comparison for a while, and settling goes on where somebody else has all of the larger one |
 | the things I only guess | at most 128; one flag if there is more of either |
 | the things I vouch for | what somebody else said they only guess, and I have for real |
 
@@ -1332,20 +1369,42 @@ grid.
 - **After a time apart** (3c) what the two told each other meanwhile reached neither. It counts anew from the frame at which each heard the other again,
   and both name the later one: whoever reads a later frame of the other's than its own takes that (`Tells::named_since`). Until both name the same, two
   statements aren't compared at all (`Wait::BeginsAnew`), and nobody counts as lacking something. From that frame on all that is told is kept until the
-  two worlds are put together, since it is stepped, and told, again. The actions' hash never begins anew: an action that is missing from the time
-  apart still shows.
+  two worlds are put together, since it is stepped, and told, again. The actions' hash counts from that frame too, since a later return may bring in
+  something from before it. So whether all that the other did apart is in shows by nothing that is counted, and it is stated: as long as something
+  of it is held back, a mark of the signer's own stands in place of the hash (`With::not_in_yet`). Until it is gone the two don't count the same
+  actions, neither asks the other for places, and neither begins to count anew because of it. A frame with the mark that somebody who has left
+  stated last holds nobody up: it isn't stated anew.
 - **Stating a frame is a promise** to stamp nothing below it, as an announcement is.
 - **When others lack or guess something else there now,** the frame is stated again (`Statements::outdated`), so both leave out
-  the same. So is one whose state has changed; until then it isn't stated (`withdraw`).
+  the same. So is one whose state has changed; until then it isn't stated (`withdraw`), but for what is settled (3c).
+- **Whoever is far behind can't state some frames any more,** since their machine no longer keeps where things were then. They leave those
+  out and state the later ones. If they had stated one of them, and it has to be stated otherwise now, for example because it leaves out
+  a place that somebody else got since, the others are left with a wrong word. So from then on each statement says from which frame on they
+  can put right what they stated (`Stated::from`), and an older one of theirs counts for nothing (`Statements::is_final`), or it would
+  hold up everybody for as long as it is kept. **Never for a frame that was only forgotten:** every machine forgets after a moment, and if
+  that counted, two who really differ would soon pass over it. What that gives up: if two really differed at
+  such a frame and nothing of it is left later, nobody hears of it; and what somebody who has left told them alone isn't compared.
+- **Nor does the word of whoever was gone right after a return hold anybody up:** if their part ended by the first frame stated since the world was put together with
+  others' (3c), what they stated up to there counts for nothing where it doesn't fit. They can't put it right, and whoever stays has no state from before that they could. What is really wrong there shows between those who stay.
+- **Nor does anybody state a settled frame anew,** except for whoever is back (3c). Somebody who comes in later may get a place there that they
+  lacked as the others settled it, and state it with that. Then the others' word leaves out what theirs has in it, for good. So a word counts for
+  nothing either once its author has said that the frame is settled for them. Two who have both settled nothing there still hold each other
+  up, and whatever really differs shows in later frames as well. Only statements of the same game count for this, by the start counter in
+  their numbers. What it gives up: if somebody settles a later frame before another's word on an earlier one has reached them, they never take
+  that word; and if the two really differed there, and nothing of it is left by the later frame, now neither of them hears of it.
 
 **A frame is settled for a member** (`Statements::settle`) when, for everybody who counts there:
 1. all actions stamped below it are here (h), and each has stated it;
 2. every two statements fit: the same actions, the same common things, the same of what both have, and told = got both ways;
-3. nobody lacks a place that nobody else has whole, or guesses a thing that nobody vouches for, wherever that is;
+3. nobody lacks a place that nobody else has whole, or guesses a thing that nobody vouches for, wherever that is, but for what only somebody silent could say more about;
 4. the member's own statement is still what it holds;
 5. each reckons with exactly those who count there, and nobody else; and
 6. no stated frame before it is known to differ: two who miss nothing have there what isn't the same, and neither has stated it
-   otherwise since, nor did the time of one of them end before it.
+   otherwise since, nor did the time of one of them end before it. What a member stated of a frame before it said that it won't put it right any more (`Stated::from`, `Stated::settled`) isn't looked at here.
+   Nor is it once everything has fitted at five stated frames in a row since (`FITS_AGAIN`, about 10 s). Whoever took the other's version has it from a later frame
+   on, and nobody states the frames before that anew: without this nothing would ever settle again though all have the same. What it gives up: if the
+   difference left something behind that no two of them have in common, it's found only when somebody comes there, and put right then. After a rewind to
+   that time two may begin with different versions, and compare them again (@chunks-reviewer).
 
 Why that proves it: each frame follows from the one before and the actions, and what comes from elsewhere was told. So
 only one world fits all the statements (shown by a small model, with a failing version for
@@ -1353,7 +1412,26 @@ each part).
 
 - **Who counts at a frame:** its members there by the fold, silent or not, but for those whose time ended before it; and whoever
   is no member any more and has no end yet. Once they have one, the last frame that all have stated with them has to fit
-  before anything after it does (`Statements::passes`).
+  before anything after it does (`Statements::passes`). **Only as far as it is about them:** what they and each of the others
+  stated there (`fits_with`). What those who are still there lacked or guessed at it, or had different among themselves, doesn't count:
+  the later frame has to fit in all of that by itself, and nobody states the old one anew for what comes later. Without this nothing ever settled
+  again once somebody new had come and left while another one waited for a place (case 44, `l44-750a`).
+  That they had other things there than one of the others holds up only until everything has fitted at `FITS_AGAIN` stated frames in a row since, as between two who are still there, and so it is for
+  somebody who was away and counts again. They may have left before they could state that frame anew, and nobody else can (case 4, `l4-793a`). Other actions, and what they told and somebody never got,
+  hold up for good: no later frame shows those. [not run yet: `what_somebody_who_is_gone_had_otherwise_holds_nobody_up_for_good`]
+- **Whoever can't tell by themselves that only somebody silent could say more** goes by somebody who is there (`missing`): a place far away that only a guess exists of never comes, so their own world doesn't
+  say whom it waits for. If somebody who is heard guesses the same and has settled that frame, it holds nobody else up either. "The same" is the thing, or the place it lies in, or the missing place: if they lack only
+  a part of that, they have to have the rest whole. **It is never a circle** (@chunks-reviewer): whoever settles a frame first has nobody's word for it, only the word they signed last counts, and what somebody had settled
+  and took back (`reopen`) they settle again only by what they know themselves, since the others may have settled it by theirs.
+- **Of what nobody has for certain** one member's version counts: the one that was last known to be right latest, and after three rounds one drawn among all who guess it (`Statements::newest_copies`,
+  `Statements::is_ours_to_say`). **The body of a player who is alone where they are goes by that player's own version instead** (`OwnBody::Of`), with their hands and what hangs on them, as long as they guess
+  it too. The reason isn't that it is theirs, but that where it goes follows from their own actions alone, and only they surely have all of those. So it holds only between guesses: whoever has it for certain
+  comes first. And it ends as soon as somebody else is present in the cell that this player signed to be in: then two may have to do with each other, and all of it is drawn as one. No player gets a say over a
+  shared action by it. Nobody else's guess goes in at that player either, or they would pass it on as their own. Without the rule whoever a player had walked away from could win the draw with the place where
+  they had last seen them, and that place's guess never ended.
+- **What only somebody silent could say more about** holds nobody up (`Ranges::waits_for_silent`, @chunks-reviewer): a guess, an old copy or a place of which everybody who could know better is silent, or
+  has stated that they don't know it either. It stays a guess, and the statement names it, so whoever still hears that one says how it is. It ends once they are back or their end is known. Nobody silent is ever
+  taken out by themselves (the user), so without this whoever was going over to somebody whose line dropped settled nothing any more, for good (803, `whoever_is_left_alone_by_a_dropped_line_settles_on`).
 - **It is said of stated frames only,** and one that fits settles all before it: what a statement names runs since the
   beginning. What differed between two stated frames and is equal again shows in a cell's running hash if anything
   happened in it.
@@ -1363,7 +1441,9 @@ each part).
   without statements, since they are what shows that nothing told got lost:
   - `Wire::Told` (kind 28): the teller, whom it is for, and for each frame and group the hash of its state, whether it is a guess,
     and perhaps the state itself (at most 1.5 MiB; a larger one is only named). Or that something told before isn't so. With
-    `anew` it is all they tell from that frame on, in place of what they told before. About 64 KB a message.
+    `anew` it is all they tell from that frame on, in place of what they told before. About 64 KB a message. If that takes several, each says
+    which part it is (`Part`), and they count together once all are there: messages may overtake each other, and what a missing part names would
+    be taken back and put in again, for which all since then is stepped twice (case 44, `l44-753c`: without end). What was told by itself meanwhile stays.
   - `Wire::FetchStates` (kind 30) asks for states by their hashes, at most 64, and `Wire::States` (kind 29) is the answer.
   - **Unsigned:** it is taken from its teller, or from whom the receiver asked to pass on what is theirs (`RelayFor`). A teller who
     can't reach somebody sends it to everybody, and whoever passes their messages on hands it over. What was told is in both
@@ -1381,6 +1461,9 @@ budget (512 at once, 50 a second), charged before the signature is checked. Kept
 tenth, and none that is settled. Two different ones under one number are proof against their signer: both go to
 everybody, and nothing else follows from them yet. A member that hears somebody only through another gets their
 statements that way too, as it does their announcements.
+The statements kept of one member name at most 16,384 places in all. For a newer one that names more, the oldest that name any go, and the
+log says so: the newest can still settle all before it, and one that lacks something never proves that two differ. This member's own statements
+of those frames stay as they were made.
 
 **Proof only of what is still held.** Two different statements under one number show only while the first is kept: once a corrected
 one has taken its place, its number is forgotten. And that somebody **vouches** for a thing is their word alone; so is that
@@ -1401,6 +1484,11 @@ right to act ends with their last action that anybody present has; this is about
    anybody has settled, and otherwise no later than the end of another whom one of them didn't reckon with (`Ends::of_all`): what was
    stated past that was computed with the other's part, and nobody can correct it. What was settled was settled with their statements and
    past no end that wasn't known, so no single word throws anybody back behind it.
+   **Whoever left in order was there until then,** however long nothing has settled: if all who speak name their own `Leave` as the last action, by its entry and not by its frame, the end is the frame
+   of the `Leave` (`Ending::is_in_order`, `Left::by`). All have everything they did and have stepped with it, so nothing is stepped again because of it, and what they did stays. What they had
+   computed otherwise or told somebody nobody can put right, wherever the end is; it holds settling up until five frames have fitted (`Statements::passes`). For whoever is thrown out, crashes or drops out, it stays as above. Nor for whoever lets go of their part because they are too slow: they haven't stepped the time up to that word. **Whoever gives up**, as the others wait for them alone, had it until that word of theirs if
+   everybody names it as their last action (`l46-1123d`); what else they did in that frame doesn't count for that. They are still here, so nothing
+   else ends their time, and all step again from there on, some seconds. The others wait up to three seconds for that word and all before it. Whoever has all of it says so at once, also while their own world is being worked out again (`l46-1157d`). Another's end can still lower it. [I: the tests are written, not run yet]
    Until then nothing settles from the frame at which somebody was taken out, also if they are a member again by then (`Ends::open_from`): what
    their old game computed last would never be compared with anything else.
 4. It becomes known later than the frame it is about. The replica steps again from there on, a re-run's copy as well: time stops
@@ -1423,6 +1511,10 @@ together. Until then this member's world has to stay what its own side made (`no
   member. What had an effect before stays, so does what goes in between two times apart.
 - **When they are heard again,** what they stamp from this member's present on goes in at once. That frame is where this member's own history
   ends: after it, it is a mixture. An announcement that is itself older than 3 s doesn't count as hearing them.
+- **From when somebody is heard again until something has settled with their return in it, only 15 s without a word count as away, for everybody** (`Node::is_away`; @chunks-reviewer, @engine-architect). What
+  settles, what is stepped again and what is held back go by the same time. While a return is worked out, a slow machine stands still for some seconds: by the usual 3 s one return became six, each over a
+  longer history (case 45, 892). That also goes for one who never was away here and only takes in what the others joined: each of its pauses had the others step again all that hadn't settled, for two
+  minutes (case 46, `l46-1001b`). Whoever is away already gets no longer time by it.
 - **What somebody on this side has in their world goes in here too.** One of two may have got the last actions of somebody who then fell silent, and
   the other only later. Their statements differ in the actions, each asks which ones the other has (4.0), and what is named and held
   back here takes effect at its frame like any late entry. All that is named, or nothing if any of it lies more than 10 s back [I]: that is a
@@ -1430,14 +1522,28 @@ together. Until then this member's world has to stay what its own side made (`no
 - **`take_in`** lets the rest in: all of those named, who are heard again; of anybody else the places of a chain that another's history had in it.
   Several who come back go in one after the other, and until the last is in, this world stays a mixture from where the first of the rest was heard
   again. If the world was put in as of a frame, only what comes from there on is told as a change.
+  Of whoever sent this member nothing while they were apart all is in as soon as they are heard again. If something of that time comes later all the same, it is held back and this world is a mixture as before (`Holding::end`).
+  Without that end this member planned the return only up to the last full ten seconds, and the rest took a second one (803) [test: `what_is_held_back_later_says_as_well_where_this_world_ends`; not run yet].
 - **They count as silent for settling until a statement of theirs fits this member's,** at a frame from where all is in, with the same actions
   behind both. The others settle without them meanwhile and are ahead of what they state, so while somebody is waited for so, the last 16 stated
-  frames are kept though they are settled.
+  frames are kept though they are settled. **This member's own statement of one stays as it was said** whatever is worked out again: one alone
+  on their side settles a frame in the very tick in which they state it, and the other's comes later. If something was told of it since, it is
+  stated anew under a new number, as long as the running hashes haven't gone past it (`Passed::from`). Only those who wait for this member take
+  that: for everybody else the frame is settled and stays so. To take back what is settled it has to be opened again first (`reopen`),
+  and then all of it is taken back at once: two old statements would settle it again.
 - **Somebody whose game had ended and who is let in anew** counts like any newcomer from there on. What turns up of their old game stays held back
   until it is named: an admin may have to agree first (`HeldBack::needs_a_word`). For that the first and the last frame of which anything of that
   game was ever held back stay known here, also once some of it is in.
+  **Whoever goes since their return never got in** says so with their `Leave` (`pe_seams::is_out`; divergence.md 4.5s). Once that is linked, their game counts as ended from the frame after it (`Node::those_who_go_out`), and a word
+  is always needed. The `Leave` itself counts at once, also where they weren't heard. That frame stays the game's name when they are let in anew, so a word given before that counts.
 - **What a world holds** (`Holds`) goes with everything it gives to the other side: up to which frame it is its side's alone, the last entry of each
-  chain in it, and which before those aren't. Said is what is **worked in**, never what is merely here.
+  chain in it, and what of it is held back, with the stamp of the first of each run. Said is what is **worked in**, never what is merely here.
+  **Of a chain of which nothing ever came here** it names the head that this member's own start named, for any frame from that start on (`Node::started_with`). That is a chain
+  that had ended by then, like that of a game somebody restarted since. Whoever gets a start without it takes its first action for missing, calls for a start from before that,
+  and gets none (case 4: a newcomer stood still for good, with a start from somebody who had been cut off). Asked where such a head lies (`HoldsBack::last_place`), it says that it is right there, though nothing of the chain is here: with no answer nobody
+  who began with a start could plan a return (case 4, `l4-742b`).
+- **Memory begins behind what is held back:** that stays, while what came after it goes to the disk. Asked for the last place of a chain below a
+  frame, the log never names one behind an entry that it still has and that is stamped later (`HoldsBack::last_place`).
 - **The horizon** of somebody apart ends at the first entry held back, and so does what is known of them (`Silent::acts`).
 - **Who counts as gone for good** is asked by what is in effect: `Parted::act` names nobody's held entries, so all present name the same.
 - **Whose rights:** what an admin whom the other side made does here after hearing each other again has no effect until all is in. Nor
@@ -1483,6 +1589,9 @@ find it in one of two ways (`pe_replica::lacks`):
   is new is asked for as above. If the actions fit and only what became of them doesn't, those beside such a cell count too: the
   author may have named the wrong one. If the two fit again at the newest frame, but not at the first that isn't settled, it is
   asked about that one: a push counts for a second only.
+  - **What an answer doesn't reach is asked for on from there,** a tenth of a second later, until all is read (`Asked::read`); the next
+    round begins at the start again. An answer holds at most 2,400 frames and 4,096 entries, some 8 s of three players. While settling stands, the last frame that fits
+    is soon minutes back: asked from there each time, what was missing later was never found, and settling stood for good.
 - **Whatever places an entry names, the answer has it if it concerned whoever asks** when whoever answers stepped it
   (`Tells::needed_by`; @chunks-reviewer). Nobody can tell from an entry that the places in it are wrong, and one that names a far cell
   and is sent to one of two alone would show in none of what they compare. Of a cell that somebody got before they were there,
@@ -1497,6 +1606,19 @@ find it in one of two ways (`pe_replica::lacks`):
 - **It is asked again** ever more rarely, from twice a second to every 16 s for an entry and from every 2 s to every 64 s for the
   question, until the entry is here or all is settled without it. After three rounds, and at least eight times (a minute), nobody
   has the entry, and it is let go of until somebody names it again: while nothing settles it would be asked for for ever.
+  **What came and waits for its author's rate budget isn't asked for again** (`Carries::waiting`). It was, ten times a second, and
+  whoever gives it had nothing left to send of what others had done there: whoever came to two players saw the second stand still for
+  5 s, and 7 s late after that (`1343p4`).
+- **What is asked for on coming to a place is let in as fast as it comes** (`Carries::let_in_soon`), as an outage's backlog is: it takes
+  the author's outage allowance, no token. At the ordinary rate an author who acts 180 times a second is caught up with by only 75 a
+  second. The allowance grows by as many as were asked for, and never past what the author may have made in those frames, so nobody can
+  flood anybody with it. What is asked for since statements don't fit, or of whoever has left, goes by the ordinary budget.
+  - Its price: what is stamped before the arrival goes unsampled for lateness, about a second of samples each time. So the lag adapts
+    more slowly for somebody who keeps going from place to place.
+  - **If some of it came,** whoever gave it is asked for the rest a tenth of a second later, and it counts as asked for the first
+    time. An answer holds what its giver may send at once (`Node::may_serve`: 127 entries at 60 Hz, 0.7 s of a player's hands). Asked
+    for ever more rarely all the same, eight answers took a minute, and what wasn't here by then was let go of and had to be
+    named again. Each of them sent the world back to its first frame, so after a reunion nothing settled for minutes.
 - **One answer names at most 4,096 entries,** counted one by one however few runs they make; one that names more is refused. Each
   costs its sender as much as a thing they tell of, since each is looked up.
 - **What one member's answers name** is at most 16,384 entries at a time, a quarter of what is asked for at all, so nobody fills the
@@ -1528,14 +1650,18 @@ say it any more, and the previous entry in a place shows a gap only once the nex
 - **With each announcement it signs how many went to each so far** (`Wire::Counts`), and the same `next`. Whoever has all of them
   has every entry stamped below that frame that was sent to them (`Node::whole_from`). An entry its author never took to concern
   them isn't missed that way: the statements show that (3b).
+  **`next` goes no further than it is known to whom everything goes.** An action that names a place is sent once its frame is stepped, some frames after it was stamped.
+  So as long as one of those waits, the count names its frame (`Node::said_whom_below`), or it would say that all is there while the last frames are still to be
+  sent. Nothing showed it as long as two heard each other: what came late took effect at its frame. But two sides were put together without the last frames of the other one,
+  each time.
 - **What is missing is asked for by number** (`Wire::FetchNumbers`) after 150 ms, then ever more rarely, up to every 5 s. An entry no longer
   in its author's memory is named by chain and place in the answer, and fetched as any range.
 - **They are between two games:** each by the frame it came in at, as its announcements say (`Heads::back`). With a new game of
   either they begin at 1, with all that the author stamped since both came in.
 - **Over a dead link** whoever passes the author's messages on also passes on the numbers, the counts and the asks.
 
-**Whom an action goes to** (only with `NodeConfig::parts_only`, which is off unless a game is started with
-`PE_REGIONS=2`; until then everybody gets all of them):
+**Whom an action goes to** (only with `NodeConfig::parts_only`, which pe-app sets unless a test asks
+for less with `PE_REGIONS=0` or `1`; without it everybody gets all of them):
 
 - **A chain's first entry, and one that names no place,** go to everybody at once.
 - **One that names where it acts** goes at once to whoever has one of those cells, as its author sees it when they sign it (pe-app's

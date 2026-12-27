@@ -2,7 +2,7 @@
 //! all of them: a frame with nothing to drop looks at one number, an undelete at its own delete's, and a delete copies
 //! none of the others.
 //!
-//! In a world whose state goes by cell each leaves a [`Trace`] for half as long again.
+//! In a world whose state goes by cell each leaves a [`Trace`], which lasts longer.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
@@ -32,11 +32,28 @@ pub struct Trace {
 }
 
 impl Trace {
-    /// What `t` leaves: it lasts half as long again as `t`, so 90 s from the delete.
-    pub fn of(t: &Tombstone) -> Trace {
-        let half = t.expires.0.saturating_sub(t.frame.0) / 2;
-        Trace { by: t.by, frame: t.frame, ends: Frame(t.expires.0.saturating_add(half)), cell: t.cell }
+    /// What `t` leaves. If somebody's edit deleted it, it lasts [`LASTS`] times as long as `t`, so 30 min from the delete. Whoever was cut off hears of it only after their return, and the
+    /// others of what they deleted: with 90 s it was over by then, nobody knew any more that a box had been deleted, and whoever was far away kept it and gave it back to the rest (case 4,
+    /// rows 702). It counts from the delete, for that is the same frame for everybody; the one as of which a return goes in isn't.
+    ///
+    /// Of what `hangs` on something that went with it in the same place, and of what world logic deletes, it lasts half as long again as `t`, so 90 s: a model of thousands of parts
+    /// leaves one that lasts, and whoever takes that takes out all that hangs below it ([`World::below_gone`]). A script may delete many things a second.
+    pub fn of(t: &Tombstone, hangs: bool) -> Trace {
+        let lasts = t.expires.0.saturating_sub(t.frame.0);
+        let ends = match hangs || t.by == EntryRef(pe_core::Hash::ZERO) {
+            true => t.expires.0.saturating_add(lasts / 2),
+            false => t.frame.0.saturating_add(lasts.saturating_mul(LASTS)),
+        };
+        Trace { by: t.by, frame: t.frame, ends: Frame(ends), cell: t.cell }
     }
+}
+
+/// How many times as long as its tombstone the trace of something lasts that an edit deleted ([`Trace::of`]).
+const LASTS: u64 = 30;
+
+/// Whether `t`'s object hung on one that went with it in the same place, whose tombstone is `parent`.
+pub(crate) fn hangs(t: &Tombstone, parent: Option<&Tombstone>) -> bool {
+    parent.is_some_and(|p| p.by == t.by && p.frame == t.frame && p.cell == t.cell)
 }
 
 impl Row for Trace {
@@ -256,15 +273,19 @@ impl Stones {
             ends.iter().next().map(|(f, ids)| (*f, Arc::clone(ids))).filter(|(f, _)| *f <= at(frame))
         };
         while let Some((f, ids)) = first(&self.ends) {
-            for id in ids.keys() {
-                // Its own row says when it ends: this is only a way to it, and a wrong one mustn't change the state.
-                let Some(trace) = self.map.get(id).filter(|t| t.expires <= frame).map(|t| Trace::of(t)) else {
-                    continue;
-                };
+            // Its own row says when it ends: this is only a way to it, and a wrong one mustn't change the state.
+            let over = |id: &ObjectId| {
+                let t = self.map.get(id).filter(|t| t.expires <= frame)?;
+                let parent = t.parent.and_then(|p| self.map.get(&p));
+                Some((*id, Trace::of(t, hangs(t, parent.map(|p| &**p)))))
+            };
+            // Before any of them goes: what hangs on another ends with it.
+            let over: Vec<(ObjectId, Trace)> = ids.keys().filter_map(over).collect();
+            for (id, trace) in over {
                 if leave && trace.ends > frame {
-                    self.leave(*id, trace);
+                    self.leave(id, trace);
                 } else {
-                    self.remove(id);
+                    self.remove(&id);
                 }
             }
             // Gone with its last one, unless a wrong one was named there: a fault, which mustn't hold this up.
@@ -551,7 +572,7 @@ mod tests {
             right.insert(oid(1 + u128::from(n)), stone(n % 4, 10 + u64::from(n % 7), n % 2 == 0));
         }
         for n in 0..9u8 {
-            right.leave(oid(60 + u128::from(n)), Trace::of(&stone(n % 4, 300 + u64::from(n % 2), false)));
+            right.leave(oid(60 + u128::from(n)), Trace::of(&stone(n % 4, 300 + u64::from(n % 2), false), false));
         }
         let round = |s: &mut Stones, change: bool| {
             let mut r = Round::default();
@@ -619,7 +640,7 @@ mod tests {
             assert_eq!(round(&mut s.made_anew(), false), 0, "{what}: made anew");
             s.expire(Frame(5), false);
             assert!(s.keys().eq(right.keys()), "{what}: none ends before its own row says");
-            s.expire(Frame(1_000), false);
+            s.expire(Frame(10_000), false);
             assert!(s.ends.is_empty() && s.trace_ends.is_empty(), "{what}: it holds nothing up");
         }
     }
@@ -663,7 +684,9 @@ mod tests {
                     let ended = traces.values().any(|t| t.ends.0 <= now);
                     assert_eq!(s.due(Frame(now)), left.len() < s.len() || ended);
                     let leave = next(4) > 0;
-                    let went = s.iter().filter(|(_, t)| t.expires.0 <= now && leave).map(|(id, t)| (*id, Trace::of(t)));
+                    let hung = |t: &Tombstone| hangs(t, t.parent.and_then(|p| s.get(&p)).map(|p| &**p));
+                    let went = s.iter().filter(|(_, t)| t.expires.0 <= now && leave);
+                    let went = went.map(|(id, t)| (*id, Trace::of(t, hung(t))));
                     traces.extend(went);
                     traces.retain(|_, t| t.ends.0 > now);
                     s.expire(Frame(now), leave);

@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use pe_core::ObjectId;
 use pe_core::coords::CellKey;
+use pe_core::{Frame, ObjectId};
 use pe_seams::ImportError;
 use pe_sim::{SimStore, Transform};
 
@@ -125,6 +125,8 @@ impl World {
             claims: Arc::default(),
             happened: Default::default(),
             stops: Default::default(),
+            sought: Default::default(),
+            answers: self.answers.clone(),
             tombstones: Arc::default(),
             inputs: Arc::new(inputs),
             per_player: Arc::new(self.per_player.of_no_object()),
@@ -161,7 +163,8 @@ impl World {
         ids.extend(self.placeless());
         ids.extend(self.arrival_objects());
         let mut part = self.bare();
-        part.put_in(self, &ids)?;
+        // To the byte: whoever is given it checks it against what is stated of this world, and moves it as they take it in.
+        part.put_in_as(self, &ids, false)?;
         part.open_arrivals(whole);
         if let Some(since) = self.open.arrivals {
             part.mark_arrivals(since);
@@ -170,31 +173,131 @@ impl World {
     }
 
     /// Gives this world `ids` as `from` has them, with every table row that names one: made, replaced, or taken out where
-    /// `from` has none. `from` is a state of the same world at the same frame. Refused, with this world unchanged, for another
-    /// registry.
+    /// `from` has none. `from` is a state of the same world at the same frame. If it is older, and a script got another version here since, their data goes on under that one ([`Self::follow_versions`]).
+    ///
+    /// Every version of a script brings types of its own, and `from` may be from before one or have been read after it: that is no other world ([`Self::with_types_of`]). Refused, with this world unchanged, is
+    /// one that has data of a type that isn't here.
     pub fn put_in(&mut self, from: &World, ids: &BTreeSet<ObjectId>) -> Result<(), ImportError> {
+        self.put_in_as(from, ids, true)
+    }
+
+    /// [`Self::put_in`], and with `follows` their data goes on under the scripts' versions that run here ([`Self::follow_versions`]).
+    fn put_in_as(&mut self, from: &World, ids: &BTreeSet<ObjectId>, follows: bool) -> Result<(), ImportError> {
         let ids: Vec<ObjectId> = ids.iter().copied().collect();
+        let other = from.with_types_of(self)?;
+        let from = other.as_ref().unwrap_or(from);
         let mut w = self.clone();
         w.copy_objects_from(from, &ids)?;
         w.copy_table_rows_from(from, &ids)?;
+        if follows {
+            w.follow_versions(&ids);
+        }
         // Nothing was made or deleted: the guests' counts are the world's, whatever of it is here (7.8a).
         (w.guests, w.counted) = (Arc::clone(&self.guests), Arc::clone(&self.counted));
         // They were written from the bodies of a world that held other things.
         w.rows_of = None;
-        // What was a guess there is one here, and nothing else of them.
+        // What was a guess there is one here, and nothing else of them. What is only taken out isn't known any better for it.
         w.forget_open(&ids);
+        let known = |x: &ObjectId| from.store.exists(*x) || from.went_from(*x).is_some();
+        w.are_known(ids.iter().copied().filter(|x| known(x) && !from.open.things.contains_key(x)));
         if !from.open.is_empty() {
             let things = from.open.things.iter().filter(|(x, _)| ids.binary_search(x).is_ok());
             let things: std::collections::BTreeMap<_, _> = things.map(|(&x, &since)| (x, since)).collect();
             let places = from.places();
             let cells: BTreeSet<_> = ids.iter().filter_map(|&x| places.cell(x)).collect();
-            let cells =
-                from.open.cells.iter().filter(|(c, _)| cells.contains(c)).map(|(&c, &since)| (c, since)).collect();
-            w.open_too(&crate::open::Open { things, cells, ..Default::default() });
+            let marked = from.open.cells.iter().filter(|(c, _)| cells.contains(c)).map(|(&c, &since)| (c, since));
+            let marked = marked.collect();
+            // Without all that lay in it nothing here would say what it waits for.
+            let left_out = from.open.been.iter().filter(|(x, _)| !things.contains_key(x)).flat_map(|(_, b)| &b.cells);
+            let left_out: BTreeSet<_> = left_out.copied().collect();
+            let visited = from.open.visited.intersection(&cells).filter(|c| !left_out.contains(c)).copied().collect();
+            let away = from.open.away.iter().filter(|x| things.contains_key(x)).copied().collect();
+            let been = |x: &ObjectId| {
+                let mut b = from.open.been.get(x).cloned().unwrap_or_default();
+                b.cells.retain(|c| cells.contains(c));
+                b.cells.extend(places.cell(*x));
+                Some((*x, b)).filter(|(_, b)| *b != Default::default())
+            };
+            let been = things.keys().filter_map(been).collect();
+            let wants = from.open.wants.iter().filter(|(row, _)| ids.binary_search(&row.0).is_ok());
+            let wants = wants.map(|(&row, &want)| (row, want)).collect();
+            w.open_too(&crate::open::Open { things, away, cells: marked, visited, been, wants, ..Default::default() });
         }
+        // And what it leans on, if that is all that makes it one. Only of what is one there: what was read from bytes has the reasons of the world it was read into.
+        if from.leaning().next().is_some() {
+            let is_guess = |x: &ObjectId| from.open.things.contains_key(x) && ids.binary_search(x).is_ok();
+            let leans = from.old.leans.iter().filter(|(x, _)| is_guess(x));
+            Arc::make_mut(&mut w.old.leans).extend(leans.map(|(x, on)| (*x, on.clone())));
+        }
+        let late = from.old.late.iter().filter(|x| from.open.things.contains_key(x) && ids.binary_search(x).is_ok());
+        w.were_changed_late(late.copied());
         w.follow_alone(self, from, &ids);
+        // What came just as it is here changes nothing: all that became of it was worked out here all the same.
+        let other: Vec<ObjectId> = ids.iter().copied().filter(|x| !self.same_but_digest(&w, *x)).collect();
+        w.were_put_in(&other);
         *self = w;
         Ok(())
+    }
+
+    /// Whether both know the same types, those that a script's versions bring among them. How each is described is looked at where data of it is copied.
+    pub(crate) fn knows_the_same_types(&self, other: &World) -> bool {
+        let (ours, theirs) = (self.store.registry(), other.store.registry());
+        Arc::ptr_eq(ours, theirs) || ours.iter().map(|d| d.id()).eq(theirs.iter().map(|d| d.id()))
+    }
+
+    /// This world with the types that `here` knows, where it knows others: what was read from bytes knows those of the world it was read into, and goes in as of an earlier frame, where a script that
+    /// was brought since isn't known yet. `None`: they know the same. Refused if this one has data of a type that `here` doesn't know, or knows as something else.
+    fn with_types_of(&self, here: &World) -> Result<Option<World>, ImportError> {
+        if self.knows_the_same_types(here) {
+            return Ok(None);
+        }
+        let (ours, theirs) = (self.store.registry(), here.store.registry());
+        let unknown = |d: &pe_sim::ComponentDesc| theirs.get(d.id()) != Some(d) && self.store.count(d.id()) > 0;
+        if ours.iter().any(unknown) {
+            return Err(crate::import::mismatch());
+        }
+        let mut w = self.clone();
+        w.store.set_registry(theirs.clone()).map_err(|_| crate::import::mismatch())?;
+        Ok(Some(w))
+    }
+
+    /// What hangs here below those of `ids` that `came` says were deleted, and isn't there either: it went with them, but for the players. After 90 s only what it hung on has a mark
+    /// ([`crate::stones::Trace`]). It costs `ids` and what it gives.
+    ///
+    /// Each comes with the one of `ids` it hung on, for [`Self::went_along`].
+    pub fn below_gone(&self, came: &World, ids: &BTreeSet<ObjectId>) -> BTreeMap<ObjectId, ObjectId> {
+        let went = |x: &ObjectId| !came.store.exists(*x) && came.tombstones.has(x) && self.store.exists(*x);
+        let went: Vec<ObjectId> = ids.iter().copied().filter(went).collect();
+        if went.is_empty() {
+            return BTreeMap::new();
+        }
+        let players = self.on_players();
+        let below = |top: ObjectId| self.with_all_below([top]).into_iter().map(move |x| (x, top));
+        let below = went.into_iter().flat_map(below);
+        below.filter(|(x, _)| !came.store.exists(*x) && !players.contains(x)).collect()
+    }
+
+    /// `below` went with what they hung on ([`Self::below_gone`]), and that is in now as `came` has it. No mark says so of them, but whoever saves this world has to know, or its file would keep
+    /// them as things by themselves (@chunks-reviewer). No state: the others have none of it either.
+    pub fn went_along(&mut self, below: &BTreeMap<ObjectId, ObjectId>, came: &World) {
+        let now = self.frame();
+        let mark = |top: &ObjectId| {
+            let stone = came.tombstones.get(top).map(|t| crate::stones::Trace::of(t, false));
+            stone.or_else(|| came.tombstones.trace(top).copied()).map(|t| (t.by, t.ends))
+        };
+        let new: Vec<_> = below.iter().filter_map(|(x, top)| Some((*x, mark(top)?))).collect();
+        if !new.is_empty() {
+            let along = Arc::make_mut(&mut self.old.along);
+            along.retain(|_, (_, ends)| *ends > now);
+            along.extend(new);
+        }
+    }
+
+    /// Whether anything that hangs below `x` here is right as of later than `at`, unless it is only known to be gone from its place: then a mark of `x` as of `at` is from before it came here
+    /// again. The model may have come along with a part of it that lies in another place, and nobody vouched for the model then (@chunks-reviewer).
+    pub fn has_newer_below(&self, x: ObjectId, at: Frame) -> bool {
+        let is_newer = |y: &ObjectId| *y != x && !self.is_astray(*y) && self.row_as_of(*y) > Some(at);
+        self.store.exists(x) && self.with_all_below([x]).iter().any(is_newer)
     }
 
     /// The things of which only what hangs above something else is here ([`Self::units`]), each with the level of the cell it
@@ -283,6 +386,17 @@ impl World {
     pub fn unload(&mut self, ids: impl IntoIterator<Item = ObjectId>) -> Result<BTreeSet<ObjectId>, ImportError> {
         let ids: BTreeSet<ObjectId> = ids.into_iter().collect();
         let go = self.would_go(ids.iter().copied());
+        self.unload_known(&ids, go)
+    }
+
+    /// [`Self::unload`] of `ids`, of which it is known already that `go` goes ([`Self::would_go`]), but for the marks among them.
+    pub fn unload_known(
+        &mut self,
+        ids: &BTreeSet<ObjectId>,
+        mut go: BTreeSet<ObjectId>,
+    ) -> Result<BTreeSet<ObjectId>, ImportError> {
+        go.extend(self.marks_that_go(ids));
+        debug_assert_eq!(go, self.would_go(ids.iter().copied()));
         let s = &self.store;
         let mark = self.arrival_objects();
         let mark_goes = ids.iter().any(|&x| s.exists(x) && mark.contains(&self.unit_of(x)));
@@ -312,14 +426,35 @@ impl World {
                 go.insert(x);
             }
         }
-        go.extend(self.marks_of(&ids).filter(|&x| self.went_from(x).is_some()));
+        go.extend(self.marks_that_go(&ids));
         go
+    }
+
+    fn marks_that_go<'a>(&'a self, ids: &'a BTreeSet<ObjectId>) -> impl Iterator<Item = ObjectId> + 'a {
+        self.marks_of(ids).filter(|&x| self.went_from(x).is_some())
     }
 
     /// Whether this world has the same of `x` as `other`: its record and every table row that names it, or neither has it.
     pub fn same_object(&self, other: &World, x: ObjectId) -> bool {
         self.object_record(x) == other.object_record(x)
             && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
+    }
+
+    /// [`Self::same_object`], but for the digest of its body ([`BodyState::digest`](crate::components::BodyState)): that is written only where a root is taken, no script can read it, and
+    /// no step goes by it. The rest of that row counts, since scripts do read it, and so does each row's version: an edit can ask for one (@chunks-reviewer).
+    pub fn same_but_digest(&self, other: &World, x: ObjectId) -> bool {
+        use crate::components::{BodyState, ids::BODY_STATE};
+        let of = |w: &World| {
+            let rows = w.store.exists(x).then(|| (w.store.node(x), w.store.object_rows(x)));
+            rows.map(|(n, rows)| {
+                let moves = w.store.get::<BodyState>(x).map(|s| BodyState { digest: [0; 32], ..*s });
+                let row = |(c, row, version): (_, &[u8], _)| {
+                    (c, if c == BODY_STATE { Vec::new() } else { row.to_vec() }, version)
+                };
+                (n, moves, rows.into_iter().map(row).collect::<Vec<_>>())
+            })
+        };
+        of(self) == of(other) && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
     }
 
     /// [`Self::same_object`], but for the row that says how its body moves. That one is written now and then only, and not again when
@@ -333,5 +468,76 @@ impl World {
             })
         };
         of(self) == of(other) && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
+    }
+}
+
+impl crate::WorldSnapshot {
+    /// This state without what lies in these cells, as if they had never been here: to save what is right of a world in which they are old,
+    /// since others have been there. What hangs on something that stays, stays. Costs what those cells hold. Refused for a state of which
+    /// everything is here: it has no map of its cells, so nothing would say that these aren't. Those of the largest levels, which are always
+    /// here, stay.
+    pub fn without(&self, cells: &BTreeSet<CellKey>) -> Result<std::sync::Arc<Self>, ImportError> {
+        if self.world.here().is_all() {
+            return Err(ImportError::NotKept);
+        }
+        let mut w = self.world.clone();
+        let mut here = w.here().clone();
+        // The largest ones are here everywhere, so nobody else has them newer, and there is no map in which they could be missing.
+        let may_go = |c: &&CellKey| here.all_from().is_some_and(|from| c.level < from) && here.has(c);
+        let going: Vec<(CellKey, bool)> = cells.iter().filter(may_go).map(|c| (*c, false)).collect();
+        going.iter().for_each(|(c, _)| here.forget(*c, false));
+        let places = w.places();
+        let stays = |x: ObjectId| places.cell(x).is_none_or(|c| here.has(&c));
+        let mut ids: BTreeSet<ObjectId> = w.units(w.things_in(&going)).into_iter().filter(|&x| !stays(x)).collect();
+        // With the marks of what went there.
+        ids.extend(w.gone_in(&going).into_iter().filter(|&x| w.went_from(x).is_some_and(|c| !here.has(&c))));
+        w.unload(ids)?;
+        w.set_here(here);
+        Ok(w.snapshot(self.final_frame()))
+    }
+
+    /// This state as one with all of the domain in it, for whoever knows that it is.
+    pub fn as_whole(&self) -> std::sync::Arc<Self> {
+        let mut w = self.world.clone();
+        w.set_here(crate::here::Here::default());
+        w.snapshot(self.final_frame())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pe_core::Frame;
+    use pe_core::ids::{MemberKey, ObjectId};
+    use pe_sim::{ComponentId, RowVersion, Transform};
+
+    use super::*;
+    use crate::components::BodyState;
+    use crate::{BlobStore, GENESIS};
+
+    /// (@chunks-reviewer) The digest of a body may differ, for nothing goes by it. Not the rest of its row, which scripts read, nor who wrote a row last: an edit can ask for that, and one
+    /// world would take it and the other refuse it. Red with the versions left out, and with that whole row left out.
+    #[test]
+    fn but_for_the_digest_is_all_but_that() {
+        let x = ObjectId::from_u128(1);
+        let mut w = World::new(1, BlobStore::default());
+        w.create(x, None, MemberKey([1; 32]), GENESIS).expect("made");
+        w.insert(x, Transform::at(pe_core::coords::Pos::ORIGIN)).expect("placed");
+        w.insert(x, BodyState { linear: [1.0; 3], ..BodyState::default() }).expect("a body's");
+        let same = |change: &dyn Fn(&mut World)| {
+            let mut other = w.clone();
+            change(&mut other);
+            other.same_but_digest(&w, x)
+        };
+        let written = |b: BodyState| move |o: &mut World| o.insert(x, b).expect("written");
+        assert!(same(&|_| {}));
+        assert!(same(&written(BodyState { linear: [1.0; 3], digest: [7; 32], ..BodyState::default() })));
+        assert!(!same(&written(BodyState { linear: [2.0; 3], ..BodyState::default() })));
+        let version = RowVersion { op: 7, ..RowVersion::default() };
+        assert!(!same(&|o| assert!(o.store.set_row_version(ComponentId::TRANSFORM, x, version))));
+        assert!(!same(&|o| o.set_claim(x, claim()).expect("held")));
+    }
+
+    fn claim() -> crate::Claim {
+        crate::Claim { hand: ObjectId::NONE, member: MemberKey([2; 32]), since: Frame(1), until: Frame(9) }
     }
 }
