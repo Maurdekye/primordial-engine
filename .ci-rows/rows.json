@@ -1,0 +1,19 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "3cbaa8ec071048e4f6403982afd83885f74b5606",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--lib",
+    "--",
+    "returning::asked::tests::it_is_said_what_becomes_of_a_request"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
