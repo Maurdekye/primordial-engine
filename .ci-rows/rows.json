@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "fe5da32491ed8be8af687f943df4828fd09b5123",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_hung_where_time_stood_still_falls_though_whoever_came_gives_no_notes"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
