@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "f7083901ab62165ed788d56ab5492771d5008d33",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::what_somebody_built_on_the_way_in_is_there_after_they_come_in_anew"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}

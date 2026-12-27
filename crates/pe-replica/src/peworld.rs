@@ -55,6 +55,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use pe_seams::{Act, GovOp, GovTable, RemoveReason, Verdict, Why};
 use pe_seams::{
@@ -112,10 +113,16 @@ pub struct PeWorld {
     cut_leaves: Option<Arc<CutLeaves>>,
     /// [`WorldModel::report_touches`]. Not state.
     touches: bool,
+    /// [`WorldModel::set_elsewhere`]. Not state.
+    elsewhere: Option<Arc<crate::logic::Elsewhere>>,
+    /// [`WorldModel::scripts_miss_nothing`]. Not state.
+    misses_nothing: bool,
     /// [`WorldModel::physics_said`], for the next entry. Not state.
     said: Option<Option<usize>>,
     /// Where [`WorldModel::check_kept`] is. Not state.
     kept: pe_world::KeptRound,
+    /// [`WorldModel::pushed_out`]. Not state, and one count for all copies.
+    pushed_out: Arc<AtomicU64>,
 }
 
 /// The author's prediction of its own code commit (logic.md 6.2a's option (i); @coordinator-opus).
@@ -302,8 +309,11 @@ impl PeWorld {
             read_all: false,
             cut_leaves: None,
             touches: false,
+            elsewhere: None,
+            misses_nothing: false,
             said: None,
             kept: pe_world::KeptRound::default(),
+            pushed_out: Arc::default(),
         }
     }
 
@@ -386,6 +396,9 @@ impl PeWorld {
                     self.world.apply_input(frame, entry)
                 };
                 self.pause_recording();
+                if matches!(outcome, Outcome::Applied { .. }) && !footprint.pushed_out.is_empty() {
+                    self.pushed_out.fetch_add(footprint.pushed_out.len() as u64, Relaxed);
+                }
                 let tables = match outcome {
                     Outcome::Applied { .. } => table_writes(&before, &self.world),
                     _ => Vec::new(),
@@ -721,14 +734,14 @@ impl WorldModel for PeWorld {
     fn end_reads(&mut self) -> Option<crate::world::EntryReads> {
         use pe_world::Read;
         use pe_world::components::ids;
-        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Name, Folder, OneThing, Active and
+        // Records only entries write (@world-model's review of L4 (b)): Body, Collider, Name, Folder, OneThing, Separate, Active and
         // Protection (entry ops only; scripts may not write them), Node (entry ops through `touch` and the script re-key), Renderer,
         // Material, Standard and Light (script-writable, a Renderer's `active` alone: on this list only because a scripted
         // copy goes whole, so they leave it with any change that lets one run masked). Not Hand: its grip and engaged are rewritten at every frame's
         // end from its pack, and a pack is dropped when its pose can't be placed against the (possibly stale) parent.
         // Packs: a hand's (0), a body hand's (1) and a move (2); not a ground (3, `write_grounds`). Everything else,
         // `Transform`, `BodyState`, `Player` and any component added later, is stale-capable (fail-closed).
-        const ENTRY_ONLY: [pe_sim::ComponentId; 12] = [
+        const ENTRY_ONLY: [pe_sim::ComponentId; 13] = [
             pe_sim::ComponentId::NODE,
             ids::NAME,
             ids::COLLIDER,
@@ -740,6 +753,7 @@ impl WorldModel for PeWorld {
             ids::PROTECTION,
             ids::FOLDER,
             ids::ONE_THING,
+            ids::SEPARATE,
             ids::ACTIVE,
         ];
         self.recorded.as_ref()?;
@@ -904,6 +918,14 @@ impl WorldModel for PeWorld {
         self.touches = on;
     }
 
+    fn set_elsewhere(&mut self, said: Option<Arc<crate::logic::Elsewhere>>) {
+        self.elsewhere = said;
+    }
+
+    fn scripts_miss_nothing(&mut self) {
+        self.misses_nothing = true;
+    }
+
     /// pe-world's hooks around the runner: `World::logic_stage` hands it the store, the guard, the faulted assets and
     /// the row check; `World::after_logic` records what it reported and gives the footprint, whose physics effects are
     /// found as an entry's are (module doc), with every `Transform` write and removal the runner reported. Each event
@@ -911,6 +933,8 @@ impl WorldModel for PeWorld {
     /// removed it.
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         let touches = self.touches;
+        let elsewhere = self.elsewhere.take();
+        let misses_nothing = std::mem::take(&mut self.misses_nothing);
         let scripts: Vec<ScriptRow> = self
             .world
             .shared_modules()
@@ -933,6 +957,11 @@ impl WorldModel for PeWorld {
         let view = self.world.per_player_view();
         let pins = self.world.cycle_pins_shared();
         let members = self.world.member_list();
+        // The map says so for as long as the scripts run.
+        let here = misses_nothing.then(|| self.world.here().clone());
+        if misses_nothing {
+            self.world.set_here(Default::default());
+        }
         let mut out = self.world.logic_stage(|store, guard, faulted, check, acts| {
             let world = StageWorld {
                 frame,
@@ -948,10 +977,14 @@ impl WorldModel for PeWorld {
                 modules: Some(Modules::new(before.modules(), before.idle_scripts())),
                 members: &members,
                 touches,
+                elsewhere: elsewhere.as_deref(),
             };
             runner.run_stage(stage, &scripts, store, &world)
         });
         let mut footprint = self.world.after_logic(frame, &out.report);
+        if let Some(here) = here {
+            self.world.set_here(here);
+        }
         pe_world::script::stage_reads(before.store(), self.world.store(), &mut out.report);
         // `after_logic` names a moved or removed object only if it has a body. The physics needs the rest too: a moved
         // parent without one carries the bodies beneath it, and a removed shape changes its owner's body
@@ -990,6 +1023,7 @@ impl WorldModel for PeWorld {
             looks: out.looks,
             missing: out.missing,
             scripts,
+            ran: out.ran,
         }
     }
 
@@ -1283,6 +1317,10 @@ impl WorldModel for PeWorld {
         self.world.note_rows(of);
     }
 
+    fn pushed_out(&self) -> u64 {
+        self.pushed_out.load(Relaxed)
+    }
+
     fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
         self.world.brought_back().clone()
     }
@@ -1487,6 +1525,10 @@ impl WorldModel for PeWorld {
 
     fn in_parts(&self) -> bool {
         self.world.in_parts()
+    }
+
+    fn put_answer(&mut self, a: &pe_world::sought::Answer) {
+        self.world.put_answer(a);
     }
 
     fn end_presence(&mut self, who: MemberKey) {
@@ -2180,6 +2222,60 @@ mod tests {
         assert_eq!(stored, Some((pe_seams::Shape::Mesh(pe_seams::BlobRef(Hash(blob.hash))), 3.0, true)));
         let bad = see(&named(BuiltinMesh::Box, [f32::NAN, -2.0, f32::INFINITY]));
         assert_eq!(bad, Some((pe_seams::Shape::Box { half_extents: [0.0, 2.0, 0.0] }, 2.0, true)));
+    }
+
+    /// A box whose scale alone changes, as a script does it: its entries before and after, and that it counts as moved.
+    fn scaled(mesh: BuiltinMesh) -> (ObjectId, ViewObject, ViewObject) {
+        let id = ObjectId::from_u128(7);
+        let mut w = World::new(1, pe_world::BlobStore::default());
+        w.create(id, None, MemberKey([1; 32]), pe_world::GENESIS).expect("an object");
+        let (at, size) = (Transform::at(Pos::ORIGIN), [4.0, 3.0, 0.3]);
+        w.insert(id, at).expect("its place");
+        w.insert(id, Collider { kind: shape_kind::BOX, size, ..Collider::default() }).expect("its shape");
+        w.insert(id, Renderer { mesh: mesh.blob(), size, ..Renderer::default() }).expect("its look");
+        let mut w = PeWorld::new(w, DomainId(0));
+        let seen = |w: &PeWorld| w.view_some(&[id]).pop().expect("in the view");
+        let (was, mark) = (seen(&w), w.view_mark(None).expect("a mark"));
+        w.world.insert(id, Transform { scale: [2.0, 0.01, 1.0], ..at }).expect("another scale");
+        let changed = w.view_changed(&mark).expect("known");
+        assert_eq!((changed.moved, changed.any), (vec![id], vec![]));
+        (id, was, seen(&w))
+    }
+
+    /// What only changed its scale is no fault of the kept view, whatever it is drawn with.
+    #[test]
+    fn a_thing_that_only_changed_its_scale_is_no_fault_of_the_kept_view() {
+        for mesh in [BuiltinMesh::Box, BuiltinMesh::Sphere, BuiltinMesh::Capsule, BuiltinMesh::Flat] {
+            let (id, was, now) = scaled(mesh);
+            assert_ne!(was.drawn, now.drawn, "{mesh:?}: its radius goes by the scale");
+            assert_eq!(crate::kept_view::wrong(id, Some(&was), Some(&now), true), None);
+        }
+    }
+
+    /// Something wrong about a thing is still found in the view in which its scale changes, and named with both scales. Its
+    /// place is taken anew for all that moves, so one is wrong only if nothing said that it moved.
+    #[test]
+    fn a_fault_is_found_though_the_scale_changes_too() {
+        let (id, was, now) = scaled(BuiltinMesh::Box);
+        let found =
+            |was: &ViewObject, moved| crate::kept_view::wrong(id, Some(was), Some(&now), moved).expect("a fault");
+        let look = Drawn { shadows: false, ..was.drawn.clone().expect("drawn") };
+        for (what, bad) in [
+            ("shape was None", ViewObject { shape: None, ..was.clone() }),
+            ("drawn.shadows was false, is true", ViewObject { drawn: Some(look), ..was.clone() }),
+            ("drawn was None", ViewObject { drawn: None, ..was.clone() }),
+        ] {
+            let said = found(&bad, true);
+            assert!(
+                said.contains(what) && said.starts_with(&format!("{:032x}: scale [1.0, 1.0, 1.0] before", 7)),
+                "{said}"
+            );
+            assert!(said.contains("[2.0, 0.01, 1.0] now") && !said.contains("radius was"), "{said}");
+        }
+        let elsewhere = Pos::ORIGIN.checked_add(pe_seams::Offset([1.0, 0.0, 0.0])).expect("a place");
+        let said = found(&ViewObject { pos: elsewhere, ..now.clone() }, false);
+        assert!(said.contains("pos was") && said.matches(" was ").count() == 1, "{said}");
+        assert!(found(&was, false).contains("drawn.radius was"));
     }
 
     /// Which material a renderer draws with: the linked object's, else its own object's, else plain grey; and one copy for

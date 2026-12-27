@@ -34,6 +34,7 @@ pub mod acting;
 pub mod agree;
 pub mod cubes;
 pub mod entry;
+pub mod far;
 pub mod frames;
 pub mod gov;
 pub mod holding;
@@ -42,10 +43,12 @@ pub mod membership;
 pub mod noted;
 pub mod placed;
 pub mod presence;
+pub mod quick;
 pub mod replica;
 pub mod returning;
 pub mod statement;
 pub mod table;
+pub mod tie;
 pub mod time;
 pub mod told;
 pub mod trace;
@@ -64,15 +67,16 @@ pub mod test_util;
 pub use agree::{
     AgreeCounts, AgreeEvent, AgreeStats, Agreement, ChainBehind, ChainHead, Cut, CutRef, DiskIo, DiskOp, Fault,
     FaultKind, KnownMembership, LEAVE, LatenessReport, LogNote, MAX_LEAVE_ENDS, NotHeard, Outgoing, Rebased, SelfTest,
-    StoreIo, SubmitError, VoidReason, is_leave, leave_ends, leave_payload, quorum,
+    StoreIo, SubmitError, VoidReason, is_leave, is_out, leave_ends, leave_payload, leave_payload_out, quorum,
 };
 pub use cubes::{Content, CubeNode, Cubes, Near};
 pub use entry::{
     Before, Class, DomainId, Entry, EntryError, MAX_PAYLOAD, Signature, SignedEntry, Signer, Verifier, tie_rank,
 };
+pub use far::{Answer, PlaceIs, WentIn};
 pub use frames::{
-    CATCHING_UP_PERIODS, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, is_sig_frame, set_digest,
-    sig_interval,
+    CATCHING_UP_PERIODS, LastingGap, OwnFeet, PairState, PairView, SigCounts, SigEvent, SigPoint, common_interval,
+    is_sig_frame, set_digest, sig_interval,
 };
 pub use gov::{
     ADMIT, Admit, BackRequest, GovReport, GovState, MATRIX, MAX_MEMBERS, RELATION, REMOVE, RETURN, RETURN_VERSION,
@@ -85,13 +89,13 @@ pub use membership::{Act, Asked, Given, GivenTo, GovOp, GovPlace, Membership, Op
 pub use pe_core::idmap;
 pub use placed::{Placed, all_keys};
 pub use replica::{
-    Advance, BuildPlace, CellCopy, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GroupSel, GroupsTaken,
+    Advance, BuildPlace, CellCopy, ChainRead, CutImport, DiffAt, EntrySource, FieldPath, GoesOn, GroupSel, GroupsTaken,
     GuestLimit, HistoryJob, HoldAt, ImportError, Lacking, LateChange, LeafKey, LeftBehind, LiveLine, LookCheck,
     MadeState, MaskCheck, MaskCheckFailed, Mismatch, Needs, Nibbles, Node, NotPutIn, Note, OBJECT_CONTEXT, Outcome,
     PathAt, PhysicsGroup, PhysicsGroups, PhysicsImage, Places, Portion, PortionState, PullBase, Reason, Recheck,
     Record, Replica, RerunJob, RerunStatus, Resim, ResimReport, ResimRouting, ResimRunning, RootDrops, RootError,
     RunnerIdentity, ScriptTook, Sealed, Stage, StartOverRefused, Started, StartedOver, StateMakings, StateToSave, Tree,
-    TreeJob, TreePath, Version, WakePlace, module_wait, object_hash,
+    TreeJob, TreePath, Version, WakePlace, WhyLost, module_wait, object_hash,
 };
 pub use statement::{
     CellIs, Ending, Ends, Gap, Heard, Lack, OpenParts, Part, Parted, Passed, Ranges, SettledParts, SharedCell, Short,
@@ -111,6 +115,6 @@ pub use view::{
     CarriedFile, Custom, Drawn, Effect, EffectCause, EffectKey, EffectKind, Face, FileKind, FrameView, Hand, HandFeed,
     HandInput, HandSource, HeadView, Health, Hit, Holder, Light, LightKind, Maps, Material, MoveFeed, MoveInput,
     ObjectClass, RigPose, RigTransform, Shape, Shows, Sound, SoundClips, SoundGenerator, StepRecord,
-    UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, VoidedWhy,
+    UnlistedCorrections, ViewCounters, ViewFlags, ViewObject, ViewPlaces, VoidedWhy,
 };
 pub use view_objects::{Differs, Shared, ViewHas, ViewObjects};

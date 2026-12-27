@@ -5,7 +5,7 @@
 //! they reach, so a car's wheels are never elsewhere than the car.
 //!
 //! **Its size** is the largest reach of its parts: how far a part's origin is from the thing's, and the part's own
-//! radius beyond that. Reaches are measured in the thing's own frame, so moving or turning it changes none of them.
+//! radius beyond that. Its [`SimSize`] can make it count as larger, but only up to [`SimSize::MOST`]. Reaches are measured in the thing's own frame, so moving or turning it changes none of them.
 //! Only the level of cells a reach calls for counts, and how many parts call for each, so a part that moves changes two
 //! numbers.
 //!
@@ -46,7 +46,7 @@ use crate::world::World;
 
 /// A number for the rules here: what is one thing, how large it is and which cell that makes. It goes up with any change to
 /// them, so that whoever wrote down cells by the old ones knows ([`crate::savelog::by_place`]). A test holds it to that.
-pub const RULES: u16 = 2;
+pub const RULES: u16 = 4;
 
 /// The plain rows ([`PLAIN`]) that all of this follows from, besides every other there is.
 const READ: [ComponentId; 6] =
@@ -138,7 +138,7 @@ pub fn looked() -> u64 {
 /// world has those at hand, to copy from), for what has the domain's settings, and for an object that has no place.
 ///
 /// That the object is off, or something above it, changes nothing: a car that is switched off stays one thing, where it is.
-fn thing_of(s: &SimStore, x: ObjectId) -> Option<ObjectId> {
+pub(crate) fn thing_of(s: &SimStore, x: ObjectId) -> Option<ObjectId> {
     if is_template(s, x) {
         return None;
     }
@@ -189,6 +189,11 @@ fn drawn_radius(r: Option<&Renderer>) -> f64 {
     drawn(r).map_or(0.0, |(kind, size)| radius(kind, size))
 }
 
+/// How far an object with these reaches from its middle, unscaled.
+pub(crate) fn own_radius(solid: Option<&Collider>, drawn: Option<&Renderer>) -> f64 {
+    solid_radius(solid).max(drawn_radius(drawn))
+}
+
 /// The shape and the half extents [`drawn_radius`] goes by.
 fn drawn(r: Option<&Renderer>) -> Option<(u32, [f32; 3])> {
     let r = r.filter(|r| !r.mesh.is_none())?;
@@ -235,7 +240,7 @@ fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
         at = next;
     }
     let k = at.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
-    let radius = solid_radius(s.get(x)).max(drawn_radius(s.get(x))) * k;
+    let radius = own_radius(s.get(x), s.get(x)) * k;
     level_of((at.pos - Pos::ORIGIN).length() + radius)
 }
 
@@ -459,7 +464,7 @@ impl Places {
     /// `t`, a thing, whose parts call for `levels`.
     fn whole(&self, s: &SimStore, t: ObjectId, levels: BTreeMap<Option<i32>, u32>) -> Thing {
         // Every object of a world has the row (3.5). Without it, the size an ordinary player's things have.
-        let own = level_of(s.get::<SimSize>(t).map_or(1.0, |z| z.metres));
+        let own = level_of(s.get::<SimSize>(t).map_or(1.0, SimSize::counts_as));
         let level = levels.keys().next_back().copied().flatten().max(own).unwrap_or(MIN_LEVEL);
         let at = placed(s, t);
         // Moving and turning it, or what it hangs on, change nothing of how large it is.
@@ -575,6 +580,7 @@ impl Places {
 mod tests {
     use super::*;
     use crate::components::Access;
+    use crate::components::Separate;
     use crate::components::body_kind;
     use pe_core::coords::Offset;
 
@@ -806,6 +812,60 @@ mod tests {
         assert_eq!(of(&w), apart);
     }
 
+    /// A house with a picture on it, and in it a bowl of fruit, a cup and a box that is said to be one thing. Below the bowl each is a thing of
+    /// its own, and the bowl stays a part of the house. The nearest above decides, and of both on one object the bowl's. What can
+    /// move takes all along, and so does a folder. Red with the outermost that counts, with the bowl a thing of its own, and with
+    /// what can move separated too.
+    #[test]
+    fn what_is_said_to_be_separate_is_many_things() {
+        let mut w = world();
+        let here = Some(Transform::local([1.0, 0.0, 0.0]));
+        made(&mut w, 1, None, Some(at(0.0, 0.0, 0.0)));
+        w.insert(oid(1), ball(5.0)).expect("a house");
+        // The bowl, an apple with a leaf, a box with two spoons, and a cup beside the bowl.
+        for (id, on) in [(2, 1), (3, 2), (4, 3), (5, 2), (6, 5), (7, 5), (8, 1)] {
+            made(&mut w, id, Some(on), here);
+        }
+        for id in [2, 3, 6, 7, 8] {
+            w.insert(oid(id), ball(0.1)).expect("a shape");
+        }
+        let mut p = Places::new(&w);
+        let mut of = |w: &World| {
+            p.follow(w);
+            assert_eq!(all(&p), all(&Places::new(w)));
+            [2, 3, 4, 5, 6, 7, 8].map(|x| p.home(oid(x)).expect("an object").thing.expect("placed").to_u128())
+        };
+        assert_eq!(of(&w), [1; 7]);
+        w.insert(oid(2), Separate::default()).expect("a bowl");
+        let apart = [1, 3, 3, 5, 6, 7, 1];
+        assert_eq!(of(&w), apart, "each spoon by itself, too: the box only groups them");
+        w.insert(oid(5), OneThing::default()).expect("a box of spoons");
+        assert_eq!(of(&w), [1, 3, 3, 5, 5, 5, 1]);
+        w.insert(oid(5), Separate::default()).expect("said to be both");
+        assert_eq!(of(&w), apart);
+        w.store.remove::<Separate>(oid(5)).expect("one again");
+        w.store.remove::<OneThing>(oid(5)).expect("a group again");
+        w.insert(oid(1), OneThing::default()).expect("the house is one thing");
+        assert_eq!(of(&w), apart, "the nearest above decides");
+        w.insert(oid(2), Active { on: 1, ..Active::default() }.listing([Separate::ID]).expect("a list"))
+            .expect("that is off");
+        assert_eq!(of(&w), apart, "on or off, it has the row");
+        // Carried, driven, or in a chest, all of it comes along.
+        w.insert(oid(2), body(body_kind::DYNAMIC)).expect("a bowl to carry");
+        assert_eq!(of(&w), [2, 2, 2, 2, 2, 2, 1]);
+        w.insert(oid(2), body(body_kind::STATIC)).expect("fixed again");
+        assert_eq!(of(&w), apart);
+        w.insert(oid(1), body(body_kind::KINEMATIC)).expect("a house on wheels");
+        assert_eq!(of(&w), [1; 7]);
+        w.store.remove::<RigidBody>(oid(1)).expect("off its wheels");
+        w.insert(oid(1), Folder::default()).expect("a chest");
+        assert_eq!(of(&w), [1; 7]);
+        w.store.remove::<Folder>(oid(1)).expect("no chest");
+        assert_eq!(of(&w), apart);
+        w.store.remove::<Separate>(oid(2)).expect("a bowl like any other");
+        assert_eq!(of(&w), [1; 7]);
+    }
+
     /// A thing is as large as its parts reach, wherever it is and however it is turned; and its own size can only be larger.
     #[test]
     fn a_thing_is_as_large_as_its_parts_reach() {
@@ -833,7 +893,7 @@ mod tests {
         w.insert(oid(1), SimSize { metres: 50.0 }).expect("a size");
         assert_eq!(level(&w), 1, "its own size counts where it is larger");
         w.insert(oid(1), SimSize { metres: 1.0e300 }).expect("a size");
-        assert_eq!(level(&w), MAX_LEVEL);
+        assert_eq!(level(&w), 1, "but no number makes it count as larger than SimSize::MOST");
     }
 
     /// What is only drawn counts by the size its renderer says, on or off; a size that is no number is refused.
@@ -991,7 +1051,7 @@ mod tests {
                     w.create(id, None, ME, GENESIS).expect("made");
                 }
                 let amount = [0.1, 1.0, 3.0, 40.0][next(4) as usize];
-                match next(20) {
+                match next(21) {
                     0 | 1 => {
                         let active = u8::from(next(4) > 0);
                         w.insert(id, RigidBody { active, ..body(next(3) as u32) }).expect("a body");
@@ -1018,6 +1078,8 @@ mod tests {
                     9 => drop(w.store.remove::<Folder>(id)),
                     17 if next(2) == 0 => w.insert(id, OneThing::default()).expect("one thing"),
                     17 => drop(w.store.remove::<OneThing>(id)),
+                    20 if next(2) == 0 => w.insert(id, Separate::default()).expect("separate"),
+                    20 => drop(w.store.remove::<Separate>(id)),
                     10 if next(2) == 0 => w.insert(id, Player::default()).expect("a player"),
                     10 => drop(w.store.remove::<Player>(id)),
                     14 if next(4) == 0 => w.insert(id, Hand::default()).expect("a hand"),
@@ -1063,7 +1125,7 @@ mod tests {
                 states.push((w.clone(), followed));
             }
         }
-        assert!(parts > 6_000 && crossed > 10_000, "{parts} parts, {crossed} in another cell than before");
+        assert!(parts > 6_000 && crossed > 9_000, "{parts} parts, {crossed} in another cell than before");
     }
 
     /// Where things of every kind lie. If this goes red, the rules for it have changed: [`RULES`] goes up with them, or a home
@@ -1124,6 +1186,10 @@ mod tests {
         w.insert(oid(settings), Access::default()).expect("the settings");
         let hung = put(&mut w, Some(settings), Transform::local([40.0, 0.0, 0.0]));
         w.insert(oid(hung), body(body_kind::DYNAMIC)).expect("a body");
+        // A small thing whose number alone says it is larger than any world.
+        let small = put(&mut w, None, at(3_000.0, 0.0, -5_000.0));
+        w.insert(oid(small), ball(0.1)).expect("a shape");
+        w.insert(oid(small), SimSize { metres: 1.0e9 }).expect("a size");
         let places = Places::new(&w);
         let mut said = String::new();
         for id in 1..=n {
@@ -1131,7 +1197,7 @@ mod tests {
             said += &format!("{id} {thing:?} {:?}; ", places.cell(oid(id)).map(|c| (c.level, c.c)));
         }
         let hash = pe_core::Hash::plain(said.as_bytes()).0;
-        assert_eq!((RULES, u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])), (2, 3_707_334_897), "{said}");
+        assert_eq!((RULES, u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])), (4, 1_848_874_853), "{said}");
     }
 
     /// (Isolation Invariance) Moving something costs what moves, not what the world holds; and of a thing with many parts

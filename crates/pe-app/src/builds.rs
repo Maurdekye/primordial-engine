@@ -1361,6 +1361,26 @@ impl Attester {
     }
 }
 
+impl Attester {
+    /// One pass over the scripts whose modules worlds being worked out beside the running one wait for
+    /// ([`ModuleInbox::asked`]). Whoever joins may start from before a script, and the running world doesn't have it until
+    /// that work is done, which waits for the module. Each is active there, so nothing is attested.
+    pub fn pass_asked(&mut self, builder: &Builder, inbox: &ModuleInbox) -> Pass {
+        let mut all = Pass::default();
+        // Each by itself: two copies may have two versions of one script.
+        for asked in inbox.asked() {
+            let active = BTreeMap::from([(asked.asset, asked.row)]);
+            let pass = self.pass(&BTreeMap::new(), &active, |r| asked.blobs.get(r), builder, inbox);
+            for (asset, _) in &pass.loaded {
+                crate::out!("scripts: script {} was built for a world that is being worked out", short(asset));
+            }
+            all.loaded.extend(pass.loaded);
+            all.failed.extend(pass.failed);
+        }
+        all
+    }
+}
+
 /// Why a commit's version isn't this machine's to run.
 enum Unchecked {
     /// The commit names another build identity B or SDK than this machine's. The session compares B at join, so a
@@ -1549,6 +1569,7 @@ pub fn spawn_attester(
             let mut pass = attester.pass(snap.pending(), snap.modules(), |r| snap.blob(r), &builder, &inbox);
             let past = attester.pass(&BTreeMap::new(), agreed.modules(), |r| snap.blob(r), &builder, &inbox);
             pass.failed.extend(past.failed);
+            pass.failed.extend(attester.pass_asked(&builder, &inbox).failed);
             for (asset, v, why) in &pass.failed {
                 crate::err!("pe-app: this machine's build of script {} at {v:?} failed: {why}", short(asset));
             }

@@ -70,21 +70,23 @@ impl World {
         self.happened.get(&x).copied()
     }
 
-    /// These objects are gone, and their rows with them.
+    /// These objects are gone, and their rows with them, here and in [`crate::sought`].
     pub(crate) fn forget_happened<'a>(&mut self, gone: impl IntoIterator<Item = &'a ObjectId>) {
-        if !self.happened.is_empty() {
+        if !self.happened.is_empty() || !self.sought.is_empty() {
             gone.into_iter().for_each(|x| {
                 self.happened.remove(x);
+                self.sought.remove(x);
             });
         }
     }
 
-    /// `x`'s becomes what `from` has.
+    /// `x`'s becomes what `from` has, here and in [`crate::sought`].
     pub(crate) fn copy_happened(&mut self, from: &World, x: ObjectId) {
         match from.trace_of(x) {
             Some(t) => drop(self.happened.insert(x, t)),
-            None => self.forget_happened([&x]),
+            None => drop(self.happened.remove(&x)),
         }
+        self.copy_sought(from, x);
     }
 
     /// `entry` named `named` at `frame`, and counted or was refused. In the order in which a frame's entries apply.

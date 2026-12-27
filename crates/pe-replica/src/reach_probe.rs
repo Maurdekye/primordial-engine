@@ -200,6 +200,8 @@ pub(crate) struct ShadowScene {
     pub players: Vec<PlayerRow>,
     pub hands_before: Vec<HandRow>,
     pub respawn: Option<Pos>,
+    /// The player bodies that were a guess then.
+    pub guesses: Vec<ObjectId>,
     /// After it: the hands `hands::sync` drove, and the rest of what it read.
     pub hands: Vec<HandRow>,
     pub inputs: SyncInputs,
@@ -917,11 +919,11 @@ fn shadow_replay(
             if crate::players::sync(&mut w, &players, setup.origin, !scene.inputs.owners.is_empty()) > 0 {
                 return Err(ShadowSkip::Failed("players"));
             }
-            let respawn = || scene.respawn;
+            let back = crate::players::Back { to: &|| scene.respawn, guesses: &scene.guesses };
             let (claims, before) = (&scene.inputs.claims, &scene.hands_before);
             // The grounds go to the world model's claim rule, which the shadow doesn't run: a grab it changes shows
             // as a changed outcome in the full replay.
-            let moved = crate::players::move_all(&mut w, &players, before, claims, setup.origin, setup.dt, &respawn);
+            let moved = crate::players::move_all(&mut w, &players, before, claims, setup.origin, setup.dt, &back);
             if moved.faults > 0 {
                 return Err(ShadowSkip::Failed("move"));
             }

@@ -740,6 +740,8 @@ pub struct Diverge {
     pub(crate) apart: crate::apart::ApartPlayers,
     /// (Regions, step S) Its messages for storing far places ([`crate::storing`]).
     pub(crate) storing: crate::storing::Storing,
+    /// Who has which state of this member's, and what it asks of theirs ([`crate::exchange`]).
+    pub(crate) exchange: crate::exchange::Exchange,
     /// (M3 A8, 1c-4) The members' merge reports not read by the driver yet ([`Diverge::merge_reports`]).
     pub(crate) merge_reports: Vec<(MemberKey, Vec<crate::merging::MergeRow>)>,
     /// When each sender's last one was read.
@@ -799,6 +801,7 @@ impl Diverge {
             ended: Default::default(),
             apart: Default::default(),
             storing: Default::default(),
+            exchange: Default::default(),
             merge_reports: Vec::new(),
             merge_read: BTreeMap::new(),
             episode: None,
@@ -831,10 +834,14 @@ impl Diverge {
         self.members.clear();
         self.members.extend_from_slice(members);
         self.forget_asks_of_gone();
-        self.cells.only_with(&self.members);
+        // Nobody is present before a joiner's world has started: not known yet, and what it asked for to start with counts.
+        if !members.is_empty() {
+            self.cells.only_with(&self.members);
+        }
         self.ended.only_with(&self.members);
         self.apart.only_with(&self.members);
         self.storing.only_with(&self.members);
+        self.exchange.only_with(&self.members);
     }
 
     /// The members who are only joining, each tick, as the driver sees it: they take a world to begin with, not in place of
@@ -947,8 +954,13 @@ impl Diverge {
         }
         self.step_episode(replica, source, now, clock);
         if let Some(line) = self.line {
-            for (to, msg) in
-                self.cells.tick(line, now).into_iter().chain(self.apart.tick(now)).chain(self.storing.tick(now))
+            for (to, msg) in self
+                .cells
+                .tick(line, now)
+                .into_iter()
+                .chain(self.apart.tick(now))
+                .chain(self.storing.tick(now))
+                .chain(self.exchange.tick(now))
             {
                 self.send(to, msg);
             }
@@ -1186,9 +1198,12 @@ impl Diverge {
                     self.ended.on_told(now, from, &ends);
                 }
             }
-            Msg::CellsRequest { at, re, zone, cells, guessed, only_hashes, old, far, .. } => {
+            Msg::CellsRequest { at, re, zone, cells, guessed, only_hashes, old, far, most, .. } => {
                 if self.line == Some(at.line) && self.members.contains(&from) {
-                    self.cells.on_request(from, (re, at.frame, zone), (cells, guessed), (only_hashes, old, far));
+                    self.cells.on_request(from, (re, at.frame, zone), (cells, guessed), (only_hashes, old, far), most);
+                } else if self.line == Some(at.line) && self.members.is_empty() {
+                    // This member's world hasn't started, so it knows nobody yet: the other one may be joining as well.
+                    self.cells.has_no_world(at.line, (from, re, at.frame), &cells);
                 }
             }
             Msg::CellsReply { at, re, part, says, proof, bytes, .. } => {
@@ -1200,15 +1215,15 @@ impl Diverge {
             Msg::StoreAsk { at, re, since, on, call, .. } => {
                 if self.line == Some(at.line) && self.members.contains(&from) {
                     match call {
-                        true => self.storing.on_call(from),
-                        false => self.storing.on_ask(from, crate::storing::Asked { re, since, on }),
+                        true => self.exchange.on_call(from),
+                        false => self.exchange.on_ask(from, crate::storing::Asked { re, since, on }),
                     }
                 }
             }
             Msg::StoreSays { at, re, all, more, cells, .. } => {
                 let of_this_line = self.line == Some(at.line);
                 let says = crate::storing::SaysChanged { at: at.frame, all, more, cells };
-                if !(of_this_line && self.storing.on_says(from, re, says, now)) {
+                if !(of_this_line && self.exchange.on_says(from, re, says, now)) {
                     self.counters.stale_replies += 1;
                 }
             }
@@ -1230,6 +1245,11 @@ impl Diverge {
             Msg::Went { at, went, .. } => {
                 if self.line == Some(at.line) && self.members.contains(&from) {
                     self.apart.on_went(from, at.frame, went);
+                }
+            }
+            Msg::Stays { at, kept, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_stays(from, kept);
                 }
             }
             Msg::Copies { at, got, copies, .. } => {

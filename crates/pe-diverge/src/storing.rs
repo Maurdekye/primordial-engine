@@ -33,7 +33,7 @@ pub const ALL: f64 = 100_000.0;
 /// So many seconds' worth of them may go at once: a round's.
 const SAVED_UP: f64 = 30.0;
 /// About what a cell takes in an answer.
-const A_CELL: usize = 82;
+pub(crate) const A_CELL: usize = 82;
 
 /// What somebody wants to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +102,10 @@ impl Purse {
 /// A question under way.
 #[derive(Clone, Copy, Debug)]
 struct Question {
+    #[allow(
+        dead_code,
+        reason = "nobody stores far places separately any more: `exchange` asks instead. Goes with `Rounds` of pe-app after v0.4.0"
+    )]
     asked: Asked,
     until: HostTime,
 }
@@ -237,6 +241,10 @@ impl Storing {
         std::mem::take(&mut self.events)
     }
 
+    #[allow(
+        dead_code,
+        reason = "nobody stores far places separately any more: `exchange` asks instead. Goes with `Rounds` of pe-app after v0.4.0"
+    )]
     pub(crate) fn on_ask(&mut self, asker: MemberKey, asked: Asked) {
         // One waits for the driver, the newest.
         if self.asked.insert(asker, asked).is_some() {
@@ -246,6 +254,10 @@ impl Storing {
     }
 
     /// `false` for an answer that nobody asked for, or of another state than was asked for, or not in order.
+    #[allow(
+        dead_code,
+        reason = "nobody stores far places separately any more: `exchange` asks instead. Goes with `Rounds` of pe-app after v0.4.0"
+    )]
     pub(crate) fn on_says(&mut self, from: MemberKey, re: u32, says: SaysChanged, now: HostTime) -> bool {
         let Some(q) = self.under_way.get(&from).filter(|q| q.asked.re == re).copied() else { return false };
         self.under_way.remove(&from);
@@ -271,6 +283,10 @@ impl Storing {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "nobody stores far places separately any more: `exchange` asks instead. Goes with `Rounds` of pe-app after v0.4.0"
+    )]
     pub(crate) fn on_call(&mut self, by: MemberKey) {
         if !self.events.contains(&StoreEvent::Calls { by }) {
             self.events.push(StoreEvent::Calls { by });
@@ -336,7 +352,7 @@ mod tests {
         fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
             Vec::new()
         }
-        fn knows(&self, _: ObjectId) -> bool {
+        fn knows(&self, _: &MemberKey, _: ObjectId) -> bool {
             false
         }
         fn cells(&self, _: &MemberKey, _: &MemberKey, _: &[Lack]) -> Vec<SharedCell> {

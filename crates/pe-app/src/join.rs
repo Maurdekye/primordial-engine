@@ -49,7 +49,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
-use pe_net::lifecycle::{CloseCode, Refusal};
+use pe_net::lifecycle::{CloseCode, REMOVED, Refusal};
 use pe_net_crypto::identity::{Invite, Pin, Reply};
 use pe_seams::{
     Admit, Agreement, BackRequest, Frame, GovOp, Hash, HostTime, LineId, MemberKey, Relation, RemoveReason, Signature,
@@ -1147,6 +1147,13 @@ impl Inviter {
         }
     }
 
+    /// (Regions) Whoever has stated a frame from after they were let in has a world, and has finished joining, however short they were here: they lost the line, and aren't removed for that. A pair of theirs
+    /// is compared only seconds later, and somebody whose line broke two seconds after they were in was thrown out for good (case 4; @provenance-eng). `newest`: the newest frame that each has stated; one from
+    /// before that is of an earlier game of theirs.
+    pub fn have_stated(&mut self, newest: &dyn Fn(&MemberKey) -> Option<Frame>) {
+        self.watched.retain(|key, (at, ..)| newest(key).is_none_or(|f| f <= *at));
+    }
+
     /// The backup kick, once a tick: a joiner admitted by another member that this member holds no frame signature
     /// from (`signed`) once both `T_join` + [`BACKUP_MARGIN`] has passed since this member first held its `Admit`,
     /// and the present has passed its stamp by as much, is kicked by this member's client, on a known admin grant.
@@ -1697,13 +1704,44 @@ impl Inviter {
     pub fn on_tick(&mut self, agree: &dyn Agreement, now: HostTime) {
         let keys = self.joins.keys().chain(self.watched.keys()).copied();
         let heard = keys.filter_map(|k| agree.last_heard(k).map(|t| (k, t))).collect();
-        let returning = self.joins.values().chain(self.builders.values()).filter(|j| j.back.is_some());
-        let returning: Vec<MemberKey> = returning.map(|j| j.key).collect();
-        let back = returning.iter().filter_map(|k| agree.membership_of(*k).map(|m| (*k, m))).collect();
+        let returning = self.returning();
+        let back = memberships(&returning, agree);
         let asks =
             if returning.is_empty() { BTreeMap::new() } else { self.asks_of(&agree.present_table(), &returning) };
         let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard, back, asks };
         self.tick(&at, now);
+    }
+
+    /// Whose join here is a return.
+    fn returning(&self) -> Vec<MemberKey> {
+        self.joins.values().chain(self.builders.values()).filter(|j| j.back.is_some()).map(|j| j.key).collect()
+    }
+
+    /// Ends the returns whose membership has moved on, as [`Inviter::on_tick`] does, but before the network hears of the new
+    /// members: whoever left would read there that they were removed. Whoever was `kicked` reads that here, and not only
+    /// there: one who had just said that they are ready would stay on the list for a tick (@chunks-reviewer).
+    pub fn end_moved(&mut self, agree: &dyn Agreement, kicked: &BTreeSet<MemberKey>) {
+        let back = memberships(&self.returning(), agree);
+        self.fail_moved(&back, &agree.present(), kicked);
+    }
+
+    /// (M3 A8, 1i) A returning member whose membership is no longer the one its join began on: it left, was kicked, or
+    /// another admin let it back in. Nothing was written yet; its game dials again, and is judged as it stands then.
+    fn fail_moved(
+        &mut self,
+        back: &BTreeMap<MemberKey, pe_seams::KnownMembership>,
+        members: &[MemberKey],
+        kicked: &BTreeSet<MemberKey>,
+    ) {
+        let moved: Vec<MemberKey> = (self.joins.values().chain(self.builders.values()))
+            .filter(|j| !j.failed && j.step <= Step::Ready)
+            .filter(|j| j.back.is_some_and(|b| back.get(&j.key).is_none_or(|m| m.opened != b.opened)))
+            .map(|j| j.key)
+            .collect();
+        for key in moved {
+            let why = if kicked.contains(&key) { REMOVED } else { PLAYERS_CHANGED };
+            self.fail_key(key, why, members);
+        }
     }
 
     /// [`AgreeAt::asks`]: the table itself says whether a `Return` of this member's would let `key`'s new game in.
@@ -1755,16 +1793,7 @@ impl Inviter {
         for (key, why) in stale {
             self.fail_key(key, why, members);
         }
-        // (M3 A8, 1i) A returning member whose membership is no longer the one its join began on: it left, was kicked, or
-        // another admin let it back in. Nothing was written yet; its game dials again, and is judged as it stands then.
-        let moved: Vec<MemberKey> = (self.joins.values().chain(self.builders.values()))
-            .filter(|j| !j.failed && j.step <= Step::Ready)
-            .filter(|j| j.back.is_some_and(|b| at.back.get(&j.key).is_none_or(|m| m.opened != b.opened)))
-            .map(|j| j.key)
-            .collect();
-        for key in moved {
-            self.fail_key(key, PLAYERS_CHANGED, members);
-        }
+        self.fail_moved(&at.back, members, &BTreeSet::new());
         self.back_next = at.back.iter().map(|(k, m)| (*k, m.next)).collect();
         self.asks.clone_from(&at.asks);
         for key in self.joins.keys().copied().collect::<Vec<_>>() {
@@ -1798,6 +1827,9 @@ impl Inviter {
             }
             self.stats.joined += 1;
             self.joins.remove(&key);
+            // Nor does the backup kick watch them any more: what they took in has matched. Frames are stated every two seconds, and whoever lost the line before the first one was removed all the same
+            // (@chunks-reviewer).
+            self.watched.remove(&key);
             if self.invite_bound == Some(key) {
                 self.rotate(members, epoch, "the last one was used");
             }
@@ -1898,7 +1930,15 @@ impl Inviter {
     }
 }
 
+/// What this member knows of each one's membership.
+fn memberships(keys: &[MemberKey], agree: &dyn Agreement) -> BTreeMap<MemberKey, pe_seams::KnownMembership> {
+    keys.iter().filter_map(|k| agree.membership_of(*k).map(|m| (*k, m))).collect()
+}
+
 fn refusal(why: &str) -> Refusal {
+    if why == REMOVED {
+        return Refusal::removed();
+    }
     Refusal { code: CloseCode::NotAdmitted, detail: format!("not admitted: {why}") }
 }
 
@@ -1997,6 +2037,18 @@ pub fn stands_still_status() -> String {
     "You're too far behind the others. Places where only you were stand still until you've caught up.".into()
 }
 
+/// (Regions) The same for a player whose own part of the world is known to be wrong: they are behind nobody.
+pub fn goes_anew_status() -> String {
+    "Something went wrong in your part of the world, so it's being loaded from the others. Places where only you were stand still until then."
+        .into()
+}
+
+/// (Regions; `l45-1195d`) The same for whoever came while somebody's return wasn't in yet: nothing is wrong, and they are behind nobody.
+pub fn waits_for_a_return_status() -> String {
+    "Someone was cut off, and what they did is still being put together with the rest. You'll join in right after that. Places where only you were stand still until then."
+        .into()
+}
+
 /// (The slow member's jump) Why a press of "catch up" had nothing to take ([`catch_up_nothing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatchUpNothing {
@@ -2063,6 +2115,13 @@ pub enum OwnEnd {
     NoAdmin,
     /// This one, the last admin, left.
     AdminLeft(MemberKey),
+    /// They were apart from the others for too long, and go on in the world of `to` ([`crate::way_out`]). `saved`: their version is.
+    Apart { saved: bool, to: MemberKey },
+    /// They were one with the others, and go on in the world of `to` ([`crate::way_out::Seen::only_behind`]). `all_there`: they were only too far behind, and what they did is there; else the two worlds differ.
+    /// `saved`: their version is.
+    FarBehind { all_there: bool, saved: bool, to: MemberKey },
+    /// They were still coming in, and never got to where the others are: all began anew meanwhile ([`crate::standstill`]), or each start turned out wrong ([`crate::leap::OVER`]). They come in once more, to the world of `to`.
+    ComesInAnew { to: MemberKey },
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -2076,6 +2135,9 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
+        OwnEnd::Apart { saved, .. } => crate::way_out::line(saved),
+        OwnEnd::FarBehind { all_there, saved, .. } => crate::way_out::behind_line(all_there, saved),
+        OwnEnd::ComesInAnew { .. } => "Joining took too long.".into(),
         end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
             crate::last_admin::at_home(end, "This domain").unwrap_or_default()
         }
@@ -2306,6 +2368,54 @@ mod tests {
             inv.backup_tick(&members, check, &|_| None, frame(wait_s + 1), rate, at(wait_s + 1));
             assert!(!inv.kick_waiting(), "case {case}");
         }
+    }
+
+    /// Somebody joins, states a frame, and loses the line at once, before anything of theirs was compared: they aren't removed, and come back as anybody who was away. Somebody who has stated nothing since they were
+    /// let in, or only in an earlier game, is. Red with only what was compared counted.
+    #[test]
+    fn whoever_has_stated_a_frame_has_joined_and_is_not_removed_for_a_lost_line() {
+        let c = MemberKey([0x0c; 32]);
+        let rate = 60u64;
+        let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+        let frame = |s: u64| Frame(1_000 + s * rate);
+        let none = |_: MemberKey| false;
+        for (stated, back, kicked) in [
+            (None, false, true),
+            (Some(frame(2)), false, false),
+            (Some(Frame(900)), false, true),
+            (Some(Frame(900)), true, true),
+            (Some(frame(2)), true, false),
+        ] {
+            let (mut inv, _) = inviter();
+            match back {
+                true => inv.note_returned(c, frame(0), false, None, at(0)),
+                false => inv.note_joined(c, frame(0), false, None, at(0)),
+            }
+            inv.have_stated(&|k| stated.filter(|_| *k == c));
+            inv.backup_tick(&[A, c], &none, &|_| Some(at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
+            assert_eq!(inv.kick_waiting(), kicked, "stated {stated:?}, back {back}");
+        }
+    }
+
+    /// Somebody this member let in has the world and is in, and loses the line before the first frame they would state: they aren't removed either. Red with them still watched.
+    #[test]
+    fn whoever_was_let_in_here_and_is_in_is_not_removed_for_a_lost_line() {
+        let c = MemberKey([0x0c; 32]);
+        let rate = 60u64;
+        let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+        let frame = |s: u64| Frame(1_000 + s * rate);
+        let (mut inv, _) = inviter();
+        assert!(inv.on_join_request(c, &[4; 8], None, &[A], at(0)));
+        slotted(&mut inv, c, Step::Admitted);
+        inv.note_joined(c, frame(0), false, Some(A), at(0));
+        inv.on_message(c, AppMsg::JoinImported, &[A, c], at(1));
+        inv.tick(&AgreeAt { members: vec![A, c], ..Default::default() }, at(1));
+        assert_eq!((inv.join(), inv.stats.joined), (None, 1), "they are in");
+        inv.have_stated(&|_| None);
+        inv.backup_tick(&[A, c], &|_| false, &|k| (k == c).then(|| at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
+        assert!(!inv.kick_waiting());
     }
 
     /// (A3; the user's C2 (a)) A watched joiner this member keeps hearing from is alive, however slow: no backup kick

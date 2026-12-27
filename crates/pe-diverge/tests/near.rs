@@ -756,6 +756,45 @@ fn a_root_that_nobody_confirms_lets_nobody_in_before_the_world_is_whole() {
     assert!(two.entered() && two.r[1].portions.len() >= 2, "{:?}", two.r[1].portions);
 }
 
+/// Two join at the same moment, and one asks the other how the world begins: whoever hasn't got a world either says that they can't tell, for
+/// the frame asked for. Asked for a place they say nothing, and whoever has a world and doesn't know the asker says nothing at all. Red with the
+/// request of a stranger dropped by whoever knows nobody yet: each of the two waited for the other.
+#[test]
+fn whoever_has_no_world_yet_says_so_to_somebody_else_who_joins() {
+    let mut two = Two::new(field(100), at([3.0, 0.0, 3.0]));
+    let (line, now) = (LineId::origin(), HostTime(NS));
+    let centres = pe_seams::presence::Centres::of(Pos::ORIGIN, pe_seams::presence::ORDINARY).expect("a place");
+    let zone = pe_seams::presence::Zone { centres, cells: 1 };
+    let place = pe_diverge::CellAsk {
+        cell: CellKey { level: pe_seams::presence::ORDINARY, c: [0; 3] },
+        within: false,
+        have: None,
+    };
+    let mut says = |knows: &[MemberKey], start: bool| {
+        two.d[0].set_members(knows);
+        two.d[1].set_members(&[]);
+        match start {
+            true => two.d[1].cells().ask_common(line, DONOR, (Some(Frame(240)), &zone), true, now),
+            false => two.d[1].cells().ask_hashes(line, DONOR, (Frame(240), &zone), &[place], now),
+        }
+        for m in two.d[1].tick(now, &Clock, &mut two.r[1], &mut Nothing) {
+            two.d[0].receive(ME, &m.bytes, &mut two.r[0], &mut Nothing, now, &Clock).expect("a message");
+        }
+        assert!(two.d[0].cells().events().is_empty(), "nothing is left for later");
+        for m in two.d[0].tick(now, &Clock, &mut two.r[0], &mut Nothing) {
+            two.d[1].receive(DONOR, &m.bytes, &mut two.r[1], &mut Nothing, now, &Clock).expect("a message");
+        }
+        let heard = |e: pe_diverge::CellEvent| match e {
+            pe_diverge::CellEvent::Hashes { from, at, cells, .. } => Some((from, at, cells[0].1)),
+            _ => None,
+        };
+        two.d[1].cells().events().into_iter().filter_map(heard).collect::<Vec<_>>()
+    };
+    assert_eq!(says(&[], true), [(DONOR, Frame(240), pe_diverge::Says::NotWhole)]);
+    assert_eq!(says(&[], false), []);
+    assert_eq!(says(&[DONOR], true), [], "to a stranger");
+}
+
 /// Somebody else is asked for what they signed at the image's very frame, and their answer is no offer: the fetch goes on, and
 /// nothing of theirs is fetched.
 #[test]

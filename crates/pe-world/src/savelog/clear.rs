@@ -215,7 +215,7 @@ pub fn still_counts(src: &dyn Bytes, begin: Begin, cut: u64, end: u64) -> Done<C
     again.unsure = lists.unsure.things.iter().map(|(n, s)| (*n, Some(*s))).collect();
     again.unsure_cells = lists.unsure.cells.iter().map(|(c, s)| (*c, Some(*s))).collect();
     again.absent = lists.unsure.absent.iter().map(|(n, s)| (*n, Some(*s))).collect();
-    again.freed = lists.freed.iter().map(|(x, r)| (*x, Some(*r))).collect();
+    again.freed = lists.freed.iter().map(|(x, r)| (x, Some(r))).collect();
     Ok(Counts { again, next: lists.next, dropped, live })
 }
 

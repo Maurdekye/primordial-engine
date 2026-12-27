@@ -246,6 +246,12 @@ pub trait MenuHost: Send {
     fn set_browsable(&mut self, _on: bool) {}
     /// (The Private item) Who may join or browse the world (an admin's edit).
     fn set_who(&mut self, _who: pe_world::components::Who) {}
+    /// (Regions) Whether this game has domains that aren't there whole for everybody.
+    fn has_ranges(&self) -> bool {
+        false
+    }
+    /// (Regions) How far things are there (an admin's edit).
+    fn set_range(&mut self, _to: crate::address::Distance) {}
     /// The agreed table of roles, for the pages that show it.
     fn gov(&self) -> Option<crate::people_page::Gov> {
         None
@@ -490,6 +496,19 @@ fn others_in(view: &pe_seams::view::FrameView) -> Vec<pe_seams::MemberKey> {
     others.sort();
     others.dedup();
     others
+}
+
+/// (Regions) Of the `others` in this domain those whom `view` doesn't show, being too far away, beside the `near` ones it does. With the
+/// whole world here or on its way, who isn't shown has no body yet, and is listed once they do.
+fn far_from(
+    view: &pe_seams::view::FrameView,
+    near: &[pe_seams::MemberKey],
+    others: Vec<pe_seams::MemberKey>,
+) -> Vec<pe_seams::MemberKey> {
+    if !view.places.as_ref().is_some_and(|p| p.ranged) {
+        return Vec::new();
+    }
+    others.into_iter().filter(|k| !near.contains(k)).collect()
 }
 
 impl Menu {
@@ -805,6 +824,8 @@ impl Menu {
                     listing: listing.as_ref(),
                     access,
                     access_status,
+                    ranges: self.host.has_ranges(),
+                    coming: view.as_ref().is_some_and(|v| v.coming),
                     home: self.host.in_home(),
                     in_safe: self.host.in_safe_courtyard(),
                     own_reach: self.host.own_reach(),
@@ -865,8 +886,8 @@ impl Menu {
                 if let Some(said) = self.host.cleared_of() {
                     self.people_page.note(said);
                 }
-                if let Some((who, n)) = self.host.counted_of() {
-                    self.people_page.counted(who, n);
+                if let Some((who, n, reach)) = self.host.counted_of() {
+                    self.people_page.counted(who, n, reach);
                 }
                 let now = std::time::Instant::now();
                 if self.people_page.kin_due(now)
@@ -1093,6 +1114,12 @@ impl Menu {
                 }
                 String::new()
             }
+            Action::StopPutBack(v) => {
+                if let Some(j) = self.host.joining() {
+                    j.ask(crate::put_back::Ask::Stop(v));
+                }
+                String::new()
+            }
             Action::Joining(matter, press) => {
                 if let Some(j) = self.host.joining() {
                     j.press(matter, press);
@@ -1129,6 +1156,10 @@ impl Menu {
             Action::SetWho(who) => {
                 self.host.set_who(who);
                 format!("Visibility: setting {}…", who.label())
+            }
+            Action::SetRange(to) => {
+                self.host.set_range(to);
+                format!("{}: setting {}…", crate::address::RANGE_ROW, to.label())
             }
             Action::Invite(k) => {
                 crate::invite::ask(k, true);
@@ -1920,6 +1951,10 @@ impl Ui for Menu {
             && let Some(view) = &input.view
         {
             self.others = others_in(view);
+            let far = far_from(view, &self.others, crate::player_name::others());
+            self.others.extend(&far);
+            self.others.sort();
+            self.people_page.set_far(far);
             self.media = crate::hidden::media_of(view);
         }
         let poses = self.host.dash_poses();
@@ -2559,6 +2594,16 @@ impl MenuHost for AppHost {
         }
     }
 
+    fn has_ranges(&self) -> bool {
+        crate::address::access().is_some_and(|a| a.has_ranges())
+    }
+
+    fn set_range(&mut self, to: crate::address::Distance) {
+        if let Some(a) = crate::address::access() {
+            a.set_range(to);
+        }
+    }
+
     fn gov(&self) -> Option<crate::people_page::Gov> {
         let me = crate::mydomain::installed()?.me()?;
         Some((crate::gov_desk::desk()?.table()?, me, self.in_home()))
@@ -2989,7 +3034,11 @@ mod tests {
                     joinable: true,
                     browsable: false,
                     who: who.get(),
+                    // Of the three the longest sentence, so the render check sees it.
+                    range: Some(pe_world::components::SimRange::WIDEST),
                 }),
+                ranges: true,
+                coming: false,
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
@@ -4001,6 +4050,27 @@ mod tests {
         assert_eq!(others_in(&v), vec![a, b]);
     }
 
+    /// In a domain with a range Kin has everybody who is in it, also who is too far away to be in the view.
+    #[test]
+    fn people_lists_who_is_far_away_too() {
+        let [a, b] = [2, 3].map(|n| pe_seams::MemberKey([n; 32]));
+        let whole =
+            pe_seams::view::FrameView { objects: vec![hand_object(2, b, false, Pos::ORIGIN)].into(), ..bare_view() };
+        assert_eq!(far_from(&whole, &others_in(&whole), vec![a, b]), vec![]);
+        let places = pe_seams::ViewPlaces {
+            me: Pos::ORIGIN,
+            ranged: true,
+            around: 2,
+            cells: Default::default(),
+            with_place: Default::default(),
+        };
+        let part = pe_seams::view::FrameView { places: Some(places), ..whole };
+        assert_eq!(far_from(&part, &others_in(&part), vec![a, b]), vec![a]);
+        let mut coming = part;
+        coming.places.as_mut().unwrap().ranged = false;
+        assert_eq!(far_from(&coming, &others_in(&coming), vec![a, b]), vec![], "the rest is on its way");
+    }
+
     /// A hand of `of`'s at `pos`, this player's own if `own`.
     fn hand_object(n: u128, of: pe_seams::MemberKey, own: bool, pos: Pos) -> pe_seams::ViewObject {
         use pe_seams::{Hand, ObjectId, ViewFlags, ViewObject};
@@ -4049,6 +4119,7 @@ mod tests {
             hits_from: None,
             unlisted_corrections: None,
             heads: vec![],
+            places: None,
         }
     }
 

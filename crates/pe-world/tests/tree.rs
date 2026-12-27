@@ -254,7 +254,13 @@ fn the_tree_is_deterministic_for_the_ball_pit() {
 /// went by cell (6.2a), which moves every root, and when an object's record said whether something below it comes by itself (3.5a)
 /// and the root gained the tables of regions, which moves every root, and when a domain with a range knew every kind of the engine's
 /// own from the start, which moves the root of such a domain, and when the place of a real state said what the cell rested on before
-/// (3.5b), which moves the root of a domain with one; the root, and the root
+/// (3.5b), which moves the root of a domain with one, and when the ids of hands and bodies got a mark
+/// (`ObjectId::of_player`), which moves the root of a world with any, and when the row that says how far things are there said how large they
+/// may be, too (3.5), which moves the root of a domain with a range, and when whoever says how somebody's part ended said what
+/// they have of their places, too (`Gone`, 3.5b), which moves the root of a world with such a word, here the one with five kinds, and when the end of somebody's part said since when they
+/// had been there (`Left::came`), which moves the root of a world with such an end, here the one with five kinds again, and when the registry gained `Separate` (3.5a), which moves
+/// every root, and when the table of who is present gained who says that nothing settles, and from where all began anew (3.5f), which moves the root of a world with such a
+/// word, here the one with five kinds once more; the root, and the root
 /// with nothing given (no leaves, no rows), are still the same bytes.
 #[test]
 fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
@@ -268,9 +274,9 @@ fn fixture_roots_are_pinned_and_the_root_with_nothing_given_is_the_root() {
     // All of them at once, so a change that moves them shows every new value.
     let mut moved = Vec::new();
     for (name, w, pinned) in [
-        ("ball pit", &pit, "d81013feb889e533f3c0ec31d545588286a1711ffed83e05c7f987216cefa560"),
-        ("five kinds", &five, "063f2e88007d08e498dc659950d0738ee96c49a64e379d7fc3ebc571e81f5853"),
-        ("plane", &plane, "5ac590361487197ed475645f32f7d20c6b6e8284c88fb712464b123bb4a6c1db"),
+        ("ball pit", &pit, "88c4466d029f2a201fddcfbad1b5984aedb0502cf7a04a4c63076422e40f0057"),
+        ("five kinds", &five, "961bb36715b511388c164243180e83a110c3179ad977b2a2596cbfce487d5d55"),
+        ("plane", &plane, "bb45dd1cb70cb449d4cbba31c0bb5502945fb7f4c2e2bea1a59818223b681651"),
     ] {
         let root = w.root_hash(D).to_string();
         if root != pinned {

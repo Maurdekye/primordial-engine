@@ -520,10 +520,10 @@ impl World {
         if !self.cleared.is_empty() {
             h.write_len_prefixed(&crate::tree::table_record(&self.table_entries(crate::tree::table::CLEARED)));
         }
-        // Who is in range of what, what began without its real state, what happened to things, who came in when, since when groups stand still, what admins agreed to, what was called back and what was deleted, appended only when there is
+        // Who is in range of what, what began without its real state, what happened to things, what wasn't found, who came in when, since when groups stand still, what admins agreed to, what was called back and what was deleted, appended only when there is
         // any.
-        use crate::tree::table::{AGREED, ARRIVED, CALLED, FREED, HAPPENED, PRESENCE, STARTED, STOPS};
-        for t in [PRESENCE, STARTED, HAPPENED, ARRIVED, STOPS, AGREED, CALLED, FREED] {
+        use crate::tree::table::{AGREED, ARRIVED, CALLED, FREED, HAPPENED, PRESENCE, SOUGHT, STARTED, STOPS};
+        for t in [PRESENCE, STARTED, HAPPENED, SOUGHT, ARRIVED, STOPS, AGREED, CALLED, FREED] {
             let rows = self.table_entries(t);
             if !rows.is_empty() {
                 h.write_u8(t).write_len_prefixed(&crate::tree::table_record(&rows));

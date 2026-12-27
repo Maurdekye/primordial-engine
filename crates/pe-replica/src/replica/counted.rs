@@ -184,6 +184,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
                         at: next,
                         what: name,
                         who,
+                        asked: Vec::new(),
                         open: false,
                         speaks,
                         hash,
