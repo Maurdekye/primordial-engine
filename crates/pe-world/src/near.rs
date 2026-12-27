@@ -54,7 +54,7 @@ const CHECKED: usize = 2;
 /// What a thread that keeps grids up to date runs first ([`set_thread_start`]).
 static THREAD_START: OnceLock<fn()> = OnceLock::new();
 
-/// `start` runs on each such thread as it begins, to give it a lower priority. The first one given counts.
+/// `start` runs on each such thread as it begins, to have it step back behind the game's own. The first one given counts.
 pub fn set_thread_start(start: fn()) {
     let _ = THREAD_START.set(start);
 }

@@ -1431,7 +1431,7 @@ mod tests {
             safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
-            range: 0,
+            range: None,
             check_replay: false,
             mcp: None,
             agents: Default::default(),

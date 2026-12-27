@@ -35,7 +35,7 @@
 
 use core::time::Duration;
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -43,10 +43,11 @@ use bytes::Bytes;
 use crate::agree::{ChainHead, Cut, CutRef, VoidReason};
 use crate::cubes::CubeNode;
 use crate::entry::{DomainId, SignedEntry};
+use crate::far::Answer;
 use crate::frames::{OwnFeet, SigCounts, SigPoint};
 use crate::ids::{ChainId, EntryRef, Frame, Hash, Hasher, LineId, MemberKey, ObjectId};
 use crate::placed::Placed;
-use crate::presence::walking::{Came, Left, NotTaken};
+use crate::presence::walking::{Came, Gave, Left, NotTaken, Wanted};
 use crate::statement::Part;
 use crate::time::{HostTime, SimRate};
 use crate::view::FrameView;
@@ -224,6 +225,9 @@ pub enum Reason {
     /// (S2 v1.45, regions) `object`, or what goes along with it, lies or would lie where the author isn't in range at the edit's
     /// frame (world-model.md 7.6).
     TooFar { object: ObjectId },
+    /// (Regions) `object` would reach farther from its middle than the domain takes, `limit` metres, and farther than it did
+    /// (world-model.md 3.5). Everybody would have to simulate it, wherever they are.
+    TooWide { object: ObjectId, limit: u32 },
     /// A reparent that would make a cycle.
     Cycle,
     /// An op would put an object deeper than the world's depth limit (world-model.md 3.3).
@@ -233,6 +237,9 @@ pub enum Reason {
     /// The transaction would leave the world more collision shapes (`Shape` rows) than it may hold, `limit`, and more
     /// than it had: `count` is how many it would leave (world-model.md 7.1, 7.6 step 5). The whole edit is refused.
     TooManyShapes { limit: u32, count: u32 },
+    /// The same where the limit goes by cell: a cell held `had` shapes, and the transaction would leave `adds` more there, past
+    /// `limit`.
+    TooManyShapesHere { limit: u32, had: u32, adds: u32 },
     /// The object is claimed by another hand; the first grab in the order wins (R5).
     Held { by: MemberKey },
     /// A grab that would take its member past `limit`, the number of objects it may hold at once (`max_claims`;
@@ -347,6 +354,13 @@ pub trait EntrySource {
     /// replica's frame, as the live line steps those frames with it anyway (pe-app's coalescer does); the replica's
     /// re-run reads no frame the live line hasn't stepped, so it never needs one (replica.md, "The cap").
     fn take_changed_from(&mut self) -> Option<Frame>;
+    /// (Regions, case 27) The lowest frame below this world's start at which something came in since the last call that
+    /// changes nobody's membership, if any. It is told apart from [`EntrySource::take_changed_from`], which then names a
+    /// frame from the start on: a newcomer gets thousands of others' actions from before its start, some at a time, and
+    /// steps none of them. The default never tells it apart.
+    fn take_changed_before(&mut self) -> Option<Frame> {
+        None
+    }
     /// (M3 A8, 1c-1) The earliest frame from which who is a member changed since the last call, if any: a membership
     /// entry (an `Admit`, a `Leave`, a kick) the source took in or out. Read with each reported change. No state's heads
     /// show such a change: the entries it keeps out count as held places, so a state without them names the same heads
@@ -448,6 +462,12 @@ pub trait EntrySource {
     fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
         let _ = (chain, after, through);
         0
+    }
+    /// (Regions, step 5) How often a place that counted in [`EntrySource::voided_on`] or [`EntrySource::held_on`] has stopped counting
+    /// there. As long as this stays the same, whoever knows of a place that it counts needn't ask again: with every entry that
+    /// concerns only others there are more of them. `None`, the default: it can't say.
+    fn places_back(&self) -> Option<u64> {
+        None
     }
     /// (S2 v1.34, the hostile-hole item's part 2) What this source's predicted path holds at `seq` of the chain
     /// `chain` by `author` ([`PathAt`]). A chain is hash-linked, so the path's entry at one seq pins the whole path
@@ -1289,9 +1309,20 @@ pub trait Replica: Send {
         None
     }
 
-    /// Whether an action is here that a world of parts can't take in any more, since it is from before that world began: nothing it
-    /// states would fit, and only a later beginning has it.
+    /// Whether something is here that a world of parts can't take in any more: an action from before that world began, or whatever
+    /// couldn't be stepped again in time. From there on it is wrong and states nothing, and only a later beginning has it.
     fn lacks_from_before(&self) -> bool {
+        false
+    }
+
+    /// Nobody is there who has another version: what couldn't be stepped again stays out, and so does an action from before this world began. This
+    /// world counts as it is, until something else is lost. Whether there was any.
+    fn let_loss_be(&mut self) -> bool {
+        false
+    }
+
+    /// Whether what is missing changes who is a member, so that [`Self::let_loss_be`] doesn't let it be.
+    fn lacks_a_member_change(&self) -> bool {
         false
     }
 
@@ -1555,6 +1586,14 @@ pub trait Replica: Send {
         None
     }
 
+    /// (Regions, step 3) Whose machine this is, and how often in frames it states its part: said before each advance, whether or not
+    /// the world goes by places yet. One advance may step the frame at whose end that begins and the next one, whose actions
+    /// count already for what two compare. `settled`: up to which frame all parts are known to fit. What others tell of a later one may
+    /// still come, or change, so every frame since can be stepped again.
+    fn states_as(&mut self, me: MemberKey, every: u64, settled: Option<Frame>) {
+        let _ = (me, every, settled);
+    }
+
     /// (Regions, step 3) What this machine's part has to tell others and hears from them ([`crate::told`]). `None`, the
     /// default, where everybody has all of the world.
     fn tells(&mut self) -> Option<&mut dyn crate::told::Tells> {
@@ -1584,6 +1623,13 @@ pub trait Replica: Send {
         let _ = silent;
     }
 
+    /// Since which frame `who` is a member in the live world: 0 if they aren't one there. That may be behind what is known already: somebody who has left and is let in again is there since their visit
+    /// before until what came late is in. `None` if it can't tell.
+    fn member_since(&self, who: &crate::MemberKey) -> Option<Frame> {
+        let _ = who;
+        None
+    }
+
     /// (Regions, step 4a) What of the live world those may have changed; `None` while there is nobody.
     fn open_parts(&self) -> Option<crate::statement::OpenParts> {
         None
@@ -1600,6 +1646,20 @@ pub trait Replica: Send {
         false
     }
 
+    /// (Regions; divergence.md 4.5q) The frame at which the part of `who` ended, if they haven't gone on since: whether anybody knows yet how
+    /// far it goes ([`Self::ends`]) or not. So whoever knows of their own end sees every one that began before it.
+    fn part_ended_at(&self, who: &MemberKey) -> Option<Frame> {
+        let _ = who;
+        None
+    }
+
+    /// (Every player holds the whole domain) How new what this machine has of the places of `who` is, who was taken out at `begun`, and of whoever was before. From then on
+    /// nothing of theirs goes in here any more: what is said here is all that the others ever hear of it. `None` while something that came hasn't gone in yet.
+    fn has_of(&self, who: &MemberKey, begun: Frame) -> Option<crate::statement::Words> {
+        let _ = (who, begun);
+        Some(Default::default())
+    }
+
     /// (Regions, step 3d) The ends of which `me` has to say what it knows, as the live world has them.
     fn asked_of(&self, me: &MemberKey) -> Vec<crate::statement::Asked> {
         let _ = me;
@@ -1613,6 +1673,17 @@ pub trait Replica: Send {
         SigCounts::default()
     }
 
+    /// Those counted in [`SigCounts::stale_holes`] since this was asked last, for the log: each once. Default: none.
+    fn take_lasting_gaps(&mut self) -> Vec<crate::LastingGap> {
+        Vec::new()
+    }
+
+    /// How often something an edit made took the place of something here with the same id (world-model.md 2.1). 0 in every honest
+    /// game; pe-app reports it. Default: none (a replica that doesn't count it).
+    fn pushed_out(&self) -> u64 {
+        0
+    }
+
     /// (S2 v1.38) Whether the world's players are physics-based (world-model.md 6.6, config item 9), instead of walked
     /// by the mover: the same for a world's whole life, on every machine in it. pe-app steadies such a player's head
     /// before it sends it. Default: walked, or no players.
@@ -1624,6 +1695,12 @@ pub trait Replica: Send {
     /// replica without players).
     fn own_feet(&self) -> OwnFeet {
         OwnFeet::default()
+    }
+
+    /// Which objects the view's rolling check last found wrong, and what about them ([`crate::ViewCounters::missed`]); `None`
+    /// if none ever was.
+    fn view_wrong(&self) -> Option<&str> {
+        None
     }
 
     /// (S2 v1.16, v0.1.3 P5) This machine's late-entry re-runs (replica.md, P5): the running job's progress, if one
@@ -2057,6 +2134,38 @@ pub struct LateChange {
     pub behind: u64,
 }
 
+/// Why a change couldn't be stepped again, for the log ([`RerunStatus::lost_why`]; asked for by @engine-architect).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WhyLost {
+    /// What the change was.
+    pub why: &'static str,
+    /// The present then, and the floor.
+    pub at: Frame,
+    pub floor: Frame,
+    /// Nothing from before that is read any more.
+    pub read_from: Option<Frame>,
+    /// The last frame that had settled.
+    pub settled: Option<Frame>,
+    /// The newest state that was still kept from the change's frame or before.
+    pub kept: Option<Frame>,
+}
+
+impl std::fmt::Display for WhyLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let frame = |of: Option<Frame>| of.map_or("none".to_string(), |f| f.0.to_string());
+        write!(
+            f,
+            "{}; at frame {}, floor {}, settled {}, read from {}, newest state kept before it {}",
+            self.why,
+            self.at.0,
+            self.floor.0,
+            frame(self.settled),
+            frame(self.read_from),
+            frame(self.kept)
+        )
+    }
+}
+
 /// This machine's late-entry re-runs ([`Replica::rerun_status`], S2 v1.16).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RerunStatus {
@@ -2089,6 +2198,9 @@ pub struct RerunStatus {
     /// to a final cut's (a copy that read the frame would lack the entry for good); pe-app's coalescer raises a held
     /// one only while this is false.
     pub under_way: bool,
+    /// The lowest frame of what the live line lacks until a re-run brings it in: a late entry, or a place that comes in. `None`: nothing is
+    /// still to come. Unlike [`Self::under_way`] it doesn't stand while only a swap's floor does.
+    pub lacking_from: Option<Frame>,
     /// (S2 v1.21) Changes the source reported below the replica's tail (the history horizon broken, P2), each also a
     /// protocol fault. Nonzero is a bug.
     pub horizon_violations: u64,
@@ -2120,6 +2232,8 @@ pub struct RerunStatus {
     /// its idle filter. It goes only when the change comes in (a swap from a signed image, an import, or a roll-back at
     /// or below it), so a driver tracking a loss reads it, never `lost_since`, which reads `None` while any job runs.
     pub lost: Option<Frame>,
+    /// How things stood as that was lost, for the log.
+    pub lost_why: Option<WhyLost>,
     /// (M2 F6 E; @engine-architect's ruling on F5 row 1, part 3; @diverge-eng's rekey) The lowest frame from which this
     /// machine knows its state lacks something it couldn't apply: a lost late action (`lost_since`), or the first
     /// activation frame of a module counted gone here that has since arrived (`late_module`): such a module runs
@@ -2267,6 +2381,21 @@ pub struct Started {
     pub heads: Vec<ChainHead>,
     /// The hashes of what may differ from part to part (pe-world `World::apart_hashes`), to compare with a second member's.
     pub apart: [Hash; 5],
+    /// If all of the domain came ([`crate::presence::walking::CellAsk::ALL`]).
+    pub heard: Option<GoesOn>,
+}
+
+/// What comes along with a whole domain for whoever starts with it to go on from with the others ([`crate::presence::walking::Walks::give_all`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoesOn {
+    /// Up to which frame each player's word is in it on what changed where they are, its giver's too.
+    pub words: BTreeMap<MemberKey, Frame>,
+    /// Places that have changed lately at its giver's. Not everybody may have been told of it yet, and once whoever did it and the giver have gone, only whoever started
+    /// can tell them.
+    pub news: BTreeSet<CellKey>,
+    /// Its giver holds back something that somebody did before that frame, whose return isn't in there yet. The heads don't say so: they name the last action of each chain that is in it, and
+    /// what is held back may lie before that. Whoever starts with it lacks that, whether it is there yet or not.
+    pub lacks: bool,
 }
 
 /// Where a replica is with a [`Portion`].
@@ -2388,6 +2517,9 @@ pub struct RerunJob {
     pub age: u64,
     pub gap: u64,
     pub stalled: bool,
+    /// (Regions) It only brings in what others said of their places, as of some time ago: the shown world lacks no action, so nobody is
+    /// behind because of it.
+    pub for_places: bool,
 }
 
 /// A script runner's identity, as canonical bytes rather than a hash, so that a refusal can say what differed (S2 v1.7;
@@ -2432,6 +2564,18 @@ pub trait Places {
     /// `place` goes on from `wakes`, the frame of the first signed presence there, with up to a minute caught up before it.
     /// `None` if this machine has no state of that frame any more, or it isn't a place.
     fn wake(&self, place: &Sealed, wakes: Frame) -> Option<WakePlace>;
+    /// These cells have been in use here since that frame, from a copy that isn't the newest, and a newer one is being looked for, or they stand
+    /// in ([`Self::stands`], [`crate::presence::walking::Walks::stands_empty`]): what lies there then is remembered, of those that stand in from
+    /// when they came. Whatever comes there after that stays when another copy goes in, a newer one or the real one, since nobody who had it could
+    /// know of it. Of those not named any more it is forgotten. It costs what lies in those that are new.
+    fn uses_older(&mut self, cells: &BTreeMap<CellKey, Frame>) {
+        let _ = cells;
+    }
+    /// Those of these cells in which something lies that wasn't there when they began to stand in, and that is no guess. It costs what lies in them.
+    fn came_into(&self, cells: &BTreeSet<CellKey>) -> BTreeSet<CellKey> {
+        let _ = cells;
+        BTreeSet::new()
+    }
     /// (Step 4) Places that are here, in which time stood still and somebody is present now: each is to be run, soon and on whatever
     /// thread, and what it gives put in. At most `most` at a time; the rest is named the next time. It costs a look at one map where
     /// there is none. One that turns out otherwise, since an action from before came late, is named again.
@@ -2439,10 +2583,21 @@ pub trait Places {
         let _ = most;
         Vec::new()
     }
+    /// How far `cell` is, if somebody is present there and it is still waking ([`Self::wake_here`]). For the log.
+    fn waking(&self, cell: &CellKey) -> Option<Wakes> {
+        let _ = cell;
+        None
+    }
     /// Puts in what [`WakePlace`] gave: how many things came.
     fn put_in(&mut self, woken: Sealed) -> Result<usize, NotPutIn>;
+    /// (Step 4) The newest frame up to `last` whose state the world this machine has left ([`Replica::go_over_beside`]) still keeps. After a loss
+    /// it keeps none past what had settled on this machine, while its part may end later, by what somebody else had settled.
+    fn kept_behind(&self, last: Frame) -> Option<Frame> {
+        let _ = last;
+        None
+    }
     /// (Step 4) What this machine had to itself in the world it has left ([`Replica::go_over_beside`]), as it was at the stated frame
-    /// `last`. `of` says of a cube, with all in it or alone and right since that frame, what becomes of it. What stands is as of `now`,
+    /// `last`, one that is kept ([`Self::kept_behind`]). `of` says of a cube, with all in it or alone and right since that frame, what becomes of it. What stands is as of `now`,
     /// to be put in as it is; what runs is woken at `now` first ([`Self::wake_at_once`]). `None` if there's nothing left of that frame.
     fn left_behind(
         &mut self,
@@ -2451,6 +2606,16 @@ pub trait Places {
         of: &dyn Fn(&CellKey, bool, Frame) -> Left,
     ) -> Option<LeftBehind> {
         let _ = (last, now, of);
+        None
+    }
+    /// (Every player holds the whole domain; `regions/95`, piece 4b) What this machine alone knows of the world it has left
+    /// ([`Replica::go_over_beside`]), said as anybody says what they stepped: `me`'s answer as of `last`, a stated frame that is kept
+    /// ([`Self::kept_behind`]). Of what is other there than in the world they go on in, it names the places of which `of` says that nobody else had
+    /// them since the frame it is right as of. By thing, and not by place alone: what lies in one of these places here, and lay elsewhere by
+    /// `last`, comes along from there ([`Answer::also`]), or it would be there twice or not at all. That world goes. `None` if there's nothing
+    /// left of that frame. It costs what differs, a few searches for each cell of that, and a copy of what is named.
+    fn own_behind(&mut self, me: MemberKey, last: Frame, of: &dyn Fn(&CellKey, Frame) -> Left) -> Option<Answer> {
+        let _ = (me, last, of);
         None
     }
     /// (Step 4b) What somebody else gave of a place that they had to themselves and in which time has stood still since: for [`Self::wake`],
@@ -2465,9 +2630,53 @@ pub trait Places {
     fn handed_older(&self, came: &Came<'_>) -> Result<Sealed, NotTaken> {
         self.handed(came, &|_| true)
     }
+    /// Whether this machine's own world had something to say of `cell` when it was joined with somebody else's, and that place has been on its way since: up to which frame that was right,
+    /// as far as that world knew, and the first frame of the time apart that ended then. It is never right up to that one: what the others did from then on isn't in it.
+    fn had_before(&self, cell: &CellKey) -> Option<(Frame, Frame)> {
+        let _ = cell;
+        None
+    }
+    /// These cells as this machine's own world had them then ([`Self::had_before`]), for [`Self::wake`] and [`Self::stands`]: an older copy like any other. For when nobody gives them: what this
+    /// player had there would be gone otherwise. With the frame of that world and the hash of each. `None` if one of
+    /// them isn't kept.
+    fn own_before(&self, cells: &[CellKey]) -> Option<(Sealed, Frame, Vec<Hash>)> {
+        let _ = cells;
+        None
+    }
+    /// The same for somebody else who lacks them: an answer to `w`, as of the frame of that world, whichever was asked for. If they weren't all kept together it has the most that were, and the others have no
+    /// room. `None` if none of them is kept, or it can't be sent.
+    fn give_before(&self, w: &Wanted<'_>) -> Option<Gave> {
+        let _ = w;
+        None
+    }
+    /// For the log: how many things are in `place`, an older copy, and how many of them were deleted at `since` or later, as far as this world still says so. They are there again with it.
+    fn deleted_since(&self, place: &Sealed, since: Frame) -> (usize, usize) {
+        let _ = (place, since);
+        (0, 0)
+    }
+    /// Whether there is nothing in `place`, an older copy, not even the mark of something deleted, and nothing lies in its cells here either, as what flew in would. So it makes no difference from which frame on it
+    /// is here. It costs one search.
+    fn is_nothing(&self, place: &Sealed) -> bool {
+        let _ = place;
+        false
+    }
     /// These cells with nothing in them from `at` on, for [`Self::put_in`]: nobody who is here has them. `None` if it can't be made.
     fn empty_place(&self, cells: &[CellKey], at: Frame) -> Option<Sealed> {
         let _ = (cells, at);
+        None
+    }
+    /// Whether `place` can't go on from `wakes` yet: it leans on something fixed that lies elsewhere, or hangs in it, and this machine lacks
+    /// that place, or has it only as a guess. It goes on with that as it is at `wakes`, the same for everybody. To be asked again for a
+    /// while; after that it goes on with what is known.
+    fn waits_for(&self, place: &Sealed, wakes: Frame) -> bool {
+        let _ = (place, wakes);
+        false
+    }
+    /// `place`, an older copy, as it stands at `at`, a frame that this machine can give, for [`Self::put_in`]: nobody is present there, so
+    /// it isn't woken yet, and its marks say since when time has stood still. It is no real state, but in those cells that are `real`: nobody
+    /// was in them since. `None` if it can't be made.
+    fn stands(&self, place: &Sealed, at: Frame, real: &dyn Fn(&CellKey) -> bool) -> Option<Sealed> {
+        let _ = (place, at, real);
         None
     }
     /// (Step 4) The state of a cell in what [`LeftBehind::kept`] has. `None` if it isn't in it.
@@ -2490,6 +2699,17 @@ pub trait Places {
     fn wake_at_once(&self, place: &Sealed, wakes: Frame) -> Option<WakePlace> {
         self.wake(place, wakes)
     }
+}
+
+/// ([`Places::waking`]) A place that is waking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wakes {
+    /// The frame from which on it is awake once it is in.
+    pub from: Frame,
+    /// The steps that are made of what it missed, and how many there are. `None` as long as nobody has begun with it.
+    pub made: Option<(u64, u64)>,
+    /// How often it had to be begun at a later frame.
+    pub late: u32,
 }
 
 /// What [`Places::left_behind`] gives; `None` where nothing is of that kind.

@@ -38,7 +38,9 @@ use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{DomainMarks, Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 use pe_world::agreed::Answer;
-use pe_world::components::{Reach, Who};
+use pe_world::components::{Reach, SimRange, Who};
+
+use crate::address::Distance;
 
 use crate::address::LAN_ONLY_ROW;
 use crate::browse::{Listing, Row as Domain};
@@ -110,6 +112,8 @@ const ENTER_HOME: u32 = BASE + 28;
 /// Open or reopen the home without its scripts, and start the present domain's (crate::held).
 const NO_SCRIPTS: u32 = BASE + 30;
 const START_SCRIPTS: u32 = BASE + 31;
+/// (Regions) How far things are there, in [`Distance::ALL`]'s order.
+const RANGE: u32 = BASE + 34;
 /// Who joins as what, and the domain's roles (crate::roles_page).
 pub(crate) const JOINS_AS: u32 = BASE + 33;
 /// What this player, who is no admin, may do here.
@@ -161,6 +165,19 @@ pub fn who_says(w: Who) -> &'static str {
         Who::Anyone => "Within the settings below",
     }
 }
+/// (Regions) What a player notices of how far things are there, under the row that says it. The metres are what one can count
+/// on for a thing of ordinary size: the cells of 32 m, less the 4 m one may go past a border before saying so.
+pub fn range_says(cells: u32) -> String {
+    match (Distance::of(cells), cells) {
+        (_, 0) => "The whole domain is always there. Good for small domains, slow for large ones.".into(),
+        (Some(Distance::Near), _) => "Most things are there within about 60 m, large ones farther. Past that you don't see them, and where nobody is, time stands still.".into(),
+        (Some(Distance::Far), _) => "Most things are there within about 120 m, large ones farther. Slower PCs may struggle.".into(),
+        (_, SimRange::WIDEST) => "Most things are there within about 250 m, large ones farther. Slower PCs will struggle.".into(),
+        (_, n) => format!("Most things are there within about {} m, large ones farther.", n * 32 - 4),
+    }
+}
+/// (Regions) While things that belong around the player are still on their way.
+pub const COMING_SAYS: &str = "More is on its way.";
 /// (The Private item) A recent player's row whose card came by the machine-wide ask (@fable-reviewer's Q3): this player
 /// is invited, or a friend. The card doesn't say which.
 pub const INVITED_SAYS: &str = "Open to you";
@@ -224,6 +241,10 @@ pub struct Ctx<'a> {
     /// row; with each one's last change's result.
     pub access: Option<crate::address::AccessNow>,
     pub access_status: crate::address::AccessStatus,
+    /// (Regions) Whether this game has domains that aren't there whole for everybody, and whether something that belongs around the
+    /// player is still on its way.
+    pub ranges: bool,
+    pub coming: bool,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
     /// The temporary courtyard of a safe-mode run, where entering home would just start it over.
@@ -322,6 +343,7 @@ pub enum Action {
     Joining(Matter, Press),
     /// What putting this version's place back would change.
     PutBack(Version),
+    StopPutBack(Version),
     /// (E2) Call off the Enter that waits for its domain.
     StayHere,
     /// (Q6) Browse the domain at this address without joining it: its card is asked first, and its key must be this
@@ -337,6 +359,8 @@ pub enum Action {
     SetAnswers(bool),
     /// (The Private item) Make this domain Private or not (an admin's edit).
     SetWho(Who),
+    /// (Regions) How far things are there, for everybody (an admin's edit).
+    SetRange(Distance),
     /// (The Private item) Put this key on the domain's invited list, or take it off (an admin's input).
     Invite(MemberKey),
     Uninvite(MemberKey),
@@ -363,7 +387,7 @@ pub enum Filled {
 /// field and contacts. Those rows name people and endpoints, not unique domains.
 struct Catalogue {
     domains: Section,
-    access: Section,
+    access: Vec<Section>,
     find: ListSpec,
 }
 
@@ -405,6 +429,8 @@ pub struct SessionsPage {
     all: Option<(u32, Vec<Matter>)>,
     /// The version whose place a hold puts back now: the player has read what that changes.
     ready: Option<Version>,
+    /// The one that is being put back.
+    working: Option<Version>,
     fill: Option<(u32, u8)>,
     /// Each domain's slot, by its list and address, for the page's life.
     slots: std::collections::BTreeMap<Identity, u32>,
@@ -453,6 +479,7 @@ impl Default for SessionsPage {
             joins: Vec::new(),
             all: None,
             ready: None,
+            working: None,
             fill: None,
             slots: std::collections::BTreeMap::new(),
             cards: Vec::new(),
@@ -770,12 +797,14 @@ impl SessionsPage {
                 let at = ctx.back.as_ref().filter(|(of, _)| *of == v.version).map(|(_, step)| step);
                 let busy = ctx.back.as_ref().is_some_and(|(_, s)| crate::put_back::under_way(s));
                 let whole = matches!(v.health, Health::Whole | Health::Hurt);
-                rows[0].buttons.insert(
-                    1,
-                    Button { id: VERSION_BACK + i, label: "Put back".into(), enabled: !ctx.busy && !busy && whole },
-                );
+                let its = busy && at.is_some();
+                let label = if its { "Stop" } else { "Put back" };
+                // There is nothing to hold it for.
+                let same = matches!(at, Some(crate::put_back::Step::Ready { back: 0, gone: 0, .. }));
+                let enabled = its || !ctx.busy && !busy && whole && !same;
+                rows[0].buttons.insert(1, Button { id: VERSION_BACK + i, label: label.into(), enabled });
                 if let Some(step) = at {
-                    let [text, detail] = crate::put_back::text(step, &rows[0].text);
+                    let [text, detail] = crate::put_back::text(step);
                     rows.push(Row { text, detail, ..Default::default() });
                 }
             }
@@ -855,7 +884,7 @@ impl SessionsPage {
                 (spec.title, spec.sections) = (page.title, page.sections);
                 spec.lines = page.lines.into_iter().chain(self.message.clone()).collect();
             } else if self.pane == ACCESS {
-                spec.sections = vec![access];
+                spec.sections = access;
             } else {
                 let mut selected = domains;
                 let mut iter = keys.into_iter();
@@ -877,6 +906,7 @@ impl SessionsPage {
         spec.fill = self.fill;
         let ready = |s: &crate::put_back::Step| matches!(s, crate::put_back::Step::Ready { .. });
         self.ready = ctx.back.as_ref().filter(|(_, s)| ready(s)).map(|b| b.0);
+        self.working = ctx.back.as_ref().filter(|(_, s)| crate::put_back::under_way(s)).map(|b| b.0);
         let its = self.ready.and_then(|v| self.versions.iter().find(|(_, l)| l.version == v));
         if its.is_some_and(|(slot, _)| self.pane == SELECT + slot) {
             spec.lines.splice(0..0, wrapped(crate::put_back::SAYS, LINE_CHARS));
@@ -899,7 +929,7 @@ impl SessionsPage {
     #[cfg(test)]
     fn spec(&mut self, ctx: &Ctx) -> ListSpec {
         let Catalogue { domains, access, find: mut spec } = self.catalogue(ctx);
-        spec.sections.splice(0..0, [domains, access]);
+        spec.sections.splice(0..0, std::iter::once(domains).chain(access));
         crate::player_name::dress_list(spec)
     }
 
@@ -928,6 +958,8 @@ impl SessionsPage {
         self.unlinked.clone_from(&ctx.unlinked);
         let now = ctx.now_unix;
         let mut sections = Vec::new();
+        // (Regions) How far things are there, a section of its own.
+        let mut distance = Vec::new();
         // This domain: its four access settings in the user's order (2026-12-22: "visibility (3 options), LAN toggle,
         // joinable toggle, and browsable toggle"), and the plain page's buttons. Each row shows its
         // own last change's result (@design-reviewer's L1), else what it does.
@@ -1014,6 +1046,22 @@ impl SessionsPage {
                 dim: false,
                 buttons: pick(BROWSE, u32::from(a.browsable), &["Off", "On"]),
             });
+            if ctx.ranges {
+                let cells = a.range.unwrap_or(0);
+                let is = Distance::of(cells);
+                let now = Distance::ALL.iter().position(|d| Some(*d) == is).map_or(u32::MAX, |k| k as u32);
+                let says = if ctx.coming { COMING_SAYS.into() } else { range_says(cells) };
+                let is = is.map_or_else(|| format!("{cells} cells"), |d| d.label().into());
+                distance.push(Row {
+                    text: format!("{}: {is}", crate::address::RANGE_ROW),
+                    buttons: pick(RANGE, now, &Distance::ALL.map(Distance::label)),
+                    ..Default::default()
+                });
+                // It is too long for the place beside the buttons: two lines of their own.
+                let mut lines = wrapped(&said(&ctx.access_status.range, &says), LINE_CHARS).into_iter();
+                let (text, detail) = (lines.next().unwrap_or_default(), lines.collect::<Vec<_>>().join(" "));
+                distance.push(Row { text, detail, dim: true, ..Default::default() });
+            }
             // (Q6) This machine's own switch, and the copies taken from it (on this machine only).
             here.push(Row {
                 text: format!("This machine answers browsing: {}", on_off(ctx.answers)),
@@ -1223,8 +1271,11 @@ impl SessionsPage {
         domains.extend(self.version_rows(ctx));
         domains.extend(starters);
         let domains = Section { rows: domains, ..Default::default() };
-        let access =
-            Section { heading: "Access".into(), rows: here, empty: "No access settings in this domain.".into() };
+        let mut access =
+            vec![Section { heading: "Access".into(), rows: here, empty: "No access settings in this domain.".into() }];
+        if !distance.is_empty() {
+            access.push(Section { heading: "Distance".into(), rows: distance, ..Default::default() });
+        }
         let fallback = Listing::default();
         let listing = ctx.listing.unwrap_or(&fallback);
         // The players you've been with (U3 a, 11-30): wherever each is now, joined through that player's machine.
@@ -1445,6 +1496,7 @@ impl SessionsPage {
             v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Anyone } else { Reach::Lan })),
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
             v if (WHO..WHO + 3).contains(&v) => Some(Action::SetWho(Who::ALL[(v - WHO) as usize])),
+            v if (RANGE..RANGE + 3).contains(&v) => Some(Action::SetRange(Distance::ALL[(v - RANGE) as usize])),
             i if (INV_REMOVE..INV_REMOVE + SLOTS).contains(&i) => {
                 self.invited.iter().find(|(slot, _)| *slot == i - INV_REMOVE).map(|(_, k)| Action::Uninvite(*k))
             }
@@ -1590,6 +1642,9 @@ impl SessionsPage {
             }
             i if (VERSION_BACK..JOIN_ALL).contains(&i) => {
                 let v = self.back_of(i)?;
+                if self.working == Some(v) {
+                    return Some(Action::StopPutBack(v));
+                }
                 (self.ready != Some(v)).then_some(Action::PutBack(v))
             }
             i if (JOINS..VERSION_BACK).contains(&i) => match self.join_of(i)? {
@@ -1745,8 +1800,11 @@ mod tests {
                 joinable: false,
                 browsable: false,
                 who: Who::Anyone,
+                range: None,
             }),
             access_status: Default::default(),
+            ranges: false,
+            coming: false,
             home: false,
             in_safe: false,
             own_reach: None,
@@ -2295,8 +2353,13 @@ mod tests {
         assert!(r.contains(&("Browsable: off".into(), BROWSABLE_SAYS.into())), "{r:?}");
         assert_eq!(p.press(NET, 1_000), Some(Action::SetReach(Reach::Anyone)));
         assert_eq!(p.press(BROWSE + 1, 1_000), Some(Action::SetBrowsable(true)));
-        let open =
-            crate::address::AccessNow { reach: Reach::Anyone, joinable: true, browsable: true, who: Who::Anyone };
+        let open = crate::address::AccessNow {
+            reach: Reach::Anyone,
+            joinable: true,
+            browsable: true,
+            who: Who::Anyone,
+            range: None,
+        };
         let status =
             crate::address::AccessStatus { browsable: Some("Browsable: on (…)".into()), ..Default::default() };
         let on = p.spec(&Ctx { access: Some(open), access_status: status, home: true, ..ctx(&l) });
@@ -2352,6 +2415,55 @@ mod tests {
             p.press(LAN_JOIN + 2, 1_001),
             Some(Action::Join(lan_at("10.0.0.3:24642"), Some(MemberKey([3; 32]))))
         );
+    }
+
+    /// (Regions) How far things are there is a section of its own after Access: three choices, each with its own sentence, the
+    /// present one marked and not to be pressed. Greyed for whoever is no admin; not there in a game that has no such domains.
+    #[test]
+    fn how_far_things_are_there_is_three_choices_with_a_sentence_each() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let with = |range| crate::address::AccessNow { range, ..ctx(&l).access.unwrap() };
+        let section = |s: &ListSpec| s.sections.iter().find(|s| s.heading == "Distance").cloned();
+        assert!(section(&p.spec(&Ctx { access: Some(with(Some(2))), ..ctx(&l) })).is_none(), "no regions, no section");
+        let mut said = std::collections::BTreeSet::new();
+        for (range, title, marked) in [
+            (None, "Everything", Some(2)),
+            (Some(0), "Everything", Some(2)),
+            (Some(2), "Near", Some(0)),
+            (Some(4), "Far", Some(1)),
+            (Some(8), "Everything", Some(2)),
+            (Some(3), "3 cells", None),
+        ] {
+            let spec = p.spec(&Ctx { access: Some(with(range)), ranges: true, ..ctx(&l) });
+            let after = spec.sections.iter().position(|s| s.heading == "Access").unwrap() + 1;
+            assert_eq!(spec.sections[after].heading, "Distance");
+            let rows = section(&spec).unwrap().rows;
+            assert_eq!(rows[0].text, format!("How far things are there: {title}"));
+            for (k, (b, name)) in rows[0].buttons.iter().zip(["Near", "Far", "Everything"]).enumerate() {
+                let is = marked == Some(k);
+                assert_eq!((b.enabled, b.label.clone()), (!is, if is { format!("• {name}") } else { name.into() }));
+            }
+            let sentence = [&rows[1].text, &rows[1].detail].map(String::as_str).join(" ");
+            assert_eq!(sentence.trim(), range_says(range.unwrap_or(0)));
+            assert!([&rows[1].text, &rows[1].detail].iter().all(|s| s.chars().count() <= LINE_CHARS), "{sentence}");
+            said.insert(sentence);
+        }
+        assert_eq!(said.len(), 5, "all of it from the start, and all of it from the next opening on, differ");
+        let to = [Distance::Near, Distance::Far, Distance::Everything];
+        assert_eq!([0, 1, 2].map(|k| p.press(RANGE + k, 1_000)), to.map(|d| Some(Action::SetRange(d))));
+        // What is under way, and why it wasn't taken.
+        let far = Ctx { access: Some(with(Some(4))), ranges: true, coming: true, ..ctx(&l) };
+        assert_eq!(section(&p.spec(&far)).unwrap().rows[1].text, COMING_SAYS);
+        let status = crate::address::AccessStatus { range: Some("no".into()), ..Default::default() };
+        assert_eq!(section(&p.spec(&Ctx { access_status: status, ..far })).unwrap().rows[1].text, "no");
+        // Somebody who is no admin sees it, greyed.
+        let (me, admin) = (MemberKey([1; 32]), MemberKey([2; 32]));
+        let rights = [(me, pe_seams::GUEST_RIGHTS), (admin, pe_seams::ADMIN_RIGHTS)];
+        let table = std::sync::Arc::new(pe_seams::GovTable::of_rights(pe_seams::Frame(0), rights));
+        let c = Ctx { access: Some(with(Some(2))), ranges: true, gov: Some((table, me, false)), ..ctx(&l) };
+        let rows = section(&p.spec(&c)).unwrap().rows;
+        assert!(rows[0].buttons.len() == 3 && rows[0].buttons.iter().all(|b| !b.enabled), "{:?}", rows[0]);
     }
 
     /// A domain that appears in between Join's two presses moves the rows, but the second press still names the
@@ -2609,12 +2721,20 @@ mod tests {
         assert_eq!((b.enabled, below), (true, None));
         assert_eq!(p.held(b.id), None, "nobody has read yet what it changes");
         assert_eq!(p.press(b.id, 1_000), Some(Action::PutBack(v)));
-        let (b, below) = back(&mut p, Some(Step::Ready { back: 3, gone: 14 }));
-        assert_eq!(below.as_deref(), Some("3 things would come back, 14 made since would go"));
-        p.visible(&Ctx { back: Some((v, Step::Ready { back: 3, gone: 14 })), ..ctx(&l) });
+        let (b, below) = back(&mut p, Some(Step::Ready { back: 3, gone: 14, skipped: 0 }));
+        assert_eq!(below.as_deref(), Some("3 things come back, 14 go"));
+        p.visible(&Ctx { back: Some((v, Step::Ready { back: 3, gone: 14, skipped: 0 })), ..ctx(&l) });
         assert_eq!((p.held(b.id), p.press(b.id, 1_000)), (Some(Filled::Back(v)), None));
-        let (b, below) = back(&mut p, Some(Step::Working { done: 1, all: 3 }));
-        assert_eq!((b.enabled, below.as_deref()), (false, Some("Putting it back: 1 of 3 things")));
+        // While it is at it, the same button stops it.
+        let at_it = Some((v, Step::Working { done: 1, all: 3 }));
+        let rows = p.catalogue(&Ctx { back: at_it.clone(), ..ctx(&l) }).domains.rows;
+        assert!(rows.iter().any(|r| r.text == "Putting it back: 1 of 3 things"));
+        let labels =
+            |label: &str| rows.iter().flat_map(|r| &r.buttons).filter(|b| b.label == label).collect::<Vec<_>>();
+        assert!(labels("Put back").is_empty() && labels("Stop").len() == 1);
+        assert!(labels("Stop")[0].enabled && labels("Stop")[0].id == b.id);
+        p.visible(&Ctx { back: at_it, ..ctx(&l) });
+        assert_eq!((p.held(b.id), p.press(b.id, 1_000)), (None, Some(Action::StopPutBack(v))));
     }
 
     /// Each saved version has a row with who was in it, when and how large, and opens or goes at the second press. The one that

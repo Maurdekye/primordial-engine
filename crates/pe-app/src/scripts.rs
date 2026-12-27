@@ -33,6 +33,27 @@ use pe_world::script::AssetId;
 /// The runner's reason for a module it doesn't hold: the attester's case, which builds.rs logs.
 const NOT_HELD: &str = pe_replica::logic::MODULE_NOT_HELD;
 
+/// How long a script's module may be missing before its player is told, seconds. A build rarely takes more than 20, but several
+/// wait for each other, and a slow PC takes longer.
+const LACKS_S: u64 = 30;
+
+/// What the status line says while `names`, scripts of this domain, don't run here for want of a module: whether a build of one
+/// `failed` here, or none has come so far. A slow build isn't one that failed.
+pub fn lacks_status(names: &[String], failed: bool) -> Option<String> {
+    let (first, more) = names.split_first()?;
+    let more = match more.len() {
+        0 => String::new(),
+        1 => " and 1 other script".to_string(),
+        n => format!(" and {n} other scripts"),
+    };
+    let script = format!("the script \"{first}\"{more}");
+    Some(if failed {
+        format!("Your PC couldn't build {script}, so your world differs from the others'")
+    } else {
+        format!("Your PC hasn't finished {script} yet. Until it has, your world differs from the others'")
+    })
+}
+
 /// One active script's state here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -100,6 +121,9 @@ pub struct ScriptWatch {
     /// that leaves and comes back in the same state (the author's prediction dropped by a rollback and resumed, with a
     /// new `activate_at`: F3's C4) says nothing again.
     said: BTreeMap<AssetId, (pe_seams::Hash, State)>,
+    /// The version of each script whose module isn't here, and the frame at which that was seen first. Until it runs here, or the
+    /// script has another version or is gone: whoever starts anew in the meantime lacks it all the same.
+    lacked: BTreeMap<AssetId, (pe_seams::Hash, Frame)>,
     /// The version of each script last said to have no room for more objects.
     no_room: BTreeMap<AssetId, pe_seams::Hash>,
     /// The version of each script last said to be stopped on objects, and on how many.
@@ -110,6 +134,15 @@ impl ScriptWatch {
     /// Whether an active script waited for its module here at the last look.
     pub fn waits(&self) -> bool {
         self.seen.values().any(|(_, state)| matches!(state, State::NotRun { held: false, .. }))
+    }
+
+    /// (Regions) The scripts that this machine has no module for and most likely gets none: its build here `failed`, or it has been
+    /// waited for for [`LACKS_S`]. Not a local one, which is nobody else's. The others' worlds have what they do and this one doesn't, and going over to theirs brings no module.
+    pub fn lacks(&self, now: Frame, hz: u32, failed: &[AssetId]) -> Vec<AssetId> {
+        let long = LACKS_S * u64::from(hz);
+        let all =
+            self.lacked.iter().filter(|(a, (_, since))| failed.contains(a) || now.0 >= since.0.saturating_add(long));
+        all.map(|(a, _)| *a).collect()
     }
 
     /// Compares `snap`'s active scripts (a row whose `activate_at` is at or before its frame) with `notes`, and returns
@@ -182,6 +215,14 @@ impl ScriptWatch {
             if self.no_room.insert(*asset, *v) != Some(*v) {
                 lines.push(Line::Err(format!("pe-app: script {} can't make more objects: {why}", short(asset))));
             }
+        }
+        self.lacked.retain(|a, (v, _)| {
+            snap.modules().get(a).is_some_and(|row| row.v() == *v)
+                && !next.get(a).is_some_and(|(.., state)| !matches!(state, State::NotRun { held: false, .. }))
+        });
+        let waits = next.iter().filter(|(_, n)| matches!(n.2, State::NotRun { held: false, .. }));
+        for (a, (_, v, _)) in waits.filter(|(a, _)| snap.modules().get(*a).is_some_and(|row| !row.local)) {
+            self.lacked.entry(*a).or_insert((*v, now));
         }
         self.seen = next.into_iter().map(|(a, (since, _, state))| (a, (since, state))).collect();
         lines
@@ -289,6 +330,19 @@ mod tests {
         assert!(watch.waits());
         assert!(watch.update(&snap, &notes(&[(ASSET, NOT_HELD)], &[]), &LocalNotes::default()).is_empty(), "said once");
 
+        // Its player is told at once if its build failed, and otherwise once it has been waited for for long; no more when it runs.
+        let long = Frame(10 + LACKS_S * 60);
+        assert!(watch.lacks(Frame(long.0 - 1), 60, &[]).is_empty());
+        assert_eq!((watch.lacks(long, 60, &[]), watch.lacks(Frame(10), 60, &[ASSET])), (vec![ASSET], vec![ASSET]));
+        let says = |failed| lacks_status(&["Blink".into(), "Spin".into()], failed).expect("a line");
+        assert!(says(true).starts_with("Your PC couldn't build the script \"Blink\" and 1 other script, so"));
+        assert!(says(false).starts_with("Your PC hasn't finished the script \"Blink\" and 1 other script yet. Until"));
+        // Whoever starts anew before its activation lacks it as before.
+        watch.update(&before.snapshot(Frame(0)), &notes(&[], &[]), &LocalNotes::default());
+        assert_eq!(watch.lacks(long, 60, &[]), [ASSET]);
+        watch.update(&snap, &notes(&[], &[]), &LocalNotes::default());
+        assert!(watch.lacks(long, 60, &[ASSET]).is_empty(), "it runs");
+
         // It faults: world state, with the runner's detail.
         w.logic_stage(|_, _, _, _, _| ());
         w.after_logic(Frame(10), &LogicReport { faults: vec![(ASSET, 5)], ..LogicReport::default() });
@@ -370,5 +424,9 @@ mod tests {
         let err = format!("pe-app: script {id} doesn't run on this machine (active since frame 1): {why}");
         assert_eq!(watch.update(&snap, &shared, &stopped), [Line::Err(err)]);
         assert_eq!(watch.not_running(), [(ASSET, Frame(1), why.to_string())]);
+        // Its module isn't here: nobody else has what it does either, so the worlds don't differ for it.
+        let waits = LocalNotes { not_running: [(ASSET, NOT_HELD.to_string())].into(), ..LocalNotes::default() };
+        watch.update(&snap, &shared, &waits);
+        assert!(watch.waits() && watch.lacks(Frame(100_000), 60, &[ASSET]).is_empty());
     }
 }

@@ -13,7 +13,7 @@ use pe_world::components::{Folder, Light, Material, Name, Renderer, RigidBody, S
 use pe_world::content::{Content, ContentError};
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::freed::Whose;
-use pe_world::here::{CellState, Here, Known};
+use pe_world::here::{CellState, Found, Here, Known};
 use pe_world::open::Open;
 use pe_world::places::Places;
 use pe_world::preset::ARRIVAL;
@@ -220,7 +220,11 @@ impl Domain {
     /// The machine looks at its part, and saves it if the disk takes it.
     fn save(&mut self, disk: bool) -> bool {
         let p = if self.here.len() as u128 == SLOTS { self.w.clone() } else { part(&self.w, &self.here) };
-        let snap = p.snapshot(Frame(self.frame));
+        self.save_of(&p, p.snapshot(Frame(self.frame)), disk)
+    }
+
+    /// Saves `snap`, which is of `p`.
+    fn save_of(&mut self, p: &World, snap: std::sync::Arc<pe_world::WorldSnapshot>, disk: bool) -> bool {
         let unknown = self.t.unknown(&snap);
         if !unknown.is_empty() {
             let known = self.by_place().those(&unknown).expect("a table");
@@ -435,6 +439,7 @@ fn the_domain_s_own_facts_are_read_with_any_place() {
 /// a table and after it, and also once the house was brought back. Red with the house simply gone from the file: the box can't
 /// be read by its place, and lands near the middle of the domain otherwise.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn what_hung_on_a_deleted_thing_stands_where_it_was() {
     let mut d = Domain::new();
     let (house, wall, crate_) = with_a_house(&mut d);
@@ -481,6 +486,7 @@ fn what_hung_on_a_deleted_thing_stands_where_it_was() {
 /// box isn't loaded. The inner one gets the place where the outer one stood, so the box, which nobody saved again, stands where it was.
 /// Red with the inner one left without a place.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn a_group_without_a_place_keeps_what_is_below_it_where_it_was() {
     let mut d = Domain::new();
     with_a_house(&mut d);
@@ -601,8 +607,8 @@ fn a_domain_opened_whole_loses_what_went_while_a_place_was_not_there() {
     };
     let all_but_4: Vec<bool> = (0..SLOTS).map(|s| s != 4).collect();
     assert!(open(&|_| {}).0.iter().all(|there| *there));
-    let (there, called, _) = open(&|w| w.called = [4, 7].map(|s| (of(s), now - 50)).into());
-    assert_eq!((there, called), (all_but_4.clone(), [4, 7].map(|s| (of(s), now - 50)).into()));
+    let (there, called, _) = open(&|w| w.called = [4, 7].map(|s| (of(s), (now - 50, ()))).into());
+    assert_eq!((there, called), (all_but_4.clone(), [4, 7].map(|s| (of(s), (now - 50, ()))).into()));
     let (there, _, cleared) = open(&|w| w.cleared = [(sam, now - 50)].into());
     assert_eq!((there, cleared), (all_but_4, [(sam, now - 50)].into()));
 }
@@ -748,6 +754,78 @@ fn the_file_brings_what_the_running_world_does() {
     assert!(left > 20 && alone > 5, "{left} came by themselves, {alone} without all their parts");
 }
 
+/// (Case 43, @provenance-eng, @engine-architect) In one session, things are hung on a box one after another, and each time the domain is saved. Every place of the file can be read at any time, that one with all that hangs
+/// there. And the file opens whole with all of it, of which the next save takes nothing out. Red with a place that is put together at the step at which this session began: each thing hung on something since is
+/// refused, and with it every place.
+#[test]
+fn what_this_session_hung_on_something_is_read_with_its_place() {
+    const HUNG: usize = 10;
+    let mut d = Domain::new();
+    d.save(true);
+    d.table();
+    let (on, other) = (oid(d.boxes[0].0), oid(d.boxes[5].0));
+    let places = |d: &Domain, hung: usize, what: &str| {
+        // The lights are parts of the box. The fifth reaches a metre far, so from then on the box with all of them lies in a larger cell.
+        let cells = Places::new(&d.w);
+        let there: Vec<ObjectId> = d.w.store().children(on).chain([on]).collect();
+        for of in [there, vec![other]] {
+            let asks: BTreeSet<CellKey> = of.iter().map(|x| cells.cell(*x).expect("a cell")).collect();
+            let asks: Vec<(CellKey, bool)> = asks.into_iter().map(|c| (c, false)).collect();
+            let mut f = d.by_place();
+            // Each of the cells read by itself has every object that lies there in the world with all of its rows, hung on the same and in the same order, and none more.
+            for &(c, _) in &asks {
+                let part = f.near_in(&[(c, false)], &|_| false).expect("a cell");
+                let read = part.as_world_in(&d.w, &[(c, false)], &|_| false);
+                let read = read.unwrap_or_else(|e| panic!("{what}, {hung} hung there, {c:?}: {e:?}")).world;
+                // The cell's hash wouldn't do: it has who wrote each row last, and with which action, and no file keeps that.
+                let lie = |w: &World| -> Vec<_> {
+                    let (cells, s) = (Places::new(w), w.store());
+                    let of = |x: ObjectId| {
+                        let n = s.node(x);
+                        let rows: Vec<_> = s.object_rows(x).into_iter().map(|(c, row, _)| (c, row.to_vec())).collect();
+                        (x, s.parent(x).map(|p| (p, n.place)), n.made, rows)
+                    };
+                    let mut all: Vec<_> = s.objects().filter(|x| cells.cell(*x) == Some(c)).map(of).collect();
+                    all.sort_by_key(|x| x.0);
+                    all
+                };
+                let (by_file, in_world) = (lie(&read), lie(&d.w));
+                let tabled = f.is_tabled();
+                println!(
+                    "{what}, {hung} hung there, tabled {tabled}, {c:?}: {} read, {} in the world",
+                    by_file.len(),
+                    in_world.len()
+                );
+                assert_eq!(by_file, in_world, "{what}, {hung} hung there, tabled {tabled}, {c:?}");
+            }
+            let part = f.near_in(&asks, &|_| false).expect("a cell");
+            let place = part.as_world_in(&d.w, &asks, &|_| false);
+            let place = place.unwrap_or_else(|e| panic!("{what}, {hung} hung there, {asks:?}: {e:?}")).world;
+            assert!(of.iter().all(|x| place.store().exists(*x)), "{what}, {hung} hung there, {asks:?}");
+        }
+        assert_eq!(d.w.store().children(on).count(), hung);
+    };
+    for n in 1..=HUNG {
+        d.pass(1);
+        let rows = vec![row(Transform::local([0.2 * n as f64, 0.5, 0.0])), row(Light::default())];
+        d.edit(Op::Create { new: 0, parent: Target::Existing(on), index: None, rows });
+        d.pass(1);
+        d.save(true);
+        places(&d, n, "saved since the table");
+    }
+    d.table();
+    places(&d, HUNG, "in the table");
+
+    let (saved, line) = (read(&d.file).expect("a file").state, pe_world::preset::genesis_line(b"a home's record"));
+    let (c, numbers) = saved.content();
+    let home = home_on(line, 5, BlobStore::default(), Pos::ORIGIN, &c).expect("it opens");
+    assert!(home.left.whole(), "{:?}", home.left);
+    assert_eq!(home.world.store().children(on).count(), HUNG, "opened whole");
+    let t = Tracker::open(&saved, &c.ids, &numbers, scenery_ids().to_vec());
+    let next = t.next(&home.world.snapshot(Frame(1)), false).expect("a save");
+    assert!(next.change.gone.is_empty(), "the next save takes out {:?}", next.change.gone);
+}
+
 /// A group that has nothing of its own but a script takes along what is below it, so it has no mark. Neither has it after a save,
 /// opened whole or in part: its script's row comes after everything else. Red with the marks set before that.
 #[test]
@@ -874,7 +952,7 @@ fn a_link_out_of_the_part_stays() {
     assert_eq!((to(&d, 1), to(&d, 2)), (Some(oid(20)), None));
 }
 
-/// The disk is full for two minutes. A box is removed meanwhile, and nothing in the world says so any more by the time it can be
+/// The disk is full for half an hour. A box is removed meanwhile, and nothing in the world says so any more by the time it can be
 /// saved again; one that was removed and brought back is there. Red without [`Tracker::look`].
 #[test]
 fn a_removal_isnt_forgotten_while_the_disk_is_full() {
@@ -887,8 +965,8 @@ fn a_removal_isnt_forgotten_while_the_disk_is_full() {
     assert!(!d.save(false));
     d.edit(Op::Undelete { id: oid(3) });
     d.boxes.push((3, 2));
-    for _ in 0..4 {
-        d.pass(30);
+    for seconds in [30, 30, 30, 30, 30 * 60] {
+        d.pass(seconds);
         d.save(false);
     }
     assert!(d.w.find(oid(2)) == pe_world::here::Found::Never, "its mark and its trace are gone");
@@ -1036,6 +1114,205 @@ fn a_far_place_is_saved_without_being_here() {
     d.check_places(0..SLOTS, "here again");
 }
 
+/// Somebody draws a box far away with a mesh whose bytes aren't here when the place is written, so the file doesn't have the place as it is.
+/// Once they are here, the same state of it goes in again with them; and if nobody gives it again, the next save has them. Red with the
+/// place counted as stored without them, with the same state taken for nothing new, and with what is missing forgotten.
+#[test]
+fn a_file_that_comes_after_its_far_place_is_saved() {
+    for again in [true, false] {
+        let mut d = from_afar();
+        let bytes = [7u8; 1_000];
+        let mesh = pe_world::BlobRef::of(&bytes);
+        d.w.insert(oid(8), Renderer { mesh, ..drawn() }).expect("drawn");
+        d.pass(5);
+        let cell = d.w.places().cell(oid(8)).expect("a place");
+        let is = CellIs { cell, hash: d.w.hash_of_each(&[cell].into())[&cell], sure: true };
+        let differs = |d: &Domain| d.by_place().differs(&[is]).expect("a table")[0];
+        let (given, told) = (part(&d.w, &(6..10).collect()), [Told { cell, within: false, age: d.age() }]);
+        let has = |d: &Domain| read(&d.file).unwrap().state.blobs.contains_key(&mesh.hash);
+        assert_eq!(d.far_told(&given, &told), Some(BTreeSet::new()));
+        assert!(!has(&d) && differs(&d), "it isn't stored without its mesh");
+        d.w.blobs().put(&bytes);
+        if !again {
+            d.save(true);
+            assert!(has(&d), "nobody gave the place again");
+            d.table();
+        }
+        assert_eq!(d.far_told(&given, &told), Some(BTreeSet::new()));
+        assert!(has(&d) && !differs(&d), "saved first: {}", !again);
+        assert_eq!(d.far_told(&given, &told), None, "and no more");
+        d.check_places(0..SLOTS, "with its mesh");
+    }
+}
+
+/// Somebody moves a box far away that is in a group, and the group itself lies where this machine's player is. There are templates too, which
+/// every machine has. The box is written, and nothing that was seen there counts as kept out. Red with whatever this machine has too keeping
+/// out all below the same root, and with a template counted: then nothing in a domain with templates ever counts as stored. A template that the
+/// domain has deleted since stays deleted (@chunks-reviewer), and a material that is new to this machine goes along with the box that has it. Red
+/// with whatever lies in no cell written, and with none of it.
+#[test]
+fn a_box_in_a_group_is_saved_wherever_the_group_lies() {
+    let mut d = Domain::new();
+    let (group, boxed, templates, template) = (oid(201), oid(202), oid(203), oid(204));
+    let made = |w: &mut World, x, under, t| {
+        w.create(x, under, MemberKey::LOGIC, GENESIS).expect("made");
+        w.insert(x, t).expect("placed");
+        w.insert(x, SMALL).expect("a size");
+    };
+    made(&mut d.w, group, None, at(3, 0.0));
+    made(&mut d.w, boxed, Some(group), Transform::local([200.0, 0.0, 0.0]));
+    d.w.insert(boxed, drawn()).expect("drawn");
+    made(&mut d.w, templates, None, at(0, 0.0));
+    let name = pe_world::templates::FOLDER.as_bytes();
+    d.w.blobs().put(name);
+    d.w.insert(templates, Name { text: pe_world::BlobRef::of(name) }).expect("named");
+    made(&mut d.w, template, Some(templates), Transform::local([1.0, 0.0, 0.0]));
+    d.w.insert(template, drawn()).expect("drawn");
+    let places = Places::new(&d.w);
+    assert_eq!((site(&places, group), site(&places, boxed)), (Some(site_of(3)), Some(site_of(8))));
+    assert_eq!((places.cell(template), d.w.unit_of(boxed)), (None, boxed));
+    d.save(true);
+    d.here = [3].into();
+    d.pass(5);
+    d.save(true);
+
+    d.edit(Op::SetRow { id: Target::Existing(boxed), row: row(Transform::local([200.0, 0.0, 4.0])) });
+    d.pass(5);
+    let (w, age) = (d.w.clone(), d.age());
+    assert_eq!(d.far(&w, &[8], &age), Some(BTreeSet::new()));
+    let saved = d.saved();
+    let i = saved.ids.iter().position(|x| *x == boxed).expect("in the file");
+    let t = &saved.items[i].rows.iter().find(|r| r.0 == ComponentId::TRANSFORM).expect("a place").1;
+    assert_eq!(bytemuck::pod_read_unaligned::<Transform>(t).pos[2], 4.0);
+    let all: BTreeSet<ObjectId> = saved.ids.iter().copied().collect();
+    assert_eq!((all.len(), all), (saved.ids.len(), d.w.store().objects().collect()));
+
+    // Whoever is there gave the box a material that lies nowhere, of which this machine hasn't heard yet. And they haven't heard yet that the
+    // template is deleted.
+    d.pass(5);
+    let (mut w, age) = (d.w.clone(), d.age());
+    let material = oid(205);
+    w.create(material, None, MemberKey::LOGIC, GENESIS).expect("made");
+    w.insert(material, Material::default()).expect("a material");
+    w.insert(material, SMALL).expect("a size");
+    w.insert(boxed, Renderer { material, ..drawn() }).expect("drawn with it");
+    assert_eq!(Places::new(&w).cell(material), None);
+    d.edit(Op::Delete { id: Target::Existing(template) });
+    d.pass(5);
+    d.save(true);
+    assert_eq!(d.far(&w, &[8], &age), Some(BTreeSet::new()));
+    let saved = d.saved();
+    assert!(!saved.ids.contains(&template), "it stays deleted");
+    let at = |x| saved.ids.iter().position(|y| *y == x).expect("in the file");
+    let r = &saved.items[at(boxed)].rows.iter().find(|r| r.0 == <Renderer as Component>::ID).expect("drawn").1;
+    let linked = bytemuck::pod_read_unaligned::<Renderer>(r).material;
+    assert_eq!(linked.to_u128(), at(material) as u128 + 1, "the box has its material");
+}
+
+/// The machine still has slots 7 to 11 as they were before somebody else built, moved and deleted there. What that one has is in the file, and
+/// stays: whether it is written before the machine's own save or after it, and also when the machine goes there and saves again. A save that was
+/// begun before counts as old there too. Red with what is here taken for right, and with the machine's own copy left in its saves.
+#[test]
+fn an_old_copy_never_goes_over_a_newer_one() {
+    for (far_first, noted) in [(true, false), (true, true), (false, true)] {
+        let what = format!("far first: {far_first}, noted: {noted}");
+        let mut d = Domain::new();
+        d.here = (0..SLOTS - 1).collect();
+        d.save(true);
+        d.pass(5);
+        d.save(true);
+        let own = part(&d.w, &d.here);
+        let before = own.steps();
+        d.pass(5);
+        d.make(7);
+        d.move_box(8, 7, 4.5);
+        d.delete(10);
+        d.move_box(11, 9, 3.0);
+        d.pass(5);
+        let (places, had) = (d.w.places(), own.places());
+        let ids = own.store().objects().chain(d.w.store().objects());
+        let cells: BTreeSet<CellKey> = ids.flat_map(|x| [places.cell(x), had.cell(x)]).flatten().collect();
+        let cells: BTreeSet<CellKey> = cells.into_iter().filter(|c| (7..12).any(|s| lies_in(c, &site_of(s)))).collect();
+        let far = |d: &mut Domain| {
+            let given = part(&d.w, &(7..12).collect());
+            let age = d.age();
+            let told: Vec<Told> = cells.iter().map(|&cell| Told { cell, within: false, age: age.clone() }).collect();
+            d.t.take_out(&cells).expect("taken out");
+            assert_eq!(d.far_told(&given, &told), Some(BTreeSet::new()), "{what}");
+        };
+        let saves = |d: &mut Domain| {
+            // It has gone on meanwhile, and nothing happened that it knows of.
+            let mut own = own.clone();
+            own.set_frame(Frame(d.frame));
+            let snap = own.snapshot(Frame(d.frame)).without(&cells).expect("a part");
+            d.save_of(&own, snap, true);
+        };
+        if noted {
+            let since = |c: &CellKey| Note::new(*c, Until::Step(before), false);
+            cells.iter().map(since).for_each(|n| d.t.note(n));
+        }
+        if far_first {
+            far(&mut d);
+            saves(&mut d);
+        } else {
+            saves(&mut d);
+            far(&mut d);
+        }
+        d.table();
+        d.check(&what);
+        saves(&mut d);
+        d.check(&what);
+        // It goes there, and has all as it is.
+        d.move_box(12, 11, 2.0);
+        d.pass(5);
+        d.save(true);
+        d.table();
+        d.check(&what);
+        d.check_places(0..SLOTS, &what);
+    }
+}
+
+/// Somebody names a cell of the largest levels among those they have newer. Everybody always has it, so it stays as it is here, in the state that
+/// was saved last and in the next one, and the others go as ever. Red with it taken out: the thread that reads a home and writes others' places
+/// ended there, and from then on nothing was read or written of what is far away (case 26).
+#[test]
+fn a_cell_that_everybody_always_has_is_never_taken_out() {
+    let mut d = from_afar();
+    let big = oid(300);
+    d.w.create(big, None, d.key(), GENESIS).expect("made");
+    d.w.insert(big, at(12, 0.0)).expect("placed");
+    d.w.insert(big, Material::default()).expect("a material");
+    d.w.insert(big, drawn()).expect("drawn");
+    d.w.insert(big, SimSize { metres: 100.0 }).expect("a size");
+    let own = |d: &Domain| {
+        let mut p = part(&d.w, &d.here);
+        p.put_in(&d.w, &[big].into()).expect("the same registry");
+        p
+    };
+    d.pass(5);
+    let p = own(&d);
+    d.save_of(&p, p.snapshot(Frame(d.frame)), true);
+    let large = d.w.places().cell(big).expect("a place");
+    assert!(large.level >= ALL_FROM, "{large:?}");
+
+    let mut cells: BTreeSet<CellKey> = [large].into();
+    cells.extend(d.w.places().cell(oid(8)));
+    d.move_box(8, 7, 4.5);
+    d.pass(5);
+    cells.extend(d.w.places().cell(oid(8)));
+    d.t.take_out(&cells).expect("taken out");
+    let told: Vec<Told> = cells.iter().map(|&cell| Told { cell, within: false, age: d.age() }).collect();
+    let given = part(&d.w, &[7].into());
+    assert_eq!(d.far_told(&given, &told), Some(BTreeSet::new()));
+    let p = own(&d);
+    let snap = p.snapshot(Frame(d.frame)).without(&cells).expect("a part");
+    assert!(snap.has_cell(&large) && snap.store().exists(big));
+    // Nor is anybody asked for it: it is here, though nothing says since when.
+    assert!(snap.holds_cell(&large) && snap.cell_since(&large).is_none());
+    d.save_of(&p, snap, true);
+    d.check("the large one is as it was, and box 8 where it went");
+}
+
 /// Whoever stores is told a cell's hash and fetches the cell only if the file has it otherwise: not once it is written as it was told, again
 /// once it has changed or is empty, and when a guess has settled with what was guessed. What the file has in a place is found though
 /// nobody named it. Red with the hash alone, with an empty cell taken for one that couldn't be stored, and with the guess left out.
@@ -1107,6 +1384,69 @@ fn a_thing_leaves_a_place_only_by_that_place_s_state() {
     d.check("it went");
 }
 
+/// This machine's player pushes crate 10 out of slot 9, to where they aren't, and the place it left is saved without it. The file has it in
+/// slot 9 until somebody tells of slot 12, by a state from before that save. They needn't tell of slot 9 again, though the player has let go of
+/// that by then, and the session is over. If the crate comes back instead, or slot 9 was only a guess, nothing says that it went. Red without the
+/// mark: it stayed in slot 9 for good, and the one in slot 12 wasn't taken in.
+#[test]
+fn what_went_out_of_a_place_here_goes_over_to_where_somebody_has_it() {
+    let absent = |d: &Domain| read(&d.file).unwrap().state.unsure.absent.into_values().collect::<Vec<_>>();
+    let start = |guess: bool| {
+        let mut d = Domain::new();
+        d.here = [9].into();
+        d.pass(5);
+        // Nobody is in slot 12 so far.
+        d.t.note(Note::new(site_of(12), Until::Step(d.w.steps()), true));
+        d.save(true);
+        let since = d.w.steps() + 1;
+        let cell = d.w.places().cell(oid(10)).expect("a place");
+        d.move_box(10, 12, 0.0);
+        d.pass(5);
+        let there = (d.w.clone(), d.age());
+        d.pass(5);
+        let mut own = part(&d.w, &d.here);
+        if guess {
+            own.open_too(&Open { cells: [(cell, Frame(d.frame))].into(), ..Open::default() });
+        }
+        d.save_of(&own, own.snapshot(Frame(d.frame)), true);
+        d.table();
+        assert_eq!(d.slot_of(10), Some(9), "nobody has said yet where it is");
+        (d, there, since)
+    };
+
+    let (mut d, (w, age), since) = start(false);
+    assert_eq!(absent(&d), [since]);
+    // Said once.
+    d.pass(5);
+    d.save(true);
+    d.here = [3].into();
+    d.pass(5);
+    d.save(true);
+    assert_eq!((absent(&d), d.slot_of(10)), (vec![since], Some(9)));
+    assert_eq!(d.far(&w, &[12], &age), Some(BTreeSet::new()));
+    assert_eq!((absent(&d), d.slot_of(10)), (vec![], Some(12)));
+    d.check("it went over");
+
+    let (mut d, ..) = start(false);
+    d.move_box(10, 9, 1.0);
+    d.pass(5);
+    d.save(true);
+    d.table();
+    assert_eq!((absent(&d), d.slot_of(10)), (vec![], Some(9)));
+    d.check("it came back");
+
+    let (mut d, (w, age), since) = start(true);
+    assert!(absent(&d).is_empty(), "slot 9 was a guess");
+    d.pass(5);
+    d.save(true);
+    assert_eq!(absent(&d), [since], "and is sure now");
+    d.here = [3].into();
+    d.pass(5);
+    d.save(true);
+    assert_eq!(d.far(&w, &[12], &age), Some(BTreeSet::new()));
+    d.check("it went over, as soon as it was sure");
+}
+
 /// The same with both places told at once: it goes over in one save.
 #[test]
 fn a_thing_goes_over_if_both_places_are_told() {
@@ -1144,6 +1484,48 @@ fn a_mark_counts_only_where_the_thing_was() {
     d.far(&lie, &[12], &age);
     assert_eq!(d.by_place().find(oid(10)).unwrap(), Some(None));
     d.check("it is gone");
+}
+
+/// Something with parts was deleted far away, longer than 90 s ago: by then only the topmost one has a mark. Its parts go from the file with it, whether the place is told of as somebody
+/// has it, or came into the world here first. Red with only those counted as gone that have a mark: the parts stay in the file and are things by themselves the next time it is opened.
+#[test]
+fn what_hung_on_something_deleted_long_ago_goes_from_the_file_too() {
+    for came_in in [false, true] {
+        let mut d = Domain::new();
+        let key = d.key();
+        for (n, parent) in [(700, 10), (701, 700)] {
+            d.w.create(oid(n), Some(oid(parent)), key, GENESIS).expect("made");
+            d.w.insert(oid(n), Transform::local([0.1, 0.0, 0.0])).expect("placed");
+            d.w.insert(oid(n), Material::default()).expect("a material");
+            d.w.insert(oid(n), drawn()).expect("drawn");
+            d.w.insert(oid(n), SMALL).expect("a size");
+        }
+        d.pass(1);
+        d.save(true);
+        d.here = if came_in { [3, 9].into() } else { [3].into() };
+        d.pass(5);
+        d.save(true);
+        let mut here = part(&d.w, &d.here);
+        d.delete(10);
+        d.pass(100);
+        assert!(matches!(d.w.find(oid(10)), Found::Gone { .. }) && !matches!(d.w.find(oid(701)), Found::Gone { .. }));
+        if came_in {
+            let mut ids: BTreeSet<ObjectId> = [oid(10)].into();
+            let below = here.below_gone(&d.w, &ids);
+            ids.extend(below.keys());
+            here.put_in(&d.w, &ids).expect("put in");
+            here.went_along(&below, &d.w);
+            here.set_frame(Frame(d.frame));
+            let snap = here.snapshot(Frame(d.frame));
+            assert!(d.save_of(&here, snap, true));
+        } else {
+            let (w, age) = (d.w.clone(), d.age());
+            assert_eq!(d.far(&w, &[9], &age), Some(BTreeSet::new()));
+        }
+        let left: Vec<ObjectId> = read(&d.file).unwrap().state.objects.values().map(|e| e.id).collect();
+        assert!([10, 700, 701].iter().all(|n| !left.contains(&oid(*n))), "came in {came_in}: {left:?}");
+        d.check("all of it is gone");
+    }
 }
 
 /// An older state that comes late changes nothing, and neither does one that began without the real one, however long it went on. One

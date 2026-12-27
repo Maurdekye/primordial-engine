@@ -20,7 +20,7 @@ use std::time::Duration;
 use pe_seams::presence::Presences;
 use pe_seams::presence::walking::CellAsk;
 use pe_seams::statement::Lack;
-use pe_seams::{CellKey, Frame, HostTime, MemberKey};
+use pe_seams::{Advance, CellKey, Frame, HostTime, MemberKey};
 
 use crate::walking::{CAME_FOR, lies_in};
 
@@ -48,9 +48,24 @@ pub struct Gave {
     complete: Frame,
     /// From where on something changed that lies before that.
     late: Option<Frame>,
-    /// Who is still to hear of what, each cube until when, and when it is said again.
-    tells: BTreeMap<MemberKey, BTreeMap<CellKey, HostTime>>,
+    /// Who is still to hear of what, and when all of it is said again.
+    tells: BTreeMap<MemberKey, BTreeMap<CellKey, Tell>>,
     next: Option<HostTime>,
+}
+
+/// A cube that somebody is still to hear of.
+#[derive(Clone, Copy, Debug)]
+struct Tell {
+    until: HostTime,
+    /// It was said since it changed, and they haven't asked for it yet: whatever else changes in it until then, they get with that.
+    said: bool,
+}
+
+impl Tell {
+    /// `cell` is another now.
+    fn put(tells: &mut BTreeMap<CellKey, Tell>, cell: CellKey, now: HostTime) {
+        tells.entry(cell).or_insert(Tell { until: now, said: false }).until = until(now);
+    }
 }
 
 /// Whether one of the two is the other or lies in it, and then the smaller one.
@@ -79,24 +94,26 @@ impl Gave {
         }
     }
 
-    /// Every action from before `upto` is here now.
+    /// Every action from before `upto` is here now, and in effect.
     pub fn complete(&mut self, upto: Frame) {
         self.complete = upto;
     }
 
-    /// The frames from `from` on were stepped again with something else.
+    /// Whether every action from before the end of `f` was here already at the last tick.
+    pub fn is_complete(&self, f: Frame) -> bool {
+        f < self.complete
+    }
+
+    /// An action of `from` that nobody waited for any more is in effect ([`Late`]).
     pub fn changed_from(&mut self, from: Frame) {
-        if from <= self.complete {
-            self.late = Some(self.late.map_or(from, |f| f.min(from)));
-        }
+        self.late = Some(self.late.map_or(from, |f| f.min(from)));
     }
 
     /// These cubes were wrong here, and now they are as `by` has them.
     pub fn replaced(&mut self, by: &MemberKey, cubes: &[Lack], now: HostTime) {
         for g in self.given.iter().filter(|g| g.to != *by) {
             for c in g.cubes.iter().flat_map(|c| cubes.iter().filter_map(move |r| both(c, r))) {
-                self.tells.entry(g.to).or_default().insert(c, until(now));
-                self.next = None;
+                Tell::put(self.tells.entry(g.to).or_default(), c, now);
             }
         }
     }
@@ -124,20 +141,70 @@ impl Gave {
                 // Whoever was present in one gets the action itself. Of a large one they may have been in some cells only.
                 let there = |c: &&Lack| !c.within && all.holding(&c.cell).any(|h| h.who == g.to && h.since <= from);
                 for c in g.cubes.iter().filter(|c| !there(c)) {
-                    self.tells.entry(g.to).or_default().insert(c.cell, until(now));
-                    self.next = None;
+                    Tell::put(self.tells.entry(g.to).or_default(), c.cell, now);
                 }
             }
         }
         for tells in self.tells.values_mut() {
-            tells.retain(|_, until| now < *until);
+            tells.retain(|_, t| now < t.until);
         }
         self.tells.retain(|_, tells| !tells.is_empty());
-        if self.tells.is_empty() || self.next.is_some_and(|n| now < n) {
-            return Vec::new();
+        // What is new goes out at once, by itself. With all the rest each time, whoever hears it looked for hundreds of places anew several times a second while a friend
+        // came in (case 32; @chunks-reviewer).
+        let all = self.next.is_none_or(|n| now >= n);
+        if all && !self.tells.is_empty() {
+            self.next = Some(now.plus(AGAIN));
         }
-        self.next = Some(now.plus(AGAIN));
-        self.tells.iter().map(|(m, cubes)| (*m, cubes.keys().copied().collect())).collect()
+        let mut out = Vec::new();
+        for (m, cubes) in &mut self.tells {
+            let say = |(c, t): (&CellKey, &mut Tell)| {
+                let was = std::mem::replace(&mut t.said, true);
+                (all || !was).then_some(*c)
+            };
+            let cubes: Vec<CellKey> = cubes.iter_mut().filter_map(say).collect();
+            if !cubes.is_empty() {
+                out.push((*m, cubes));
+            }
+        }
+        out
+    }
+}
+
+/// The late actions that the replica was given and that aren't in effect yet: it steps them beside the game (@engine-architect, @chunks-reviewer).
+/// Each with whether nobody waited for it any more as it came. By the time it is in effect all may be here that is newer, so that says nothing.
+#[derive(Clone, Debug, Default)]
+pub struct Late(BTreeMap<Frame, bool>);
+
+/// Of what came into effect just now, the lowest, and the lowest that nobody had waited for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InEffect {
+    pub from: Option<Frame>,
+    pub counted_on: Option<Frame>,
+}
+
+impl Late {
+    pub fn came(&mut self, f: Frame, counted_on: bool) {
+        *self.0.entry(f).or_default() |= counted_on;
+    }
+
+    /// An action is in effect once the game went back to before it, or once a history that lacks nothing up to there any more was swapped in from
+    /// before it. As long as something up to there is still to come, it may be that. If nothing is, it changes nothing here, as one from
+    /// before this player was here.
+    ///
+    /// A place that comes in is swapped in the same way, but nobody did anything late then: what others gave as of later frames is as right as
+    /// before, and so is what they were given.
+    pub fn in_effect(&mut self, a: &Advance, lacking_from: Option<Frame>) -> InEffect {
+        let mut now = InEffect::default();
+        self.0.retain(|f, counted_on| {
+            let lacks = lacking_from.is_some_and(|l| l <= *f);
+            let is = a.rolled_back_to.is_some_and(|k| k <= *f) || !lacks && a.corrected_from.is_some_and(|c| c <= *f);
+            if is {
+                now.from = now.from.or(Some(*f));
+                now.counted_on = now.counted_on.or(counted_on.then_some(*f));
+            }
+            lacks && !is
+        });
+        now
     }
 }
 
@@ -187,6 +254,67 @@ mod tests {
         all
     }
 
+    /// An action of this frame comes late, and is in effect at once.
+    fn late(g: &mut Gave, f: Frame) {
+        if g.is_complete(f) {
+            g.changed_from(f);
+        }
+    }
+
+    /// What is told of each advance: the frames given to the replica before it, with whether all from before was here; the frame it went back
+    /// to, the one from which on something was swapped in, and the one from which on it still lacks something.
+    fn told(l: &mut Late, came: &[(u64, bool)], [back, swap, lacks]: [u64; 3]) -> [u64; 2] {
+        let f = |f: u64| (f > 0).then_some(Frame(f));
+        came.iter().for_each(|(f, all)| l.came(Frame(*f), *all));
+        let a = Advance { rolled_back_to: f(back), corrected_from: f(swap), ..Advance::default() };
+        let now = l.in_effect(&a, f(lacks));
+        [now.from, now.counted_on].map(|f| f.map_or(0, |f| f.0))
+    }
+
+    /// Of whoever only moves, some poses are stepped again up to a tenth of a second after they came. By then all from before a newer frame is here,
+    /// but nobody counted on that when they came. A place that comes in is swapped in as an action is that is stepped beside the game, and
+    /// is none. Red with every swap taken for a late action, and with lateness judged when it is in effect.
+    #[test]
+    fn a_pose_and_a_place_are_no_late_actions() {
+        let mut g = Gave::default();
+        g.complete(Frame(1_000));
+        assert!(g.is_complete(Frame(999)) && !g.is_complete(Frame(1_000)), "of that frame itself some may come");
+        let mut l = Late::default();
+        assert_eq!(told(&mut l, &[(1_000, false)], [999, 0, 0]), [1_000, 0]);
+        assert_eq!(told(&mut l, &[], [1_100, 990, 0]), [0, 0], "a place as of 990");
+        // The game goes back to the pose directly while something is stepped beside it. After that it is none that is still to come.
+        assert_eq!(told(&mut l, &[(1_200, false)], [1_199, 0, 900]), [1_200, 0]);
+        assert_eq!(told(&mut l, &[], [1_300, 900, 0]), [0, 0]);
+        assert!(l.0.is_empty());
+    }
+
+    /// (@chunks-reviewer) Two actions come late, one after the other, and are stepped beside the game. Each is told as it is swapped in, and one that
+    /// came too late for the first swap with the next one. Red with only the lowest one known, and with all told at the first swap.
+    #[test]
+    fn each_late_action_is_told_once_it_is_in_effect() {
+        let mut l = Late::default();
+        assert_eq!(told(&mut l, &[(250, true)], [0, 0, 250]), [0, 0]);
+        assert_eq!(told(&mut l, &[], [400, 250, 0]), [250, 250]);
+        assert_eq!(told(&mut l, &[(900, true)], [0, 0, 900]), [0, 0]);
+        assert_eq!(told(&mut l, &[(950, true)], [0, 0, 900]), [0, 0]);
+        assert_eq!(told(&mut l, &[], [1_000, 900, 950]), [900, 900], "950 waits for the next one");
+        assert_eq!(told(&mut l, &[], [1_100, 950, 0]), [950, 950]);
+        assert_eq!(told(&mut l, &[], [1_200, 900, 0]), [0, 0], "once");
+    }
+
+    /// (@chunks-reviewer) An action from before the player was here changes nothing here, and hides no later one. Where the game goes back only to
+    /// the lowest frame it may, an action from before that is told with the swap, and not before. Red with the first one kept for good, and with
+    /// what the game reports as changed taken for what is in effect.
+    #[test]
+    fn what_is_not_in_effect_is_not_told() {
+        let mut l = Late::default();
+        assert_eq!(told(&mut l, &[(50, true)], [300, 0, 0]), [0, 0]);
+        assert!(l.0.is_empty(), "from before this player's start");
+        assert_eq!(told(&mut l, &[(500, true)], [499, 0, 0]), [500, 500]);
+        assert_eq!(told(&mut l, &[(600, true)], [700, 0, 600]), [0, 0], "back to the floor");
+        assert_eq!(told(&mut l, &[], [900, 600, 0]), [600, 600]);
+    }
+
     /// Somebody silent is heard again after five seconds, with an action of frame 1,000. B got cells here as of 900 and of 1,100, and came
     /// at 1,200: they are told of both. Of a cell they were present in at frame 1,000 they aren't, for they get the action; nor of a
     /// change that was still waited for when they asked. Red with nobody told, and with only the frames before the cell's own.
@@ -201,17 +329,17 @@ mod tests {
         };
         let mut g = gave();
         assert!(g.due(&there(5, 1_200), (s(20), Frame(1_200)), HZ).is_empty(), "nothing changed");
-        g.changed_from(Frame(1_160));
+        late(&mut g, Frame(1_160));
         assert!(g.due(&there(5, 1_200), (s(20), Frame(1_200)), HZ).is_empty(), "that was still waited for");
-        g.changed_from(Frame(1_000));
+        late(&mut g, Frame(1_000));
         assert_eq!(g.due(&there(5, 1_200), (s(20), Frame(1_300)), HZ), [(B, vec![cell(5), cell(6)])]);
         let mut g = gave();
         g.add(B, Frame(1_100), vec![one(30)]);
-        g.changed_from(Frame(1_000));
+        late(&mut g, Frame(1_000));
         assert_eq!(g.due(&there(5, 950), (s(20), Frame(1_300)), HZ), [(B, vec![cell(30)])]);
         // Four minutes after what they got nobody remembers it.
         let mut g = gave();
-        g.changed_from(Frame(1_000));
+        late(&mut g, Frame(1_000));
         assert_eq!(g.due(&there(5, 1_200), (s(255), Frame(900 + 14_400)), HZ), [(B, vec![cell(6)])]);
     }
 
@@ -222,7 +350,7 @@ mod tests {
         let mut g = Gave::default();
         g.add(B, Frame(1_100), vec![one(4), cube(10)]);
         g.complete(Frame(1_150));
-        g.changed_from(Frame(1_000));
+        late(&mut g, Frame(1_000));
         let all = there(5, 1_200);
         let due = |g: &mut Gave, t| g.due(&all, (s(t), Frame(1_300)), HZ).into_iter().flat_map(|(_, c)| c).count();
         assert_eq!([20, 21, 22, 23, 24].map(|t| due(&mut g, t)), [2, 0, 2, 0, 2]);
@@ -231,6 +359,33 @@ mod tests {
         assert_eq!(due(&mut g, 26), 2, "one cell of the large one, another one, and somebody else");
         g.asked(&B, &[ask(cube(2))]);
         assert_eq!([28, 30, 79, 80].map(|t| due(&mut g, t)), [1, 1, 1, 0]);
+    }
+
+    /// Places change one after the other while the first ones aren't asked for yet: each is said at once when it is new, and all of them every two seconds. One that changes
+    /// after it was asked for is new again. Red with everything said again for each new one.
+    #[test]
+    fn what_is_new_is_said_by_itself() {
+        let mut g = Gave::default();
+        g.add(C, Frame(1_100), vec![one(5), one(6), one(7)]);
+        let ms = |t: i64| HostTime(t * 1_000_000);
+        let due = |g: &mut Gave, t| {
+            let out = g.due(&Presences::default(), (ms(t), Frame(1_300)), HZ);
+            out.into_iter().flat_map(|(_, c)| c).map(|c| c.c[0]).collect::<Vec<_>>()
+        };
+        g.replaced(&A, &[one(5), one(6)], ms(20_000));
+        assert_eq!(due(&mut g, 20_000), [5, 6]);
+        g.replaced(&A, &[one(5), one(7)], ms(20_500));
+        assert_eq!(due(&mut g, 20_500), [7]);
+        assert!(due(&mut g, 21_900).is_empty());
+        assert_eq!(due(&mut g, 22_000), [5, 6, 7]);
+        g.asked(&C, &[ask(one(5))]);
+        g.replaced(&A, &[one(5), one(6)], ms(22_500));
+        assert_eq!(due(&mut g, 22_500), [5]);
+        assert_eq!(due(&mut g, 24_000), [5, 6, 7]);
+        // The end of each counts from its last change.
+        let end = |t: i64| t + 1_000 * CAME_FOR as i64;
+        assert_eq!(due(&mut g, end(20_500)), [5, 6]);
+        assert!(due(&mut g, end(22_500)).is_empty());
     }
 
     /// B gave C what it had from A. When B's is replaced after A's word, C hears it from B, of the smaller one of what C got and what was

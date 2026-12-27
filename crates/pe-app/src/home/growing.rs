@@ -6,7 +6,8 @@
 //! - **A failed save is written again from its start,** never only flushed again: after a failed flush, Linux can say of
 //!   a second one that all went well although the bytes are gone.
 //! - **A new base** ([`Store::new_base`]) goes to a file of its own, is flushed and read back, and then takes the name.
-//!   The file before it stays as `home.bin.1`.
+//!   The file before it stays as `home.bin.1`. One of another form is also copied to a file that stays
+//!   for good ([`BEFORE_UPDATE`]).
 //! - **A table of contents** can be in the file too, for reading one place without the rest (pe-world's
 //!   `savelog::by_place`). Only a store that is told to writes one ([`Store::with_tables`]), and the game's isn't yet. It
 //!   is worked out from the saves, so one that can't be written costs no save.
@@ -24,7 +25,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use pe_physics::{GroupedImage, Keyframe};
 use pe_seams::presence::walking::Zone;
 use pe_seams::{CellIs, CellKey, Hash, Offset, Pos};
-use pe_world::WorldSnapshot;
 use pe_world::content::{Content, ContentError};
 use pe_world::piles::{Rows, Since};
 use pe_world::savelog::by_place::Since as Unlisted;
@@ -33,10 +33,12 @@ use pe_world::savelog::{
     self, At, Change, Changed, Contents, FromFar, InPart, Note, Past, SavedPlace, State, Tail, Told, Tracker, Until,
     clear,
 };
+use pe_world::{BlobRef, WorldSnapshot};
 
 use super::files::{self, OnDisk, Shift};
 use super::list::List;
-use super::{OLDEST, OPENED, Store, atomic_write};
+use super::places::Unread;
+use super::{BEFORE_UPDATE, OLDEST, OPENED, Store, atomic_write};
 use crate::mydomain::MapItem;
 
 /// A home whose base is older than this gets a new one at its next opening, if anything was saved since: so a spot that
@@ -462,6 +464,7 @@ impl Store {
                 return Err(io::Error::other("the disk gave back other bytes than it was given"));
             }
             if keep && path.exists() {
+                self.keep_before_update(&bytes)?;
                 self.keep_older()?;
             }
             fs::rename(&fresh, &path)
@@ -495,6 +498,19 @@ impl Store {
         let text: String = all.iter().skip(all.len().saturating_sub(4)).map(hex).collect();
         fs::create_dir_all(self.dir())?;
         atomic_write(&self.dir().join(OWN), text.as_bytes())
+    }
+
+    /// Before a file of another form takes its name, `home.bin` is copied to one that no save ever replaces ([`BEFORE_UPDATE`]): earlier
+    /// versions of the game can't read the new form, and the older files are gone after two more bases. If it can't be copied, the
+    /// home stays in the form it has. `new`: the first bytes of the new file.
+    fn keep_before_update(&self, new: &[u8]) -> io::Result<()> {
+        let mut head = Vec::new();
+        fs::File::open(self.content_path())?.take(savelog::NAMED as u64).read_to_end(&mut head)?;
+        if savelog::form(&head).is_some_and(|had| Some(had) != savelog::form(new)) {
+            let kept = self.keep_aside(super::CONTENT, BEFORE_UPDATE)?;
+            crate::err!("home: its file gets a new form; for earlier versions it is kept as {}", kept.display());
+        }
+        Ok(())
     }
 
     /// Gives `home.bin` the name `home.bin.1` as well. The one that had it becomes `home.bin.2`, unless it is less than a day
@@ -615,6 +631,10 @@ pub(super) struct Running {
     ground: [f64; 2],
     /// The last save left something out that isn't here yet: a part of a file, or a script's row.
     left_out: bool,
+    /// Cells that others have newer than this machine, as of the next save.
+    old: BTreeSet<CellKey>,
+    /// Cells that others had written here, each with the domain's step at which it was known that they are old in this machine's world.
+    fetched: BTreeMap<CellKey, u64>,
     /// The session began with a part, and the file doesn't say yet in which cells time runs because of it.
     begins: bool,
     /// Why no table is tried now, though the file has one that stands.
@@ -626,6 +646,44 @@ pub(super) struct Running {
     now: bool,
     /// The home's oldest part stays until it is this long.
     no_clearing: Option<u64>,
+    /// The places that were read for the running world and that no save has had in it yet.
+    on_its_way: OnItsWay,
+    /// When a place was first asked for that no save could say yet.
+    asked_first: Option<Instant>,
+}
+
+/// Cells of which the running world was given the file's copy, each alone or with all in it, and how many saves were without them
+/// since. Until they are in it, nothing says that the file must not get somebody else's state of them: the running world would go on
+/// from the older one, and what only the other had would come back in a later session.
+#[derive(Default)]
+struct OnItsWay(BTreeMap<CellKey, (bool, u8)>);
+
+impl OnItsWay {
+    fn read(&mut self, cells: impl IntoIterator<Item = (CellKey, bool)>) {
+        self.0.extend(cells.into_iter().map(|(c, within)| (c, (within, 0))));
+    }
+
+    fn holds(&self, c: &CellKey) -> bool {
+        // Up from it: there are fewer sizes than places.
+        let mut at = *c;
+        loop {
+            if self.0.get(&at).is_some_and(|(within, _)| *within || at == *c) {
+                return true;
+            }
+            if self.0.is_empty() || at.level >= pe_seams::cubes::TOP_LEVEL - 1 {
+                return false;
+            }
+            at = at.parent();
+        }
+    }
+
+    /// A save of a world that has the cells for which `here` holds: those are here, and what wasn't in two of them never came.
+    fn saved(&mut self, here: impl Fn(&CellKey) -> bool) {
+        self.0.retain(|c, (_, without)| {
+            *without += 1;
+            *without < 2 && !here(c)
+        });
+    }
 }
 
 /// After a table that couldn't be written or read. Until then every save says that only the whole file can be read, which costs
@@ -707,12 +765,16 @@ impl Running {
             adrift: false,
             physics: None,
             left_out: false,
+            old: BTreeSet::new(),
+            fetched: BTreeMap::new(),
             begins: true,
             rest: None,
             #[cfg(test)]
             no_table: None,
             now: false,
             no_clearing: None,
+            on_its_way: OnItsWay::default(),
+            asked_first: None,
         })
     }
 
@@ -764,12 +826,16 @@ impl Running {
             adrift,
             physics: None,
             left_out: false,
+            old: BTreeSet::new(),
+            fetched: BTreeMap::new(),
             begins: false,
             rest,
             #[cfg(test)]
             no_table: None,
             now: false,
             no_clearing: None,
+            on_its_way: OnItsWay::default(),
+            asked_first: None,
         }
     }
 
@@ -790,6 +856,11 @@ impl Running {
         Ok(())
     }
 
+    /// Whether places can be read from the file by themselves ([`Running::place`]).
+    pub fn gives_places(&self) -> bool {
+        !self.adrift && self.contents.is_some() && self.log.at.table.is_some_and(|t| t > 0)
+    }
+
     /// Whether the file has all there was at the last save.
     pub fn has_all(&self) -> bool {
         !self.left_out
@@ -802,6 +873,11 @@ impl Running {
         }
     }
 
+    /// With the next save these cells are left out: others have them newer than this machine.
+    pub fn leave_out(&mut self, cells: &BTreeSet<CellKey>) {
+        self.old.clone_from(cells);
+    }
+
     /// Cells of the home as they were saved last, for the world `now` to take in: `cells` are cubes, each alone or with every
     /// smaller cell in it that `holds` says yes to. An error says why they can't be read by themselves. From then on they are known here by
     /// the numbers the file has them under.
@@ -810,20 +886,28 @@ impl Running {
         now: &WorldSnapshot,
         cells: &[(CellKey, bool)],
         holds: &dyn Fn(&CellKey) -> bool,
-    ) -> Result<SavedPlace, String> {
+    ) -> Result<SavedPlace, Unread> {
         if self.adrift || self.contents.is_none() {
-            return Err("the home's file has no table of contents".into());
+            return Err(Unread::now("the home's file has no table of contents"));
         }
-        let disk = OnDisk::open(&self.log.path).map_err(|e| e.to_string())?;
+        if self.log.at.table == Some(0) {
+            let why = "nothing was saved in the home's file yet";
+            // If no save ever works, nobody waits for it for good.
+            let soon = self.asked_first.get_or_insert_with(Instant::now).elapsed() < 2 * super::SAVE_EVERY;
+            return Err(if soon { Unread::not_yet(why) } else { Unread::now(why) });
+        }
+        let disk = OnDisk::open(&self.log.path).map_err(Unread::now)?;
         let part = disk.by_place(self.log.good).and_then(|mut f| f.near_in(cells, holds));
         let part = part.map_err(|e| match e {
-            TableError::Io(e) => e.to_string(),
-            TableError::Bad => "its table of contents is damaged".into(),
+            TableError::Io(e) => Unread::now(e),
+            TableError::Bad => Unread::for_good("its table of contents is damaged"),
         })?;
-        let place = now.place_of(&part, cells, holds).map_err(|e| format!("it can't be opened by itself: {e:?}"))?;
+        let place = now.place_of(&part, cells, holds);
+        let place = place.map_err(|e| Unread::for_good(format!("it can't be opened by itself: {e:?}")))?;
         // One that was called back can be here by now, where it is.
         let lost = part.lost(&place.world).into_iter().filter(|x| !now.store().exists(*x));
         self.tracker.learn_part(&part, lost);
+        self.on_its_way.read(place.cells.iter().map(|(c, k)| (*c, k.within)));
         Ok(place)
     }
 
@@ -862,12 +946,21 @@ impl Running {
     }
 
     /// (`47-storing-far-places.md` 3) Writes the cells `told`, of which `given` has what somebody else has there. Those that are in the file
-    /// now as they are there come back, each with its hash. The running world knows nothing of it.
-    pub fn far(&mut self, store: &Store, given: &FromFar, told: &[Told]) -> Result<FarWrote, String> {
+    /// now as they are there come back, each with its hash. The running world knows nothing of it: what it has there is old. `asked`: the
+    /// domain's step at which that was known. Those that it was given from the file and doesn't have yet are left out: neither stored nor
+    /// older.
+    pub fn far(&mut self, store: &Store, given: &FromFar, told: &[Told], asked: u64) -> Result<FarWrote, String> {
+        let told: Vec<Told> = told.iter().filter(|t| !self.on_its_way.holds(&t.cell)).cloned().collect();
+        if told.is_empty() {
+            return Ok(FarWrote::default());
+        }
+        let cells: BTreeSet<CellKey> = told.iter().map(|t| t.cell).collect();
+        self.tracker.take_out(&cells).map_err(|e| format!("{e:?}"))?;
+        self.fetched.extend(cells.into_iter().map(|c| (c, asked)));
         let disk = self.tabled(store)?;
         let far = {
             let mut f = disk.by_place(self.log.good).map_err(|e| format!("{e:?}"))?;
-            self.tracker.far(&mut f, &given.world, &given.piles, told).map_err(|e| format!("{e:?}"))?
+            self.tracker.far(&mut f, &given.world, &given.piles, &told).map_err(|e| format!("{e:?}"))?
         };
         drop(disk);
         let cells = || told.iter().map(|t| t.cell);
@@ -879,8 +972,14 @@ impl Running {
         let all = far.kept_out.is_empty() && lacks == 0;
         let bytes = self.log.append(store, &far.next.change, far.next.next).map_err(|e| e.to_string())?;
         let older = cells().filter(|c| !written.contains(c)).collect();
-        let mut out =
-            FarWrote { bytes: bytes.len() as u64, kept_out: far.kept_out.len(), lacks, older, stored: Vec::new() };
+        let mut out = FarWrote {
+            bytes: bytes.len() as u64,
+            kept_out: far.kept_out.len(),
+            lacks,
+            files: far.next.lacks().collect(),
+            older,
+            stored: Vec::new(),
+        };
         if all {
             out.stored = given.world.hash_of_each(&written).into_iter().collect();
         }
@@ -942,6 +1041,15 @@ impl Running {
     ) -> io::Result<Option<Wrote>> {
         store.not_newer()?;
         let stands = self.log.stands()?;
+        // Of a state from before a cell was fetched from others that cell counts for nothing either.
+        self.fetched.retain(|_, step| *step > snap.steps());
+        let old: BTreeSet<CellKey> = self.old.iter().chain(self.fetched.keys()).copied().collect();
+        let raw = snap;
+        let snap = &if old.is_empty() || raw.is_whole() {
+            raw.clone()
+        } else {
+            raw.without(&old).map_err(|e| io::Error::other(format!("without the old cells: {e:?}")))?
+        };
         let stale = self.log.good.saturating_sub(self.tracker.size());
         let tables = store.tables && self.log.at.table.is_none();
         if self.contents.is_none() && self.log.at.table.is_some() && self.rest.is_none_or(|r| r.is_over(self.log.good))
@@ -959,17 +1067,26 @@ impl Running {
         self.tracker.look(snap);
         if std::mem::take(&mut self.begins) {
             let runs = |(cell, within)| Note::new(cell, Until::Last, within);
-            snap.cells_here().map(runs).for_each(|n| self.tracker.note(n));
+            self.tracker.begins(raw.cells_here().map(runs));
         }
         self.learn(snap)?;
-        // A new base holds what is here. Where that isn't all, the file only grows; and if it is gone, nothing can be saved.
-        let all_here = snap.is_whole();
+        // One that is here and old has arrived too: from then on `old` keeps it out of the file.
+        self.on_its_way.saved(|c| raw.cell_since(c).is_some() && !self.old.contains(c));
+        // A new base holds what is here. Where that isn't all, the file only grows; and if it is gone, nothing can be saved. A file without a
+        // table has nothing from others yet, so all that this machine has is right for it.
+        let mut anew = snap.clone();
+        let may = !self.base_failed || !stands || self.adrift;
+        if clear && may && !snap.is_whole() && (tables || old.is_empty()) && self.tracker.has_all(raw) {
+            anew = raw.as_whole();
+        }
+        let (all_here, whole_snap) = (anew.is_whole(), anew);
         if !stands || self.adrift || (clear && whole && all_here && !self.base_failed) {
             // A new file's table is made with it, also where the old one's couldn't be gone on from.
             let anew = self.contents.is_none() && (tables || self.log.at.table.is_some());
             if anew && !self.tracker.keeps_wide() {
                 self.tracker.keep_wide(&State::default(), self.ground);
             }
+            let (part, snap) = (snap, &whole_snap);
             let mut all = self.tracker.next(snap, true).map_err(other)?;
             self.add_piles(&mut all, physics, None);
             if anew {
@@ -997,6 +1114,9 @@ impl Running {
                     self.left_out = wrote.skipped + wrote.missing > 0;
                     (self.log, self.due, self.adrift) = (log, false, false);
                     self.tracker.saved(all);
+                    // Written as if everything were here; from here on it is again what this machine has right, or nothing newer that others
+                    // have would count for the cells that aren't.
+                    self.tracker.has_only(part);
                     self.physics = physics.cloned();
                     self.rest = None;
                     match (self.log.unlisted(), &mut self.contents) {
@@ -1042,6 +1162,10 @@ impl Running {
                 self.no_table_now(&e);
             }
             w.bytes += self.table(store);
+        } else {
+            // Also with nothing to write, if it has none yet or is owed one: places go from memory from here on, and only by the table are they
+            // found in the file again.
+            self.table(store);
         }
         if wrote.is_some() {
             self.clear(store);
@@ -1055,10 +1179,13 @@ impl Running {
     /// Brings the file's table up to date if that is due, and gives how many bytes it took. One that can't be written is no
     /// fault of the save: the file is read whole from then on, until a table can be written again.
     fn table(&mut self, store: &Store) -> u64 {
+        // Before the session's first save there is nothing to make one from. It isn't damaged for that.
+        if self.contents.as_ref().is_some_and(|c| !c.follows()) {
+            return 0;
+        }
         // A file of the form without tables stays one until its next base.
         let due = std::mem::take(&mut self.now);
-        // A file that has none yet gets one with whatever is saved next, however little: the session's first save may have had
-        // nothing to write.
+        // A file that has none yet gets one with the next save, whatever that writes.
         let none_yet = self.log.at.table == Some(0);
         let is_due = |c: &&mut Contents| (due || none_yet || c.due()) && self.log.at.table.is_some();
         let Some(c) = self.contents.as_mut().filter(is_due) else { return 0 };
@@ -1155,6 +1282,8 @@ pub struct FarWrote {
     pub kept_out: usize,
     /// Files and scripts that aren't here.
     pub lacks: usize,
+    /// The files among them, each with whether it is a manifest, for whoever fetches them ([`crate::storing::Rounds::take_files`]).
+    pub files: Vec<(BlobRef, bool)>,
 }
 
 /// The piles can be told from a keyframe by group alone.
@@ -1173,5 +1302,28 @@ fn wrote(n: &savelog::Next, bytes: u64) -> Wrote {
         bytes,
         skipped: n.skipped,
         missing: n.missing(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (@chunks-reviewer) What the running world was given from the file isn't written over with somebody else's state of it: not the cell, not
+    /// what lies in one that was given whole. Until a save has it, which says so itself, or until two were without it. Red with
+    /// nothing noted, and with it noted for good.
+    #[test]
+    fn a_place_that_is_on_its_way_is_left_alone() {
+        let cell = |level: i32, x: i128| CellKey { level, c: [x, 0, 0] };
+        let mut o = OnItsWay::default();
+        assert!(!o.holds(&cell(-5, 3)));
+        o.read([(cell(-5, 3), false), (cell(-4, 8), true)]);
+        let holds =
+            |o: &OnItsWay| [cell(-5, 3), cell(-6, 6), cell(-4, 8), cell(-6, 35), cell(-3, 4)].map(|c| o.holds(&c));
+        assert_eq!(holds(&o), [true, false, true, true, false]);
+        o.saved(|c| *c == cell(-5, 3));
+        assert_eq!(holds(&o), [false, false, true, true, false], "one is here by now");
+        o.saved(|_| false);
+        assert_eq!(holds(&o), [false; 5], "the other never came");
     }
 }

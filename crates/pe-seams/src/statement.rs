@@ -21,8 +21,9 @@ use crate::presence::walking::CellAsk;
 use crate::presence::{Presences, Range, Trail, Zone};
 use crate::{Frame, MAX_MEMBERS};
 
-/// The most things a statement names, of each kind. Whoever guesses more says so ([`Stated::more`]).
-pub const MAX_THINGS: usize = 128;
+/// The most things a statement names, of each kind. Whoever guesses more says so ([`Stated::more`]). A pile of guesses ends only if all of it is named within one round, so it is
+/// far more than there usually are (@chunks-reviewer, @engine-architect): 16 bytes each, 64 KB for a full list.
+pub const MAX_THINGS: usize = 4_096;
 /// The most places it names. Whoever has just come somewhere misses the cells of every level around them.
 pub const MAX_LACKS: usize = 512;
 
@@ -38,21 +39,55 @@ impl From<Hash> for Short {
     }
 }
 
+/// Two members don't have the same of what they told each other, or of the actions that both were to have, at the newest frame that both have stated ([`Stating::told_unlike`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToldUnlike {
+    pub who: MemberKey,
+    pub at: Frame,
+    /// Of what this member told them; of what they told this member.
+    pub told: bool,
+    pub got: bool,
+    /// Of the actions that both were to have ([`With::acts`]).
+    pub acts: bool,
+    /// The newest frame at which they do have the same, both ways. The hashes run over all before it, so nothing had parted up to there.
+    pub fits: Option<Frame>,
+}
+
 /// What a member states about itself and one other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct With {
     pub member: MemberKey,
     /// Over what both have ([`shared`]).
     pub both: Short,
+    /// Over what the two leave out of that, since one of them lacks or guesses it ([`left_out`]): with the same here both know of the same guesses, whatever else they have otherwise.
+    pub left: Short,
     /// Over all it told the other, frame by frame, since the two were both here.
     pub told: Short,
     /// Over all it was told by the other.
     pub got: Short,
-    /// Over the actions that both were to have: those in a place both had at their frame, and those in none.
+    /// Over the actions that both were to have: those in a place both had at their frame, and those in none. Or [`With::not_in_yet`].
     pub acts: Short,
-    /// From which frame on `told` and `got` count, if the two were apart: neither got then what the other told
+    /// From which frame on `told`, `got` and `acts` count, if the two were apart: neither got then what the other told
     /// ([`crate::holding`]). The two name the later one of theirs, and until they name the same there is nothing to compare.
     pub since: Frame,
+}
+
+impl With {
+    /// What `signer` states instead of [`With::acts`] as long as something that the other one did apart from it isn't in its world yet. The actions count only from where the two hear each other again, so by those
+    /// alone nobody else could tell: whoever is done with their own return took the other's places for right, and with them the world of before it (case 44, `l44-739a`; @chunks-reviewer).
+    ///
+    /// Its own for each member: two who both hold something of the other's back don't have the same either.
+    pub fn not_in_yet(signer: &MemberKey) -> Short {
+        let mut s = [0; 16];
+        s.copy_from_slice(&signer.0[..16]);
+        Short(s)
+    }
+}
+
+/// Whether one of the two says that what the other one did apart from it isn't in its world yet ([`With::not_in_yet`]).
+pub fn still_apart(a: (&MemberKey, &Stated), b: (&MemberKey, &Stated)) -> bool {
+    let says = |x: (&MemberKey, &Stated), y: &MemberKey| x.1.with(y).is_some_and(|w| w.acts == With::not_in_yet(x.0));
+    says(a, b.0) || says(b, a.0)
 }
 
 /// A place that a member should have and in which something is missing.
@@ -90,6 +125,22 @@ pub fn outermost(lacks: impl IntoIterator<Item = Lack>) -> Vec<Lack> {
     all.retain(|l| !within.cover(l, l.within));
     all.sort_unstable();
     all
+}
+
+/// `lacks`, as [`outermost`] leaves them, in no more than `most`: the smallest are named by the cubes around them, with all in those, until they
+/// fit. That says that more is missing than is, so for a while less is compared, and settling goes on where somebody else has all of the larger
+/// one. Whoever only says that there is more keeps everybody from settling in any case: somebody who has just come to a place with thousands of
+/// things in it misses that many.
+pub fn at_most(most: usize, mut lacks: Vec<Lack>) -> Vec<Lack> {
+    while lacks.len() > most {
+        let Some(level) = lacks.iter().map(|l| l.cell.level).min().filter(|l| *l < MAX_LEVEL) else { break };
+        let around = |l: Lack| match l.cell.level == level {
+            true => Lack { cell: CellKey { level: level + 1, c: l.cell.c.map(|c| c >> 1) }, within: true },
+            false => l,
+        };
+        lacks = outermost(lacks.into_iter().map(around));
+    }
+    lacks
 }
 
 /// Whether [`outermost`] would leave `lacks` as they are. It comes from others, so it costs no more than looking each up on
@@ -138,12 +189,19 @@ impl Cubes {
     }
 }
 
+/// Of the frames that are stated and lie further back, every one that is a multiple of this many steps stays until it is settled, for all the same ones: what is stated of it, and what it takes to state it anew.
+/// So whoever is far behind, or steps a long time again, still states some of the frames that the others do.
+pub const THIN: u64 = 10;
+
 /// A member's part of the world at one frame, as that member states it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stated {
     pub frame: Frame,
     /// Up to where everything was settled for it when it signed this, never past `frame`.
     pub settled: Frame,
+    /// From where on what its author has stated can still be put right, never past `frame`: 0 as a rule. Something it stated of an earlier
+    /// frame before this is wrong by now, and it is too far behind to state that anew.
+    pub from: Frame,
     /// The actions it was computed with: the set digest of the last one of every chain ([`crate::set_digest`]). Zeros once not
     /// everybody gets every action (step 5): then only [`With::acts`] says something of them.
     pub actions: Hash,
@@ -159,6 +217,12 @@ pub struct Stated {
     pub more: bool,
     /// Things that somebody else stated as open here, and that it has for real, in order.
     pub vouched: Vec<ObjectId>,
+    /// Things that somebody else stated as open here or a moment ago, and that it has only as an old copy, though it is there, in order. Its silence would count as a proof that such a thing isn't there
+    /// ([`Self::is_whole`]). It is no guess of its own: nothing goes by it but that whoever has the thing for real tells it, and that the two aren't compared by it (@chunks-reviewer).
+    ///
+    /// Each with the frame up to which it is known to be right as it is here. Whoever guesses something names that here as well: with the frame of the statement if they have been there all the while and
+    /// worked it out, for then nobody has it any newer, and else with the one up to which it was certain. If nobody has it for real, the latest of all these counts ([`Stating::newest_copies`]).
+    pub copies: Vec<(ObjectId, Frame)>,
 }
 
 impl Stated {
@@ -169,12 +233,15 @@ impl Stated {
         }
         ordered(&self.with.iter().map(|w| w.member).collect::<Vec<_>>())
             && self.settled <= self.frame
+            && self.from <= self.frame
             && self.with.len() < MAX_MEMBERS
             && self.with.iter().all(|w| w.member != *signer && w.since <= self.frame)
-            && [self.open.len(), self.vouched.len()].iter().all(|&n| n <= MAX_THINGS)
+            && [self.open.len(), self.vouched.len(), self.copies.len()].iter().all(|&n| n <= MAX_THINGS)
             && are_places(&self.lacks)
             && ordered(&self.open)
             && ordered(&self.vouched)
+            && self.copies.windows(2).all(|w| w[0].0 < w[1].0)
+            && self.copies.iter().all(|(_, f)| *f <= self.frame)
     }
 
     /// What it states about `member`.
@@ -184,14 +251,38 @@ impl Stated {
 
     /// Whether it has all it should, for real.
     pub fn is_whole(&self) -> bool {
-        self.lacks.is_empty() && self.open.is_empty() && !self.more
+        self.lacks.is_empty() && self.open.is_empty() && self.copies.is_empty() && !self.more
     }
+}
+
+/// Something that a statement names as a guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guessed {
+    Thing(ObjectId),
+    Place(Lack),
 }
 
 /// Who is where, at a frame everybody has all actions of.
 pub trait Ranges {
     /// Whether `by` should have all that `of` should in the place `lack` names, on every level it speaks of.
     fn has_all(&self, by: &MemberKey, of: &MemberKey, frame: Frame, lack: &Lack) -> bool;
+    /// (Regions, step 4a) Whether only somebody `silent` could still say how that really is at `frame`: whoever else was there is among `unsure`, who have stated that they don't know it
+    /// either. It stays a guess until the silent one is back or their end is known, and holds nobody up that long.
+    fn waits_for_silent(
+        &self,
+        what: Guessed,
+        unsure: &BTreeSet<MemberKey>,
+        frame: Frame,
+        silent: &BTreeSet<MemberKey>,
+    ) -> bool {
+        let _ = (what, unsure, frame, silent);
+        false
+    }
+    /// The cell that the thing `x` lies in here at `frame`, as this machine has it; `None` if it can't say.
+    fn place_of(&self, x: ObjectId, frame: Frame) -> Option<CellKey> {
+        let _ = (x, frame);
+        None
+    }
 }
 
 /// What the others state about themselves at a frame that goes into this member's own statement there. When it changes, the
@@ -202,6 +293,10 @@ pub struct Heard {
     pub lacks: BTreeMap<MemberKey, Vec<Lack>>,
     /// What each of them only guesses: left out as well, and whoever has it for real says so.
     pub open: BTreeMap<MemberKey, Vec<ObjectId>>,
+    /// What each of them has only as an old copy: the same, but nobody goes by it who has only a copy themselves. Else two of them would keep each other asking for good.
+    pub copies: BTreeMap<MemberKey, Vec<ObjectId>>,
+    /// What any of them guessed in the round before this frame: whoever has it only as a copy goes on naming it until they have been told how it is. A change of this alone is no reason to state a frame again.
+    pub still: BTreeSet<ObjectId>,
 }
 
 /// [`Ranges`] by the presences that everybody signed.
@@ -273,13 +368,14 @@ impl Heard {
 
     /// The things left out of it: what either only guesses.
     pub fn guessed(&self, mine: &[ObjectId], other: &MemberKey) -> Vec<ObjectId> {
-        let all: BTreeSet<ObjectId> = mine.iter().chain(self.open.get(other).into_iter().flatten()).copied().collect();
+        let theirs = [&self.open, &self.copies].into_iter().filter_map(|of| of.get(other)).flatten();
+        let all: BTreeSet<ObjectId> = mine.iter().chain(theirs).copied().collect();
         all.into_iter().collect()
     }
 
-    /// Everything that somebody else only guesses.
+    /// Everything that somebody else only guesses, or has only as an old copy.
     pub fn asked(&self) -> BTreeSet<ObjectId> {
-        self.open.values().flatten().copied().collect()
+        self.open.values().chain(self.copies.values()).flatten().copied().collect()
     }
 }
 
@@ -331,13 +427,33 @@ pub fn shared(cells: &[SharedCell], things: &[(ObjectId, Hash)], left: &[Lack], 
     h.finish().into()
 }
 
+/// The hash over the last two of [`shared`] alone.
+///
+/// What nobody has for real ends as a guess only once everybody has heard of it: whoever has it for certain vouches for it then. By [`With::both`] that can't be told from two who have some other place otherwise, and
+/// that difference is put right only once neither guesses anything. So each waited for the other, for minutes (case 46, `l46-905`; @chunks-reviewer).
+pub fn left_out(left: &[Lack], guessed: &[ObjectId]) -> Short {
+    let mut h = Hasher::new("pe.stated.left.v1");
+    h.write_u64(left.len() as u64).write_u64(guessed.len() as u64);
+    for l in left {
+        h.write(&l.cell.level.to_le_bytes());
+        for x in l.cell.c {
+            h.write(&x.to_le_bytes());
+        }
+        h.write_u8(u8::from(l.within));
+    }
+    for id in guessed {
+        h.write(&id.to_u128().to_le_bytes());
+    }
+    h.finish().into()
+}
+
 /// A cell as a state has it, for whoever stores it (regions, `47-storing-far-places.md` 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CellIs {
     pub cell: CellKey,
     /// Over what lies in it, marks included; [`Hash::ZERO`] if nothing does.
     pub hash: Hash,
-    /// Nothing in it is a guess.
+    /// Nothing in it is a guess, and it is here.
     pub sure: bool,
 }
 
@@ -352,10 +468,26 @@ pub trait Part: std::fmt::Debug + Send + Sync {
     }
     /// The places that `me` should have and hasn't got as they really are ([`outermost`]).
     fn lacks(&self, me: &MemberKey) -> Vec<Lack>;
-    /// The objects here that are a guess, in order, each with the cell it lies in.
+    /// The objects here that are a guess, in order, each with the cell it lies in; but for those that its member doesn't need there
+    /// and only still keeps.
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)>;
-    /// Whether it has `x` as it really is, or knows that it is gone.
-    fn knows(&self, x: ObjectId) -> bool;
+    /// (Every player holds the whole domain) Those of [`Self::open`], in order, that are a guess only because they went by an old copy of a place, and after them those that may end in the same way though they went by none. If nobody has them for
+    /// real, nobody ever will, and one of those who guess them says how they are ([`Stating::is_ours_to_say`]).
+    fn leaning(&self) -> Vec<ObjectId> {
+        Vec::new()
+    }
+    /// If `me` would know how `x` is by where they are, and has it only as an old copy all the same: up to which frame that is right.
+    fn copy_of(&self, me: &MemberKey, x: ObjectId) -> Option<Frame> {
+        let _ = (me, x);
+        None
+    }
+    /// What is a guess here, each with the frame up to which it was certain; `None` if its member has worked it out all the while since before that. In order.
+    fn guesses(&self) -> Vec<(ObjectId, Option<Frame>)> {
+        Vec::new()
+    }
+    /// Whether it has `x` as it really is, or knows that it is gone. `me`: its member. What lies in a cell out of their range they know only
+    /// from a copy that nothing can have made old since.
+    fn knows(&self, me: &MemberKey, x: ObjectId) -> bool;
     /// The cells that two members both have in range that hold anything, but for `left`, each with all that lies in it, in
     /// order. Under [`crate::cubes::EVERYTHING`] what has no place in the world, which every machine has. None if either is
     /// nowhere.
@@ -368,6 +500,11 @@ pub trait Part: std::fmt::Debug + Send + Sync {
     fn alone(&self, who: &MemberKey, cell: &CellKey) -> bool;
     /// [`Ranges::has_all`] in this state.
     fn has_all(&self, by: &MemberKey, of: &MemberKey, lack: &Lack) -> bool;
+    /// [`Ranges::waits_for_silent`] in this state.
+    fn waits_for_silent(&self, what: Guessed, unsure: &BTreeSet<MemberKey>, silent: &BTreeSet<MemberKey>) -> bool {
+        let _ = (what, unsure, silent);
+        false
+    }
     /// (Regions, step 3c) The hash over what lies in the cells that `ask` speaks of: the same for whoever has the same there.
     /// [`Hash::ZERO`], the default, for a world that nobody walks in.
     fn asked(&self, ask: &CellAsk, zone: &Zone) -> Hash {
@@ -379,6 +516,26 @@ pub trait Part: std::fmt::Debug + Send + Sync {
     fn changed(&self, than: Option<&dyn Part>) -> Vec<CellIs> {
         let _ = than;
         Vec::new()
+    }
+    /// These cells as they are here, in order; an empty one too. One that isn't here itself is named as not sure. It costs them, whatever else there is.
+    fn cells_as_they_are(&self, cells: &std::collections::BTreeSet<CellKey>) -> Vec<CellIs> {
+        let _ = cells;
+        Vec::new()
+    }
+    /// (Every player holds the whole domain) Whether this machine had only a copy of `cell` in this very state, and somebody may have changed it since. What has
+    /// come in after it makes the present world right, not this one.
+    fn is_old(&self, cell: &CellKey) -> bool {
+        let _ = cell;
+        false
+    }
+    /// The same for a frame that can't be stated any more ([`Passed::forgot`]): without what only a statement takes, [`Self::lacks`] and
+    /// [`Self::knows`], and never asked itself what has [changed](Self::changed). `None` if there is nothing to be saved by it.
+    fn for_looking_back(&self) -> Option<std::sync::Arc<dyn Part>> {
+        None
+    }
+    /// Whether it is what [`Self::for_looking_back`] left.
+    fn is_lean(&self) -> bool {
+        false
     }
     /// For [`Self::changed`], which only compares its own kind.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -402,8 +559,12 @@ pub trait Passed {
     /// The things that both it and `other` compute, though they lie in no cell that both have in range; `None` while it can't
     /// say yet.
     fn both(&self, other: &MemberKey, at: Frame) -> Option<Vec<ObjectId>>;
-    /// Whether it can't say that any more, since it no longer keeps where things were at `at`.
-    fn is_past(&self, at: Frame) -> bool {
+    /// The first frame of which it can still say all this as it was: the hashes over older ones have gone on.
+    fn from(&self) -> Frame {
+        Frame(0)
+    }
+    /// Whether it can't say it of `at` any more, since it no longer keeps where things were then.
+    fn forgot(&self, at: Frame) -> bool {
         let _ = at;
         false
     }
@@ -438,24 +599,41 @@ pub fn state(
     heard: &Heard,
     passed: &dyn Passed,
 ) -> Option<Stated> {
-    let (mut lacks, mut open) = (part.lacks(me), Vec::new());
-    // Whoever guesses a thing guesses the cell it lies in as well, so it is named only where that isn't theirs.
+    let (exact, mut open) = (part.lacks(me), Vec::new());
+    // Whoever guesses a thing guesses the cell it lies in as well, so it is named only where that isn't theirs. By the places as they are: a larger one
+    // named for them may be around such a cell, and nobody would hear of the guess (@chunks-reviewer).
     for (x, cell) in part.open() {
         let one = cell.map(|cell| Lack { cell, within: false });
-        if !one.is_some_and(|one| lacks.iter().any(|l| l.covers(&one))) {
+        if !one.is_some_and(|one| exact.iter().any(|l| l.covers(&one))) {
             open.push(x);
         }
     }
+    let mut lacks = at_most(MAX_LACKS, exact);
     let more = lacks.len() > MAX_LACKS || open.len() > MAX_THINGS;
     lacks.truncate(MAX_LACKS);
     open.truncate(MAX_THINGS);
-    let vouched = heard.asked().into_iter().filter(|x| part.knows(*x)).take(MAX_THINGS).collect();
+    // For these the place alone isn't enough: whoever is to say how they are has to hear of them, and else nothing would ever settle in one's own places. The rest of a
+    // great many is named once these are decided. Until then the places say that something is a guess.
+    let beside: Vec<ObjectId> = part.leaning().into_iter().filter(|x| open.binary_search(x).is_err()).collect();
+    open.extend(beside.into_iter().take(MAX_THINGS - open.len()));
+    open.sort_unstable();
+    let vouched = heard.asked().into_iter().filter(|x| part.knows(me, *x)).take(MAX_THINGS).collect();
+    let guessed: BTreeSet<ObjectId> = heard.open.values().flatten().chain(&heard.still).copied().collect();
+    let copy = |x: ObjectId| open.binary_search(&x).is_err().then(|| part.copy_of(me, x)).flatten().map(|f| (x, f));
+    // First what it guesses itself: without that nobody would know that it has a version of it.
+    let guesses = part.guesses().into_iter().filter(|(x, _)| open.binary_search(x).is_ok());
+    let guesses = guesses.map(|(x, f)| (x, f.unwrap_or(frame)));
+    let copies = guesses.chain(guessed.into_iter().filter_map(copy)).take(MAX_THINGS);
+    let mut copies: Vec<(ObjectId, Frame)> = copies.map(|(x, f)| (x, f.min(frame))).collect();
+    copies.sort_unstable();
+    let mut unsure: Vec<ObjectId> = open.iter().copied().chain(copies.iter().map(|(x, _)| *x)).collect();
+    unsure.sort_unstable();
     let mut others: Vec<MemberKey> = counts.iter().copied().filter(|m| m != me).collect();
     others.sort_unstable();
     others.dedup();
     let mut with = Vec::with_capacity(others.len());
     for member in others {
-        let (left, guessed) = (heard.left_out(&lacks, &member), heard.guessed(&open, &member));
+        let (left, guessed) = (heard.left_out(&lacks, &member), heard.guessed(&unsure, &member));
         let both: BTreeSet<ObjectId> = passed.both(&member, frame)?.into_iter().collect();
         let mut things = Vec::new();
         for x in both.into_iter().filter(|x| guessed.binary_search(x).is_err()) {
@@ -466,13 +644,14 @@ pub fn state(
             }
         }
         let cells = part.cells(me, &member, &left);
-        let both = shared(&cells, &things, &left, &guessed);
+        let (both, left) = (shared(&cells, &things, &left, &guessed), left_out(&left, &guessed));
         let [told, got, acts] = [passed.told(&member, frame), passed.got(&member, frame), passed.acts(&member, frame)];
         let since = passed.since(&member, frame);
-        with.push(With { member, both, told, got, acts, since });
+        with.push(With { member, both, left, told, got, acts, since });
     }
-    // Up to where it is settled its node says.
-    Some(Stated { frame, settled: Frame(0), actions, common: part.common().into(), with, lacks, open, more, vouched })
+    // Up to where it is settled its node says, and from where on it can say anything whoever asks for this.
+    let common = part.common().into();
+    Some(Stated { frame, settled: Frame(0), from: Frame(0), actions, common, with, lacks, open, more, vouched, copies })
 }
 
 /// Another member's statements and this one's haven't fitted for a while: something never came, or one of the two computes
@@ -488,6 +667,75 @@ pub struct Unlike {
     /// what they hold: an action that names another place than it acts in, or a wrong result.
     pub acts: bool,
 }
+
+/// Why what this member guesses, and nobody has for real, doesn't end yet: how far the round came that says whose version counts ([`Stating::is_ours_to_say`]), and what it says of each. For the log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Undecided {
+    /// The first frame of the round that counts now.
+    pub round: Frame,
+    /// At which frame it stopped, if not all of it could be looked at, and for whom, each with a word for what.
+    pub stops: Option<(Frame, Vec<(MemberKey, &'static str)>)>,
+    /// The newest frame that everybody who counts has stated. Without one nothing can be decided.
+    pub common: Option<Frame>,
+    /// What it says of what this member guesses: whose version counts, or why nobody's does.
+    pub things: Vec<(ObjectId, &'static str, Option<MemberKey>)>,
+    /// Where those lie here.
+    pub places: BTreeSet<CellKey>,
+}
+
+/// Why a guess of which this member's version counts doesn't end all the same ([`crate::Tells::why_they_stay`]). For the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stays {
+    pub what: ObjectId,
+    pub why: &'static str,
+    /// Whose word is waited for, in which places, and the guesses that it touches.
+    pub who: Vec<MemberKey>,
+    pub places: Vec<CellKey>,
+    pub with: Vec<ObjectId>,
+}
+
+/// [`Stating::newest_copies`]: a thing whose version here counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewestCopy {
+    pub what: ObjectId,
+    /// The newest frame at which all have said so, and the one before which this member has to say how the thing is.
+    pub at: Frame,
+    pub until: Frame,
+    /// Up to which frame this member's version is right, and who else has one, each likewise. For the log.
+    pub of: Frame,
+    pub others: Vec<(MemberKey, Frame)>,
+}
+
+/// What somebody did before the last settled frame, that wasn't meant for this member and came all the same: it is kept, and changes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptAside {
+    pub author: MemberKey,
+    pub sent_by: MemberKey,
+    pub acts: u64,
+    /// The first and the last stamp among them.
+    pub stamped: [Frame; 2],
+    /// The settled frame when the last of them came.
+    pub settled: Frame,
+    /// The edits among them, the first few: number, stamp, and the numbers of the places they act in. Everybody works out every edit, so a copy of a place where nobody is may lack one
+    /// here that somebody else had in time, and no statement shows it (@chunks-reviewer).
+    pub edits: Vec<(u64, Frame, Vec<u32>)>,
+}
+
+/// Whether a thing is part of a player's own body, and only what they do decides where it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnBody {
+    /// It is nobody's body, or its player isn't alone where they are: it goes by the rules for all things.
+    No,
+    /// It is this player's body, hand, or what hangs on one of them, and nobody else is present where they signed to be. Where it goes follows from their own actions, and they are the only one who surely
+    /// has all of those. That is the only reason why their version counts before the others', and only where nobody has it for certain. It gives nobody a say over anything that two have to do with: with
+    /// somebody else there it is no longer so (@engine-architect, @chunks-reviewer).
+    Of(MemberKey),
+    /// This machine can't tell any more how it was at that frame. Then it isn't its turn: another one may go by it.
+    Unknown,
+}
+
+/// That of a thing at a frame. It goes by what everybody signed up to there, so all who can tell come to the same.
+pub type BodyOf<'a> = &'a dyn Fn(&ObjectId, Frame) -> OwnBody;
 
 /// Where the statements of all members meet, in a world of which everybody states a part: pe-agree's side of it
 /// ([`crate::Agreement::stating`]).
@@ -515,8 +763,24 @@ pub trait Stating {
     fn settle_parts(&mut self, ranges: &dyn Ranges) -> Option<Frame>;
     /// The newest frame at which all parts are known to fit.
     fn settled(&self) -> Option<Frame>;
+    /// The newest frame that fits, if it doesn't settle only because this member has said that nothing does ([`Ends::holds`]).
+    fn could_settle(&self) -> Option<Frame> {
+        None
+    }
     /// Nothing from `from` on is settled any more: somebody came back, and what they did changes it.
     fn reopen_from(&mut self, from: Frame);
+    /// Since the last call: frames that had settled, had to settle again, and are stated anew, each with what is otherwise. For the log.
+    fn take_said_anew(&mut self) -> Vec<(Frame, String)> {
+        Vec::new()
+    }
+    /// Since the last call: frames that settled though what somebody who had left said last doesn't fit, each with who that is. For the log.
+    fn take_passed_over(&mut self) -> Vec<(Frame, Vec<MemberKey>)> {
+        Vec::new()
+    }
+    /// Since the last call, for the log.
+    fn take_kept_aside(&mut self) -> Vec<KeptAside> {
+        Vec::new()
+    }
     /// Up to where all actions are here, but for those of whoever the others go on without: whoever is silent would else hold up
     /// everything that waits for it, for as long as they are away.
     fn complete(&self) -> Option<Frame>;
@@ -529,6 +793,47 @@ pub trait Stating {
     }
     /// Whom settling waits for at frames below `before`, each with a word for what. For the log and the player's display.
     fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)>;
+    /// How far the others could settle if they didn't wait for this member: the newest frame after what has settled at which all others who count have stated the same, and miss nothing. `None` if they
+    /// couldn't at all, or while something else is waited for as well, as when a return is on its way. If that is long ago, the others have trouble of their own. Nor while this member's fit
+    /// as well by now, and only haven't for long enough: then nobody is waited for.
+    fn waits_for_me_alone(&self, ranges: &dyn Ranges) -> Option<Frame> {
+        let _ = ranges;
+        None
+    }
+    /// The newest frame at which all others who count have stated the same and miss nothing, whether this member counts there or not: each of them has in what all of them did. `None` as for
+    /// [`Self::waits_for_me_alone`].
+    fn others_fit(&self, ranges: &dyn Ranges) -> Option<Frame> {
+        let _ = ranges;
+        None
+    }
+
+    /// Whose actions count as here only up to more than `back` frames ago, of those who are heard. For the log.
+    fn late_actions(&self, back: u64) -> Vec<LateActions> {
+        let _ = back;
+        Vec::new()
+    }
+    /// What this member only guesses and nobody has for real, though all have answered: at which frame, and who misses nothing there.
+    fn not_known(&self) -> Vec<(Frame, ObjectId, Vec<MemberKey>)> {
+        Vec::new()
+    }
+    /// What this member only guesses, and nobody else has or will have any version of ([`Self::newest_copies`]), or where it is this member's that counts: the newest frame at which all have
+    /// said so, the thing, and the frame before which it has to say it. `now`: the frame at which it would end, which says what all go by. `round`: how many steps lie between two of those
+    /// ([`crate::common_interval`]).
+    /// `body_of`: of a player's own body theirs counts.
+    fn is_ours_to_say(&self, now: Frame, round: u64, body_of: BodyOf<'_>) -> Vec<(Frame, ObjectId, Frame)> {
+        let _ = (now, round, body_of);
+        Vec::new()
+    }
+    /// What somebody guesses, others have a version of too, as a guess or an old copy, and nobody has for real, where this member's version is the one that was last known to be right latest.
+    fn newest_copies(&self, now: Frame, round: u64, body_of: BodyOf<'_>) -> Vec<NewestCopy> {
+        let _ = (now, round, body_of);
+        Vec::new()
+    }
+    /// Why [`Self::is_ours_to_say`] and [`Self::newest_copies`] don't end what this member guesses. `None` if it guesses nothing. For the log: it costs as much as those two.
+    fn undecided(&self, now: Frame, round: u64, body_of: BodyOf<'_>) -> Option<Undecided> {
+        let _ = (now, round, body_of);
+        None
+    }
     /// Up to where everything `who` did and computed is known, as far as anybody here can know it.
     fn known_until(&self, who: &MemberKey, ranges: &dyn Ranges) -> Frame;
     /// Whether to settle without those who are silent. Only where the world says what they may have changed.
@@ -538,6 +843,15 @@ pub trait Stating {
     /// From which frame on what is told between it and this member counts for each of the others, by their newest statement
     /// ([`With::since`]).
     fn named_since(&self) -> Vec<(MemberKey, Frame)>;
+    /// With whom this member doesn't agree now on what the two told each other, by what is stated of the last `back` frames.
+    fn told_unlike(&self, back: u64) -> Vec<ToldUnlike> {
+        let _ = back;
+        Vec::new()
+    }
+    /// Up to where each of the others had settled when it signed its newest statement ([`Stated::settled`]).
+    fn settled_by(&self) -> Vec<(MemberKey, Frame)> {
+        Vec::new()
+    }
     /// The number of this member's newest statement, 0 for none: with it, somebody whose machine is too slow says where their part
     /// ends.
     fn last_number(&self) -> u64;
@@ -545,6 +859,19 @@ pub trait Stating {
     fn newest_of(&self, who: &MemberKey) -> Option<Frame> {
         let _ = who;
         None
+    }
+    /// Who says in their newest statement that what somebody did apart from them isn't in their world yet ([`With::not_in_yet`]), each with of whom. Only of members who are heard.
+    fn lack_a_part(&self) -> Vec<(MemberKey, MemberKey)> {
+        Vec::new()
+    }
+    /// The newest action of `who`'s that this member has with all before it in its chain, and that has an effect here: its frame, its place there and its id.
+    fn last_act_of(&self, who: &MemberKey) -> Option<(Frame, u64, EntryRef)> {
+        let _ = who;
+        None
+    }
+    /// How many statements of each of the others weren't kept, since together they named too many places. For the log.
+    fn not_kept(&self) -> Vec<(MemberKey, u64)> {
+        Vec::new()
     }
     /// Where those who are gone don't count, as this member's world has it.
     fn set_ends(&mut self, ends: Ends);
@@ -557,8 +884,20 @@ pub trait Stating {
     /// What this member has to say of the ends it is asked about, in an entry each: of whom, the frame at which the end began,
     /// and what. Nothing of those where the world has that already.
     fn gone_to_say(&self, asked: &[Asked], ranges: &dyn Ranges) -> Vec<(MemberKey, Frame, Parted)>;
-    /// The pairs of members who differ at `frame` though nothing is left to wait for there: one of the two computes wrongly.
-    fn apart(&self, frame: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, MemberKey)>;
+    /// The pairs of members who differ though nothing else is left between them, each by the newest frame up to `upto` that both have stated: one of
+    /// the two computes wrongly. With them whoever was apart from this member and has the same actions by now.
+    fn apart(&self, upto: Frame) -> Vec<(MemberKey, MemberKey)>;
+    /// The newest frame up to `upto` that both this member and `other` have stated, and not taken back since: that by which [`Self::apart`] compares the two.
+    fn compared(&self, other: &MemberKey, upto: Frame) -> Option<Frame> {
+        let _ = other;
+        Some(upto)
+    }
+    /// Those who were apart from this member, aren't one with it again, and count the same actions as it does by the newest frame up to `upto` that both have stated since: they and this member have put the two
+    /// worlds together. What one of them lacks since, the other one may have, and nobody else.
+    fn put_together(&self, upto: Frame) -> Vec<MemberKey> {
+        let _ = upto;
+        Vec::new()
+    }
 }
 
 /// A running hash over what happens frame by frame: `next = H(last ‖ frame ‖ what)`. A frame at which nothing happens leaves
@@ -578,10 +917,26 @@ pub struct Asked {
     /// The number of the last statement that counts, if they named one themselves: they are still here, and only their old part
     /// ends. Their actions go on, so none of those is the last.
     pub until: Option<u64>,
+    /// Their own word that they give up, if it is that. Whoever has all that they did up to it names it as the last action.
+    pub by: Option<EntryRef>,
     /// What it has said of it.
     pub said: Option<Parted>,
     /// What the others who have to say something have named as their last statement, each by its number.
     pub named: Vec<(MemberKey, u64)>,
+    /// All others have said it already, and heard nothing of this member then: only what it has of their places is to be said ([`Words`]).
+    pub late: bool,
+}
+
+/// Somebody whose actions this member has waited for ([`Stating::late_actions`]), in words for the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateActions {
+    pub who: MemberKey,
+    /// Up to where they count as here.
+    pub upto: Frame,
+    /// What is missing.
+    pub missing: String,
+    /// What came and waits, what each of the chains concerned has, and what the count goes by.
+    pub rest: String,
 }
 
 /// What a present member says of one who is gone, once it has all statements and actions of theirs that anybody has.
@@ -603,6 +958,51 @@ pub struct Parted {
     pub reckons_with: BTreeMap<MemberKey, Frame>,
     /// Those it doesn't hear, and nobody it hears does: the end doesn't wait for whoever all others name.
     pub silent: BTreeSet<MemberKey>,
+    /// What it has of the places where nobody else was ([`Word`]).
+    pub word: Words,
+}
+
+/// (Every player holds the whole domain) How new what one member has of the places of somebody who is gone is. Nobody can ever say more of those than what somebody
+/// has: the newest of it counts for all, and what was done there after that never happened ([`Ends::word`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Word {
+    /// All that had changed in their places up to this frame is in.
+    pub all: Frame,
+    /// The places that it has as of a later frame than that, in order: it was there with them, or had asked for that one.
+    pub places: Vec<(CellKey, Frame)>,
+    /// Since when it has held the domain. What changed before that it only has as it was given, and names to nobody.
+    pub from: Frame,
+}
+
+/// What a member says of that with somebody's end.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Words {
+    /// Of the places of the one whose end it is.
+    pub of: Word,
+    /// The same of everybody who had been taken out before, each with the frame at which that end began, in order. The newest that anybody had of theirs may have been with
+    /// the one who is gone now, and what others were given of it by then is known to nobody else (@chunks-reviewer).
+    pub older: Vec<(MemberKey, Frame, Word)>,
+}
+
+impl Word {
+    pub fn new(all: Frame, places: impl IntoIterator<Item = (CellKey, Frame)>) -> Word {
+        let mut newest: BTreeMap<CellKey, Frame> = BTreeMap::new();
+        for (c, f) in places.into_iter().filter(|(_, f)| *f > all) {
+            let had = newest.entry(c).or_default();
+            *had = (*had).max(f);
+        }
+        Word { all, places: newest.into_iter().collect(), from: Frame(0) }
+    }
+
+    /// Up to which frame what lay in `cell` is known.
+    pub fn of(&self, cell: &CellKey) -> Frame {
+        self.places.binary_search_by_key(cell, |(c, _)| *c).map_or(self.all, |i| self.places[i].1.max(self.all))
+    }
+
+    /// Whether nothing of `other` is newer than this: whoever said this has all that counts but for the places that are named there.
+    pub fn has_all_of(&self, other: &Word) -> bool {
+        self.all >= other.all
+    }
 }
 
 /// (Step 4) Somebody nobody here hears from. They are a member and may come back; meanwhile the others settle without them,
@@ -696,6 +1096,10 @@ impl SettledParts {
     }
 }
 
+/// How many seconds the world keeps an end at least, once it is known. After that it may name none any more of somebody who left. So whoever left and has none counts up to this long after it, and from then on
+/// they don't.
+pub const ENDS_KEPT: u64 = 600;
+
 /// Frames in which time doesn't run because of somebody: they are gone, or their machine was too slow and jumped ahead
 /// (10-agreeing.md 3.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -723,8 +1127,34 @@ pub struct Ending {
     pub again: Option<Frame>,
     /// What everybody has said who has to say something of it. None while one of them hasn't, or not the same of what there is.
     pub said: Vec<Parted>,
-    /// The highest frame that anybody who spoke had settled, whether or not the rest of their word counts.
+    /// How much each of those who are still there has of their places, and as of when that was said: anew with the end of somebody else ([`Words::older`]).
+    pub words: Vec<(MemberKey, Word)>,
+    pub words_at: Frame,
+    /// Whether they were taken out, by a leave, a crash or an admin. Whoever only let go of their own part is still here, and has the newest of their places themselves.
+    pub gone: bool,
+    /// The highest frame that anybody who spoke had settled, whether or not the rest of their word counts. Of somebody who was never anywhere ([`Self::was_nowhere`]) it is [`Self::begun`].
     pub settled: Frame,
+    /// The entry that took them out, if one did, or their own word that they give up.
+    pub by: Option<EntryRef>,
+}
+
+impl Ending {
+    /// Whether they were gone before they had ever said where they are, as whoever quits while the world still loads for them. No time ran because of them, so nobody has anything to say of it: the world itself
+    /// names the end, at their very leaving.
+    fn was_nowhere(&self) -> bool {
+        self.gone && self.said.is_empty() && self.settled >= self.begun
+    }
+
+    /// Whether they left by themselves, and everybody who spoke has all that they ever did: each names that very leaving as the last action. Not one of the same frame: whoever is thrown out may have
+    /// done something in that frame too.
+    fn is_in_order(&self) -> bool {
+        self.gone && self.is_whole()
+    }
+
+    /// Whether everybody who spoke has all that they did up to where it began: each names what began it as the last action, their own leaving or their own word that their part ends.
+    fn is_whole(&self) -> bool {
+        self.by.is_some_and(|by| self.said.iter().all(|s| s.act.2 == by))
+    }
 }
 
 /// Everybody's gaps, in order. They follow from what the present members say of them alone, so they are the same for
@@ -735,6 +1165,38 @@ pub struct Ends {
     /// The first frame at which somebody was taken out of whom those who have to haven't said yet how far theirs goes. They may be a
     /// member again by now.
     open: Option<Frame>,
+    /// By whose gap it is and when that began.
+    words: std::sync::Arc<BTreeMap<(MemberKey, Frame), Known>>,
+    /// The frames from which all began anew, since nothing settled any more, in order. The newest may be still to come.
+    anew: Vec<Frame>,
+    /// Those whose settling waits, each with the frame from which on it counts; `None`: from the next at which all begin anew.
+    holds: BTreeMap<MemberKey, Option<Frame>>,
+    /// Whose gap ends nothing, and when it began: they left in order, and all have what they did. Up to then their time ran for everybody, and their own leaving ended it.
+    in_order: BTreeSet<(MemberKey, Frame)>,
+}
+
+/// The newest that anybody has of the places of somebody who is gone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Known {
+    word: Word,
+    /// Who has all of it, but for the places that it names one by one, and since when each has named what changed.
+    by: Vec<(MemberKey, Frame)>,
+    /// [`Ending::words_at`].
+    at: Frame,
+}
+
+impl Known {
+    fn of(e: &Ending) -> Known {
+        let all = e.words.iter().map(|(_, w)| w.all).max().unwrap_or_default();
+        let mut places: BTreeMap<CellKey, Frame> = BTreeMap::new();
+        for (c, f) in e.words.iter().flat_map(|(_, w)| &w.places).filter(|(_, f)| *f > all) {
+            let had = places.entry(*c).or_default();
+            *had = (*had).max(*f);
+        }
+        let word = Word { all, places: places.into_iter().collect(), from: Frame(0) };
+        let by = e.words.iter().filter(|(_, w)| w.has_all_of(&word)).map(|(m, w)| (*m, w.from)).collect();
+        Known { word, by, at: e.words_at }
+    }
 }
 
 impl Ends {
@@ -746,10 +1208,18 @@ impl Ends {
     ///   them too, unless all who spoke of them reckoned with it (@chunks-reviewer). That too never below what anybody has settled: they
     ///   settled it with this one's statements, and nothing settles past an end that isn't known. Or one word that reckons with
     ///   nobody would throw all of them back to an end from long before.
+    /// - Whoever left in order ([`Ending::is_in_order`]) was there until then, however long nothing has settled: everybody has all of their actions, and has stepped with them. What else they told somebody, or computed
+    ///   otherwise, nobody can put right by an earlier end either. With that, all stepped a minute or two again at the same moment, and what a visitor had done was undone (case 45, @chunks-reviewer).
+    /// - The same for whoever gives up, as the others wait for them alone, if everybody has all that they did up to that word of theirs (`l46-1123d`, @engine-architect): what they computed goes with their old world, and
+    ///   they take over the others'. Not for whoever is too slow (`Input::Parts`). But they are still here, and nothing else ends their time, so it isn't in order: all step again from there on, some seconds.
+    /// - Whoever was never anywhere ([`Ending::was_nowhere`]) goes as far as their leaving, in order: nothing is stepped again, it lowers nobody else's end, and no place was theirs last.
     pub fn of_all(endings: impl IntoIterator<Item = Ending>) -> Ends {
-        let all: Vec<Ending> = endings.into_iter().filter(|e| !e.said.is_empty()).collect();
+        let all: Vec<Ending> = endings.into_iter().filter(|e| !e.said.is_empty() || e.was_nowhere()).collect();
         let settled = |e: &Ending| e.said.iter().map(|s| s.settled).fold(e.settled, Frame::max);
-        let first = |e: &Ending| e.said.iter().map(|s| s.fits).min().expect("something was said").max(settled(e));
+        let first = |e: &Ending| {
+            let fits = e.said.iter().map(|s| s.fits).min().unwrap_or(e.settled);
+            if e.is_whole() { e.begun } else { fits }.max(settled(e))
+        };
         let mut last: Vec<Frame> = all.iter().map(first).collect();
         let reckoned = |e: &Ending, with: &Ending| {
             e.said.iter().all(|s| s.reckons_with.get(&with.who).is_some_and(|begun| *begun >= with.begun))
@@ -757,7 +1227,8 @@ impl Ends {
         // Whoever is lowered may lower others: at most as many rounds as there are gaps.
         loop {
             let lowest = |e: &Ending| {
-                let others = all.iter().zip(&last).filter(|(o, _)| o.who != e.who && !reckoned(e, o));
+                let counts = |o: &Ending| o.who != e.who && !o.was_nowhere() && !reckoned(e, o);
+                let others = all.iter().zip(&last).filter(|(o, _)| counts(o));
                 others.map(|(_, at)| *at).min()
             };
             let next: Vec<Frame> = all
@@ -770,12 +1241,80 @@ impl Ends {
             }
             last = next;
         }
-        all.iter().zip(last).map(|(e, last)| (e.who, Gap { begun: e.begun, last, again: e.again })).collect()
+        let words = all.iter().filter(|e| e.gone && !e.was_nowhere()).map(|e| ((e.who, e.begun), Known::of(e)));
+        let words = std::sync::Arc::new(words.collect());
+        // Not if somebody else's end lowered it.
+        let in_order = all.iter().zip(&last).filter(|(e, last)| e.is_in_order() && **last >= e.begun);
+        let in_order = in_order.map(|(e, _)| (e.who, e.begun)).collect();
+        let of: Ends =
+            all.iter().zip(last).map(|(e, last)| (e.who, Gap { begun: e.begun, last, again: e.again })).collect();
+        Ends { words, in_order, ..of }
+    }
+
+    /// The newest that anybody had of `who`'s places as their gap `begun` then.
+    pub fn word(&self, who: &MemberKey, begun: Frame) -> Option<&Word> {
+        self.words.get(&(*who, begun)).map(|k| &k.word)
+    }
+
+    /// As of when that was said. It is another once somebody else is gone who had the newest: from then on the newest that anybody has left counts.
+    pub fn word_said_at(&self, who: &MemberKey, begun: Frame) -> Option<Frame> {
+        self.words.get(&(*who, begun)).map(|k| k.at)
+    }
+
+    /// Of how many ends that is known.
+    pub fn words(&self) -> usize {
+        self.words.len()
+    }
+
+    /// Whether `by` had all of that but for the places named in it, and has named to whoever asked what changed there since `since`: whoever had `who`'s word up to then and has
+    /// `by`'s now lacks nothing but those. Not of somebody who came only later (@design-reviewer): they don't know what others lack.
+    pub fn has_word(&self, by: &MemberKey, who: &MemberKey, (begun, since): (Frame, Frame)) -> bool {
+        self.words.get(&(*who, begun)).is_some_and(|k| k.by.iter().any(|(m, from)| m == by && *from <= since))
+    }
+
+    /// From which frame on what `who` did in `cell` counts for somebody who has that right as of `since`: from after their last gap of which nobody knows more.
+    /// `None` if none is.
+    pub fn over(&self, who: &MemberKey, cell: &CellKey, since: Frame) -> Option<Frame> {
+        let known = |g: &&Gap| self.word(who, g.begun).is_some_and(|w| w.of(cell) <= since);
+        self.of(who).iter().filter(known).map(|g| g.last.next()).max()
+    }
+
+    /// Whether what is in `cell` as of `row` is newer than all that anybody else can say of it: whoever was the last one there is gone, and had said nothing since. So
+    /// it stays, whoever says that it isn't there.
+    pub fn is_last_of(&self, cell: &CellKey, row: Frame) -> bool {
+        self.iter().any(|(m, g)| row <= g.last && self.word(&m, g.begun).is_some_and(|w| w.of(cell) < row))
     }
 
     /// These, with the first frame at which an end began that isn't known yet ([`Self::open_from`]).
     pub fn with_open(self, from: Option<Frame>) -> Ends {
         Ends { open: from, ..self }
+    }
+
+    /// These, with the frames from which all began anew, and whose settling waits ([`Self::anew`], [`Self::holds`]).
+    pub fn with_anew(self, anew: Vec<Frame>, holds: BTreeMap<MemberKey, Option<Frame>>) -> Ends {
+        Ends { anew, holds, ..self }
+    }
+
+    /// These, with the frames from which all began anew and whose settling waits as `other` has it.
+    pub fn begun_as(self, other: &Ends) -> Ends {
+        self.with_anew(other.anew.clone(), other.holds.clone())
+    }
+
+    /// These, with whose gap ends nothing as either of these two has it, of those that go as far as when it began ([`Self::of_all`]).
+    pub fn in_order_as(mut self, a: &Ends, b: &Ends) -> Ends {
+        let is = |(who, begun): &&(MemberKey, Frame)| self.end(who, *begun).is_some_and(|last| last >= *begun);
+        self.in_order = a.in_order.union(&b.in_order).filter(is).copied().collect();
+        self
+    }
+
+    /// The newest frame from which all begin anew: none before it is stated or compared, and nothing from before it waited for. It may be still to come.
+    pub fn anew(&self) -> Option<Frame> {
+        self.anew.last().copied()
+    }
+
+    /// Whether `who`'s settling waits, since they said that nothing settles: until the frame from which on it counts, or without one until all begin anew.
+    pub fn holds(&self, who: &MemberKey) -> Option<Option<Frame>> {
+        self.holds.get(who).copied()
     }
 
     /// Nothing from this frame on settles: how far the part of somebody who was taken out then goes isn't known. Whether they are
@@ -785,15 +1324,25 @@ impl Ends {
     }
 
     /// The frame from which on what `a` and `b` tell each other counts at `frame`, where both do: since the last time one of them
-    /// came back. The running hashes over it begin anew there.
+    /// came back, or all began anew. The running hashes over it begin anew there.
     pub fn since(&self, a: &MemberKey, b: &MemberKey, frame: Frame) -> Frame {
         let again = self.of(a).iter().chain(self.of(b)).filter_map(|g| g.again);
-        again.filter(|f| *f <= frame).max().unwrap_or(Frame(0))
+        again.chain(self.anew.iter().copied()).filter(|f| *f <= frame).max().unwrap_or(Frame(0))
     }
 
     /// Whether `who` counts at `frame`, as far as this goes.
     pub fn counts(&self, who: &MemberKey, frame: Frame) -> bool {
         !self.of(who).iter().any(|g| g.holds(frame))
+    }
+
+    /// These, with these gaps as well.
+    pub fn and(mut self, gaps: impl IntoIterator<Item = (MemberKey, Gap)>) -> Ends {
+        for (who, gap) in gaps {
+            let of = self.of.entry(who).or_default();
+            of.push(gap);
+            of.sort_unstable();
+        }
+        self
     }
 
     /// `who`'s gaps.
@@ -815,9 +1364,9 @@ impl Ends {
         self.of.iter().flat_map(|(m, gaps)| gaps.iter().map(|g| (*m, *g)))
     }
 
-    /// Those whose time ends with `frame`.
+    /// Those whose time ends with `frame`, and not by their own leaving.
     pub fn at(&self, frame: Frame) -> impl Iterator<Item = MemberKey> + '_ {
-        self.iter().filter(move |(_, g)| g.last == frame).map(|(m, _)| m)
+        self.iter().filter(move |(m, g)| g.last == frame && !self.in_order.contains(&(*m, g.begun))).map(|(m, _)| m)
     }
 
     /// Those whose time is over in `frame`, whatever they signed for it: their gap has its beginning yet to come. They may have
@@ -829,15 +1378,34 @@ impl Ends {
     /// The lowest frame at which `now` differs from these in whose time runs: from there on the world is another. Only for how
     /// it ends: that somebody goes on again is an entry, which counts at its own frame.
     pub fn changed_from(&self, now: &Ends) -> Option<Frame> {
+        self.changed_since(now, Frame(0))
+    }
+
+    /// The same without the differences that were over before `from`: no frame of theirs is stepped again. It goes by the time that runs otherwise and not by the gaps: of two that overlap one
+    /// may have been over long before, and it still says from where on the other one makes a difference (@chunks-reviewer).
+    pub fn changed_since(&self, now: &Ends, from: Frame) -> Option<Frame> {
         // Whatever somebody names: there is a last frame.
         let next = |f: Frame| Frame(f.0.saturating_add(1));
         // Both have the same of it, or a return would step what it changed twice.
         let agains: BTreeMap<(MemberKey, Frame), Frame> =
             self.iter().chain(now.iter()).filter_map(|(m, g)| Some(((m, g.begun), g.again?))).collect();
         let until = |who: MemberKey, g: Gap| agains.get(&(who, g.begun)).copied().unwrap_or(g.begun).max(next(g.last));
-        let over = |e: &Ends, who: MemberKey, f: Frame| e.of(&who).iter().any(|g| g.last <= f && f < until(who, *g));
-        let bounds = self.iter().chain(now.iter()).flat_map(|(m, g)| [(m, g.last), (m, until(m, g))]);
-        bounds.filter(|&(m, f)| over(self, m, f) != over(now, m, f)).map(|(_, f)| next(f)).min()
+        let over = |e: &Ends, who: MemberKey, f: Frame| {
+            let ends = |g: &&Gap| !e.in_order.contains(&(who, g.begun));
+            e.of(&who).iter().filter(ends).any(|g| g.last <= f && f < until(who, *g))
+        };
+        // Between two of these nothing changes.
+        let mut bounds: BTreeMap<MemberKey, BTreeSet<Frame>> = BTreeMap::new();
+        for (m, g) in self.iter().chain(now.iter()) {
+            bounds.entry(m).or_default().extend([g.last, until(m, g)]);
+        }
+        let first = |(m, all): (&MemberKey, &BTreeSet<Frame>)| {
+            let differs = |f: &Frame| over(self, *m, *f) != over(now, *m, *f);
+            // One with no end goes on.
+            let counts = |f: &Frame| all.range(*f..).find(|e| !differs(e)).is_none_or(|e| *e >= from);
+            all.iter().find(|f| differs(f) && counts(f)).map(|f| next(*f))
+        };
+        bounds.iter().filter_map(first).min()
     }
 }
 
@@ -846,7 +1414,7 @@ impl FromIterator<(MemberKey, Gap)> for Ends {
         let mut of: BTreeMap<MemberKey, Vec<Gap>> = BTreeMap::new();
         gaps.into_iter().for_each(|(m, g)| of.entry(m).or_default().push(g));
         of.values_mut().for_each(|g| g.sort_unstable());
-        Ends { of, open: None }
+        Ends { of, ..Ends::default() }
     }
 }
 
@@ -915,9 +1483,20 @@ mod tests {
             act: Default::default(),
             reckons_with: with.iter().copied().collect(),
             silent: [].into(),
+            word: Words::default(),
         };
         let (o, e) = (k(1), k(2));
-        let ending = |who, begun, said| Ending { who, begun: Frame(begun), again: None, said, settled: Frame(0) };
+        let ending = |who, begun, said| Ending {
+            who,
+            begun: Frame(begun),
+            again: None,
+            said,
+            settled: Frame(0),
+            words: vec![],
+            words_at: Frame(0),
+            gone: true,
+            by: None,
+        };
         let gone = ending(o, 1_010, vec![says(1_000, 990, &[]); 3]);
         let honest = says(19_050, 19_000, &[(o, Frame(1_010))]);
         let mut now = ending(e, 19_100, vec![honest.clone(), says(19_050, 19_000, &[]), honest.clone()]);
@@ -929,6 +1508,85 @@ mod tests {
         assert_eq!(end(&now), Some(Frame(18_000)));
         now.said[1] = honest;
         assert_eq!(end(&now), Some(Frame(19_050)), "all reckon with it");
+    }
+
+    /// (`l46-1123d`) Somebody lets go of their part at 9,000, and what they stated fitted last at 1,000. All who speak name that very word of theirs as the last action: so they had part in it until then. They are still here, so
+    /// that ends their time, and whoever finds it out later steps again from there on, not from 1,000. If one lacks something they did, it ends at 1,000 as ever. Red with only a leaving looked at, and if it counts as in
+    /// order: then nothing would end their time.
+    #[test]
+    fn whoever_lets_go_of_their_part_had_it_until_then() {
+        let id = |n| EntryRef(Hash([n; 32]));
+        let begun = Frame(9_000);
+        let says = |last: u8| Parted {
+            fits: Frame(1_000),
+            settled: Frame(900),
+            last: 7,
+            act: (begun, 50, id(last)),
+            reckons_with: BTreeMap::new(),
+            silent: [].into(),
+            word: Words::default(),
+        };
+        let let_go = |last: [u8; 2]| {
+            let said = last.map(says).to_vec();
+            Ends::of_all([Ending { begun, by: Some(id(1)), gone: false, said, ..ending(1, &[says(9)]) }])
+        };
+        let ends = let_go([1, 1]);
+        assert_eq!(ends.end(&k(1), begun), Some(begun));
+        assert_eq!([begun, begun.next()].map(|f| ends.counts(&k(1), f)), [true, false]);
+        assert_eq!((ends.at(begun).collect::<Vec<_>>(), ends.within(begun).count()), (vec![k(1)], 0));
+        assert_eq!(Ends::default().changed_from(&ends), Some(begun.next()));
+        for last in [[1, 2], [2, 2]] {
+            assert_eq!(let_go(last).end(&k(1), begun), Some(Frame(1_000)), "{last:?}");
+        }
+    }
+
+    /// (Case 45) Somebody leaves at 9,000, and what they stated fitted last at 1,000. All who speak name that very leaving as the last action: so they were there until then, and nothing is stepped again because of it. Not
+    /// if one names another action, also of the same frame, as of somebody who is thrown out; or if somebody else's end, that not everybody reckons with, is lower. Red with their end
+    /// where the statements fitted, and with the frame of the last action looked at instead of the entry.
+    #[test]
+    fn whoever_leaves_in_order_was_there_until_they_left() {
+        let id = |n| EntryRef(Hash([n; 32]));
+        let begun = Frame(9_000);
+        let says = |last: EntryRef| Parted {
+            fits: Frame(1_000),
+            settled: Frame(900),
+            last: 7,
+            act: (begun, 50, last),
+            reckons_with: BTreeMap::new(),
+            silent: [].into(),
+            word: Words::default(),
+        };
+        let left = |last: [u8; 2]| Ending {
+            begun,
+            by: Some(id(1)),
+            said: last.map(|n| says(id(n))).to_vec(),
+            ..ending(1, &[says(id(9))])
+        };
+        let end = |of: Vec<Ending>| Ends::of_all(of).end(&k(1), begun);
+        let ends = Ends::of_all([left([1, 1])]);
+        assert_eq!(ends.end(&k(1), begun), Some(begun));
+        assert_eq!([begun, begun.next()].map(|f| ends.counts(&k(1), f)), [true, false]);
+        // It ends nothing by itself, whether they are back or not, and whoever finds it out later has nothing to step again.
+        assert_eq!(ends.at(begun).count() + ends.within(Frame(begun.0 - 1)).count(), 0);
+        let back = Ends::of_all([Ending { again: Some(Frame(9_500)), ..left([1, 1]) }]);
+        let none = Ends::default();
+        for ends in [&ends, &back] {
+            assert_eq!([none.changed_from(ends), ends.changed_from(&none)], [None; 2]);
+            // Also with the gaps alone, as whoever steps them keeps them.
+            let gaps: Ends = ends.iter().collect();
+            assert_eq!(&gaps.clone().in_order_as(ends, &none), &Ends { words: Default::default(), ..ends.clone() });
+            assert_eq!(gaps.in_order_as(&none, ends).at(begun).count(), 0);
+        }
+        // As before: one lacks something, or they were thrown out and had done something in that frame.
+        assert_eq!([[1, 2], [2, 2]].map(|last| end(vec![left(last)])), [Some(Frame(1_000)); 2]);
+        assert_eq!(end(vec![Ending { by: None, ..left([1, 1]) }]), Some(Frame(1_000)));
+        // Never below what anybody has settled.
+        assert_eq!(end(vec![Ending { settled: Frame(9_600), ..left([1, 1]) }]), Some(Frame(9_600)));
+        // Another one's end that not everybody reckons with is lower. Then it's no longer in order, and is stepped again.
+        let other = Ending { begun: Frame(9_010), ..ending(2, &[says(id(2))]) };
+        let lowered = Ends::of_all([left([1, 1]), other]);
+        assert_eq!(lowered.end(&k(1), begun), Some(Frame(1_000)));
+        assert_eq!((lowered.at(Frame(1_000)).count(), ends.changed_from(&lowered)), (2, Some(Frame(1_001))));
     }
 
     /// Nobody's gap begins after another's that not everybody who spoke of them reckoned with, however many were lowered before
@@ -952,9 +1610,27 @@ mod tests {
                 let said = (0..=next(3)).map(|_| {
                     let before = endings.iter().filter(|_| next(4) > 0).map(|e| (e.who, e.begun)).collect();
                     let (fits, settled) = (Frame(next(20)), Frame(next(8)));
-                    Parted { fits, settled, last: 0, act: Default::default(), reckons_with: before, silent: [].into() }
+                    Parted {
+                        fits,
+                        settled,
+                        last: 0,
+                        act: Default::default(),
+                        reckons_with: before,
+                        silent: [].into(),
+                        word: Words::default(),
+                    }
                 });
-                endings.push(Ending { who, begun, again: None, said: said.collect(), settled: Frame(next(8)) });
+                endings.push(Ending {
+                    who,
+                    begun,
+                    again: None,
+                    said: said.collect(),
+                    settled: Frame(next(8)),
+                    words: vec![],
+                    words_at: Frame(0),
+                    gone: true,
+                    by: None,
+                });
             }
             let settled = |e: &Ending| e.said.iter().map(|s| s.settled).max().max(Some(e.settled));
             let own = |e: &Ending| e.said.iter().map(|s| s.fits).min().max(settled(e));
@@ -977,7 +1653,17 @@ mod tests {
             assert_eq!(Ends::of_all(endings), ends, "in any order");
         }
         assert!(lowered > 500, "{lowered}");
-        let nothing = Ending { who: k(1), begun: Frame(4), again: None, said: Vec::new(), settled: Frame(0) };
+        let nothing = Ending {
+            who: k(1),
+            begun: Frame(4),
+            again: None,
+            said: Vec::new(),
+            settled: Frame(0),
+            words: vec![],
+            words_at: Frame(0),
+            gone: true,
+            by: None,
+        };
         assert_eq!(Ends::of_all([nothing]), Ends::default(), "nothing said");
     }
 
@@ -989,6 +1675,9 @@ mod tests {
         things: BTreeMap<ObjectId, (i128, u8)>,
         lacks: Vec<i128>,
         open: BTreeSet<ObjectId>,
+        leaning: BTreeSet<ObjectId>,
+        copies: BTreeMap<ObjectId, Frame>,
+        guesses: Vec<(ObjectId, Option<Frame>)>,
     }
 
     fn at(x: i128) -> CellKey {
@@ -1009,8 +1698,17 @@ mod tests {
         fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
             self.open.iter().map(|x| (*x, self.things.get(x).map(|t| at(t.0)))).collect()
         }
-        fn knows(&self, x: ObjectId) -> bool {
-            self.things.contains_key(&x) && !self.open.contains(&x)
+        fn leaning(&self) -> Vec<ObjectId> {
+            self.leaning.iter().copied().collect()
+        }
+        fn copy_of(&self, _: &MemberKey, x: ObjectId) -> Option<Frame> {
+            self.copies.get(&x).copied()
+        }
+        fn guesses(&self) -> Vec<(ObjectId, Option<Frame>)> {
+            self.guesses.clone()
+        }
+        fn knows(&self, _: &MemberKey, x: ObjectId) -> bool {
+            self.things.contains_key(&x) && !self.open.contains(&x) && !self.copies.contains_key(&x)
         }
         fn cells(&self, a: &MemberKey, b: &MemberKey, left: &[Lack]) -> Vec<SharedCell> {
             let all = self.things.values().filter(|(x, _)| self.shares(a, b, &at(*x), left));
@@ -1060,6 +1758,83 @@ mod tests {
             state(l, &k(who), (Frame(18), Hash([3; 32])), &[k(2), k(1)], heard, heap)
         };
         (line, by)
+    }
+
+    /// (Piece 4g) What is a guess in a place that the member misses for it isn't named by itself, but for what only went by a copy: nobody may have that for real, and then
+    /// somebody has to say how it is. At most as many as a statement takes, and no more is said to be guessed for it. Red with only the place named: then nothing settles.
+    #[test]
+    fn what_leans_in_a_place_of_ones_own_is_named_too() {
+        let (mut line, by) = two();
+        let id = ObjectId::from_u128;
+        let none = Heap(Some(Vec::new()));
+        let says = |l: &Line| {
+            let s = by(l, 1, &Heard::default(), &none).expect("ready");
+            assert!(s.is_well_formed(&k(1)));
+            (s.open, s.more, s.lacks)
+        };
+        (line.open, line.lacks) = ([id(1), id(2), id(3)].into(), vec![1, 2]);
+        assert_eq!(says(&line), (vec![id(3)], false, vec![missing(1), missing(2)]));
+        line.leaning = [id(1), id(3)].into();
+        assert_eq!(says(&line), (vec![id(1), id(3)], false, vec![missing(1), missing(2)]));
+        // A great many of them, all in one place.
+        let many = (100..100 + 2 * MAX_THINGS as u128).map(id);
+        many.clone().for_each(|x| _ = line.things.insert(x, (1, 1)));
+        line.open.extend(many.clone());
+        line.leaning.extend(many);
+        let (open, more, _) = says(&line);
+        assert!(open.len() == MAX_THINGS && open.contains(&id(3)) && !more, "{more}");
+    }
+
+    /// (@chunks-reviewer) Somebody else guesses a thing that this member has only as an old copy, though they are there. They don't vouch for it, and they name it: else they would be taken for one who has
+    /// all there is and doesn't know of it, and the other one would let go of it. They go on for a round after that one has it for real, so that they are told. Of what nobody asks about they
+    /// say nothing. Red with it only not vouched for, and with it named only while the other one guesses it.
+    #[test]
+    fn what_is_asked_about_and_only_a_copy_is_named() {
+        let (mut line, by) = two();
+        let id = ObjectId::from_u128;
+        let none = Heap(Some(Vec::new()));
+        line.copies = [(id(2), Frame(9)), (id(3), Frame(7))].into();
+        let guesses = Heard { open: [(k(2), vec![id(1), id(2)])].into(), ..Heard::default() };
+        let after = Heard { still: [id(1), id(2)].into(), ..Heard::default() };
+        // Somebody else's copy is nothing to go by for one's own.
+        let theirs = Heard { copies: [(k(2), vec![id(1), id(2)])].into(), ..Heard::default() };
+        for (heard, copies, vouched) in [
+            (Heard::default(), vec![], vec![]),
+            (guesses, vec![id(2)], vec![id(1)]),
+            (after, vec![id(2)], vec![]),
+            (theirs, vec![], vec![id(1)]),
+        ] {
+            let s = by(&line, 1, &heard, &none).expect("ready");
+            assert_eq!((s.is_whole(), &s.vouched), (copies.is_empty(), &vouched), "{heard:?}");
+            assert_eq!(s.copies, copies.iter().map(|x| (*x, Frame(9))).collect::<Vec<_>>(), "{heard:?}");
+            assert!(s.open.is_empty() && s.is_well_formed(&k(1)));
+        }
+    }
+
+    /// What is a guess is named among the copies as well, with the frame up to which it was certain or that of the statement, and the other one leaves it out once. Red with only what others guess named there.
+    #[test]
+    fn a_guess_is_named_with_the_frame_it_was_certain_up_to() {
+        let (mut line, by) = two();
+        let x = ObjectId::from_u128(1);
+        (line.open, line.leaning) = ([x].into(), [x].into());
+        (line.lacks, line.guesses) = (vec![1], vec![(x, None), (ObjectId::from_u128(2), Some(Frame(4)))]);
+        let none = Heap(Some(Vec::new()));
+        let all_the_while = by(&line, 1, &Heard::default(), &none).expect("ready");
+        assert_eq!(all_the_while.copies, [(x, all_the_while.frame)]);
+        line.guesses[0].1 = Some(Frame(4));
+        let s = by(&line, 1, &Heard::default(), &none).expect("ready");
+        assert_eq!((s.open.clone(), s.copies.clone()), (vec![x], vec![(x, Frame(4))]), "the other one isn't a guess");
+        assert!(s.is_well_formed(&k(1)));
+        let (whole, _) = two();
+        let heard = Heard {
+            lacks: [(k(1), s.lacks.clone())].into(),
+            open: [(k(1), s.open.clone())].into(),
+            copies: [(k(1), vec![x])].into(),
+            ..Heard::default()
+        };
+        let other = by(&whole, 2, &heard, &none).expect("ready");
+        assert_eq!(other.with(&k(1)).map(|w| w.both), s.with(&k(2)).map(|w| w.both));
+        assert_eq!(other.vouched, [x]);
     }
 
     /// The two state the same of what both have, whatever lies in the cells of one of them alone. What both compute of
@@ -1117,6 +1892,30 @@ mod tests {
         assert!(by(&guess, 2, &nothing, &heap).expect("ready").open.is_empty());
     }
 
+    /// Whoever misses more places than a statement holds names them by larger ones: each is in one of those, and nothing is left open. Few are named
+    /// as they are. Red with the rest left out and "there is more" instead: then nobody settles while somebody comes to a place with many
+    /// things; and red with what they guess left out by the larger ones.
+    #[test]
+    fn many_missing_places_are_named_by_larger_ones() {
+        let (mut line, by) = two();
+        for n in [MAX_LACKS as u128, 600, 5_000] {
+            // No two of them beside each other.
+            line.lacks = (0..n as i128).map(|x| 2 * x).collect();
+            let s = by(&line, 1, &Heard::default(), &Heap(Some(Vec::new()))).expect("ready");
+            assert!(!s.more && s.is_well_formed(&k(1)), "{n}: {} named", s.lacks.len());
+            assert!(line.lacks.iter().all(|x| s.lacks.iter().any(|l| l.covers(&missing(*x)))), "{n}: each is in one");
+            assert_eq!(n as usize <= MAX_LACKS, s.lacks.iter().all(|l| !l.within), "{n}: only if they are too many");
+            assert!(s.lacks.len() > MAX_LACKS / 2, "{n}: no larger than needed, {} named", s.lacks.len());
+        }
+        // A thing that they guess in a cell that isn't theirs, and that a larger one named for others is around.
+        let x = ObjectId::from_u128(77);
+        (line.lacks, line.open) = ((0..600).map(|x| 2 * x).collect(), [x].into());
+        line.things.insert(x, (101, 5));
+        let s = by(&line, 1, &Heard::default(), &Heap(Some(Vec::new()))).expect("ready");
+        assert!(s.lacks.iter().any(|l| l.covers(&missing(101))) && s.is_well_formed(&k(1)));
+        assert_eq!(s.open, [x], "it is named all the same");
+    }
+
     /// Who misses more than a statement holds says that there is more.
     #[test]
     fn it_says_that_there_is_more_than_it_names() {
@@ -1133,7 +1932,15 @@ mod tests {
     fn said(fits: u64, settled: u64, reckons_with: &[MemberKey]) -> Parted {
         let reckons_with = reckons_with.iter().map(|m| (*m, begun(m))).collect();
         let (fits, settled) = (Frame(fits), Frame(settled));
-        Parted { fits, settled, last: 7, act: Default::default(), reckons_with, silent: [].into() }
+        Parted {
+            fits,
+            settled,
+            last: 7,
+            act: Default::default(),
+            reckons_with,
+            silent: [].into(),
+            word: Words::default(),
+        }
     }
     fn k(n: u8) -> MemberKey {
         MemberKey([n; 32])
@@ -1142,7 +1949,17 @@ mod tests {
         Frame(1_000 + u64::from(m.0[0]))
     }
     fn ending(n: u8, said: &[Parted]) -> Ending {
-        Ending { who: k(n), begun: begun(&k(n)), again: None, said: said.to_vec(), settled: Frame(0) }
+        Ending {
+            who: k(n),
+            begun: begun(&k(n)),
+            again: None,
+            said: said.to_vec(),
+            settled: Frame(0),
+            words: vec![],
+            words_at: Frame(0),
+            gone: true,
+            by: None,
+        }
     }
 
     /// What a silent player may have changed is settled only up to where they are known, all else up to the common frame. Red with
@@ -1238,7 +2055,8 @@ mod tests {
     }
 
     /// Whoever goes on and is gone again before anything of theirs has settled has two gaps that end their time at the same frame:
-    /// the second covers what they signed in between. Red with only the frame compared at which each gap ends their time.
+    /// the second covers what they signed in between. Red with only the frame compared at which each gap ends their time, and with each gap left out by itself that was over before the
+    /// frame that is asked for.
     #[test]
     fn two_gaps_may_end_at_the_same_frame() {
         let gap =
@@ -1251,6 +2069,12 @@ mod tests {
         assert_eq!([39, 40, 120, 199, 200].map(|f| within(&both, f)), [false, true, true, true, false]);
         assert_eq!(once.changed_from(&both), Some(Frame(121)), "not from 41: they were away all the time till 120");
         assert_eq!(both.changed_from(&once), Some(Frame(121)));
+        // The first was over at 120, and the second one goes on until 200.
+        let none = Ends::default();
+        let since = |f: u64| [none.changed_since(&once, Frame(f)), once.changed_since(&none, Frame(f))];
+        assert_eq!([since(120), since(121)], [[Some(Frame(41)); 2], [None; 2]]);
+        let since = |f: u64| [once.changed_since(&both, Frame(f)), both.changed_since(&once, Frame(f))];
+        assert_eq!([150, 200, 201].map(since), [[Some(Frame(121)); 2], [Some(Frame(121)); 2], [None; 2]]);
     }
 
     fn cell(level: i32, x: i128) -> CellKey {
@@ -1266,6 +2090,7 @@ mod tests {
         let with = |n: u8| With {
             member: MemberKey([n; 32]),
             both: Short::default(),
+            left: Short::default(),
             told: Short([n; 16]),
             got: Short([0; 16]),
             since: Frame(0),
@@ -1274,6 +2099,7 @@ mod tests {
         Stated {
             frame: Frame(18),
             settled: Frame(0),
+            from: Frame(0),
             actions: Hash([3; 32]),
             common: Short([4; 16]),
             with: vec![with(2), with(3)],
@@ -1281,6 +2107,7 @@ mod tests {
             open: vec![ObjectId::from_u128(1), ObjectId::from_u128(9)],
             more: false,
             vouched: vec![],
+            copies: vec![],
         }
     }
 
@@ -1291,7 +2118,8 @@ mod tests {
         assert_eq!(ok.with(&MemberKey([3; 32])).map(|w| w.told), Some(Short([3; 16])));
         assert_eq!(ok.with(&me()), None);
         type Change = fn(&mut Stated);
-        let wrong: [(&str, Change); 9] = [
+        let wrong: [(&str, Change); 13] = [
+            ("forgotten itself", |s| s.from = Frame(19)),
             ("two of one member", |s| s.with[1].member = s.with[0].member),
             ("out of order", |s| s.with.swap(0, 1)),
             ("about itself", |s| s.with[0].member = me()),
@@ -1300,6 +2128,11 @@ mod tests {
             ("no such cube", |s| s.lacks = vec![lack(i32::MAX, 0, true)]),
             ("too many things", |s| s.open = (0..=MAX_THINGS as u128).map(ObjectId::from_u128).collect()),
             ("a thing twice", |s| s.open[1] = s.open[0]),
+            ("too many copies", |s| {
+                s.copies = (0..=MAX_THINGS as u128).map(|n| (ObjectId::from_u128(n), Frame(0))).collect()
+            }),
+            ("a copy that is right up to later", |s| s.copies = vec![(ObjectId::from_u128(1), s.frame.next())]),
+            ("copies out of order", |s| s.copies = [2, 1].map(|n| (ObjectId::from_u128(n), Frame(0))).into()),
             ("vouched out of order", |s| s.vouched = vec![ObjectId::from_u128(2), ObjectId::from_u128(1)]),
         ];
         for (what, change) in wrong {
@@ -1378,5 +2211,69 @@ mod tests {
         // Made and removed again, against never made.
         assert_ne!(chained(one, Frame(5), b), zero);
         assert_ne!(chained(one, Frame(5), b), chained(zero, Frame(5), b));
+    }
+
+    /// (Batch 1335) Somebody was let in and gone again before they were anywhere, and the world knows that by itself. They count up to their leaving and no longer, nothing is stepped again for it, no place was theirs last, and
+    /// nobody who leaves later ends earlier for it, though what is said of that one doesn't name them. Red with only the ends kept of which something was said.
+    #[test]
+    fn whoever_was_never_anywhere_ends_as_they_leave() {
+        let begun = begun(&k(1));
+        let nowhere = Ending { settled: begun, by: Some(EntryRef(Hash([7; 32]))), ..ending(1, &[]) };
+        let ends = Ends::of_all([nowhere.clone()]);
+        assert_eq!(ends.of(&k(1)), [Gap { begun, last: begun, again: None }]);
+        assert!(ends.counts(&k(1), begun) && !ends.counts(&k(1), begun.next()));
+        assert_eq!((Ends::default().changed_from(&ends), ends.at(begun).count()), (None, 0));
+        let cell = CellKey { level: 0, c: [1, 0, 0] };
+        assert!(!ends.is_last_of(&cell, Frame(1)) && ends.words() == 0 && ends.over(&k(1), &cell, begun).is_none());
+        let later = Ending { begun: Frame(begun.0 + 900), ..ending(2, &[said(begun.0 + 800, begun.0 + 700, &[])]) };
+        let own = Ends::of_all([later.clone()]).end(&k(2), later.begun);
+        assert_eq!(own, Some(Frame(begun.0 + 800)));
+        assert_eq!(Ends::of_all([nowhere.clone(), later.clone()]).end(&k(2), later.begun), own);
+        // Of whoever only let go of their part, or as long as the world doesn't know it, nothing said is no end.
+        for not in [Ending { gone: false, ..nowhere.clone() }, Ending { settled: Frame(begun.0 - 1), ..nowhere }] {
+            assert_eq!(Ends::of_all([not]), Ends::default());
+        }
+    }
+
+    /// Three knew something of somebody's places when they were gone. For each place the newest that any of them has counts, whoever it is, and nothing that was done there after that. Whoever
+    /// has as much of it needn't ask, and whoever has less does. Of somebody who only let go of their part nothing is said here. Red with one frame for all of their places.
+    #[test]
+    fn of_somebody_who_is_gone_the_newest_that_anybody_has_counts() {
+        let cell = |x| CellKey { level: 0, c: [x, 0, 0] };
+        let word =
+            |all, places: &[(i128, u64)]| Word::new(Frame(all), places.iter().map(|(x, f)| (cell(*x), Frame(*f))));
+        let with = |by, all, places: &[(i128, u64)]| (k(by), word(all, places));
+        // The first one had asked for place 1 by itself, and what it has of 2 is older than what the second one was told of everything.
+        let ended = Ending {
+            words: vec![with(2, 600, &[(1, 750), (2, 650)]), with(3, 720, &[(3, 710)]), with(4, 720, &[(1, 730)])],
+            ..ending(1, &[said(800, 700, &[])])
+        };
+        // Whoever holds the domain only since 650 doesn't know what somebody lacks who had their word up to 600.
+        let mut late = ended.clone();
+        late.words[1].1.from = Frame(650);
+        let late = Ends::of_all([late]);
+        let has = |n, since| late.has_word(&k(n), &k(1), (late.of(&k(1))[0].begun, Frame(since)));
+        assert_eq!([has(3, 600), has(3, 650), has(4, 600)], [false, true, true]);
+        let ends = Ends::of_all([ended.clone()]);
+        let gap = ends.of(&k(1))[0];
+        assert_eq!(ends.word(&k(1), gap.begun), Some(&word(720, &[(1, 750)])));
+        let over = |x, since| ends.over(&k(1), &cell(x), Frame(since)).is_some();
+        assert_eq!(
+            [over(1, 749), over(1, 750), over(2, 719), over(2, 720), over(9, 720)],
+            [false, true, false, true, true]
+        );
+        assert_eq!(ends.over(&k(1), &cell(2), Frame(720)), Some(gap.last.next()));
+        assert_eq!([2, 3, 4].map(|n| ends.has_word(&k(n), &k(1), (gap.begun, Frame(600)))), [false, true, true]);
+        // What somebody has as of later than that they had worked out themselves.
+        assert!(ends.is_last_of(&cell(2), Frame(721)) && !ends.is_last_of(&cell(2), Frame(720)));
+        assert!(!ends.is_last_of(&cell(1), Frame(740)) && !ends.is_last_of(&cell(2), Frame(gap.last.0 + 1)));
+        let here = Ends::of_all([Ending { gone: false, ..ended }]);
+        assert_eq!((here.word(&k(1), gap.begun), here.over(&k(1), &cell(9), Frame(799))), (None, None));
+        // Nobody knew anything of theirs: their places are as they were before.
+        let nobody = Ends::of_all([ending(1, &[said(800, 700, &[])])]);
+        assert!(nobody.over(&k(1), &cell(1), Frame(0)).is_some());
+        // Of however many places: one that was left out would count as right for whoever has less of it (@design-reviewer).
+        let many = Word::new(Frame(5), (0..1_000).map(|x| (cell(x), Frame(x as u64))));
+        assert_eq!((many.places.len(), many.of(&cell(999)), many.of(&cell(6))), (994, Frame(999), Frame(6)));
     }
 }

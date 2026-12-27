@@ -32,7 +32,8 @@ use crate::world::World;
 /// what each of them sees of it. And with them the hashes of its bodies: its own if it's static, and that of the group it is
 /// the least member of. So a cell's hash covers its bodies, and a thing that crosses a border takes its own along. A tombstone
 /// names an object that is gone, and hangs in the cell where that lay.
-pub(crate) const WITH_OBJECT: [u8; 10] = [
+/// Ascending, or no root has a hash ([`Node::hash`]).
+pub(crate) const WITH_OBJECT: [u8; 11] = [
     table::CLAIMS,
     table::COOLDOWNS,
     table::TOMBSTONES,
@@ -40,10 +41,19 @@ pub(crate) const WITH_OBJECT: [u8; 10] = [
     table::FIELD_MODES,
     table::FEED,
     table::HAPPENED,
+    table::SOUGHT,
     table::STOPS,
     STATICS,
     GROUPS,
 ];
+
+const _: () = {
+    let mut i = 1;
+    while i < WITH_OBJECT.len() {
+        assert!(WITH_OBJECT[i - 1] < WITH_OBJECT[i], "the tables are in order");
+        i += 1;
+    }
+};
 
 /// A thing's branch.
 #[derive(Debug)]
@@ -101,6 +111,10 @@ impl Within {
         let mut within = Within { things, gone, hash: Hash::ZERO };
         within.hash = within.node().hash().expect("every cell has one");
         Some(within)
+    }
+
+    pub(super) fn has_gone(&self) -> bool {
+        self.gone.is_some()
     }
 
     fn node(&self) -> Node {
@@ -174,7 +188,9 @@ impl Cells {
         }
         // A whole component's modes name no object.
         all.insert(ObjectId::NONE);
-        Cells::default().changed(w, all, |_| None, hash)
+        let mut places = Places::default();
+        places.follow(w);
+        Cells::default().changed(w, places, all, |_| None, hash)
     }
 
     /// `w`'s, made from these, which are `before`'s with `kept` as its tables. Any state may come after any other.
@@ -184,20 +200,22 @@ impl Cells {
         for t in WITH_OBJECT {
             written.extend(now.leaves_changed(before_tables, t));
         }
-        self.changed(w, written, |x| before_tables.tombstones.cell_of(&x), |x| w.object_hash(x))
+        // As a copy of this world may have them already: a place that came in isn't worked out twice.
+        let places = w.places_aside();
+        self.changed(w, places, written, |x| before_tables.tombstones.cell_of(&x), |x| w.object_hash(x))
     }
 
-    /// `w`'s, where only `written` have another leaf than here, or none, or no longer any row that named them. `went` gives the
-    /// cell a tombstone here was in.
+    /// `w`'s, where everything belongs as `places` has it and only `written` have another leaf than here, or none, or no longer any
+    /// row that named them. `went` gives the cell a tombstone here was in.
     fn changed(
         &self,
         w: &World,
+        places: Places,
         mut written: BTreeSet<ObjectId>,
         went: impl Fn(ObjectId) -> Option<CellKey>,
         hash: impl Fn(ObjectId) -> Option<Hash>,
     ) -> Cells {
-        let mut now = self.clone();
-        now.places.follow(w);
+        let mut now = Cells { places, ..self.clone() };
         let (homes, things) = now.places.differ(&self.places);
         written.extend(homes);
 
@@ -404,6 +422,11 @@ impl Cells {
     /// Whether anything lies in this very cell, not only marks of what went.
     pub fn holds_things(&self, cell: &CellKey) -> bool {
         Cubes::get(self.cells.as_ref(), cell).is_some_and(|c| c.things.is_some())
+    }
+
+    /// Whether this very cell has the tombstone of anything.
+    pub fn has_gone(&self, cell: &CellKey) -> bool {
+        Cubes::get(self.cells.as_ref(), cell).is_some_and(|c| c.gone.is_some())
     }
 
     /// The objects whose tombstones are in this cell, and if `within`, in all smaller ones in it.

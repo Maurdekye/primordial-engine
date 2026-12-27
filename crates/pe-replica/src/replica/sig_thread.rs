@@ -25,7 +25,11 @@
 
 use pe_physics::RegistrySnapshot;
 
+use super::walking::ForOthers;
 use super::*;
+
+/// So many more or fewer objects than at the last tree are hashed ahead ([`ReplicaImpl::tree_ahead`]).
+pub(super) const MANY: usize = 100;
 
 /// Of the signature frames a machine falls behind on, every tenth is kept.
 const TENTH: u64 = 10;
@@ -42,6 +46,8 @@ struct Makings<W: WorldModel> {
     thread: Thread,
     world: fn(&W) -> W,
     start: Start<W>,
+    #[allow(clippy::type_complexity, reason = "it is only written here")]
+    ahead: fn(W, Option<fn()>) -> std::io::Result<std::thread::JoinHandle<()>>,
 }
 
 /// A job's makings, `Send`: a clone of the world model, the copy-on-write save and the shared image.
@@ -98,6 +104,9 @@ pub(super) struct SigRoots<W: WorldModel> {
     /// What the next job starts from. It holds what changed since in memory twice, and what rests once.
     pub(super) last: Option<Rooted<W::Saved>>,
     waiting: Option<Seed<W>>,
+    /// The thread that brings the tree up to date, if one runs, and how many objects there were for the last one.
+    ahead: Option<std::thread::JoinHandle<()>>,
+    hashed: usize,
     #[cfg(test)]
     pub(super) fault: Option<Fault>,
 }
@@ -105,7 +114,8 @@ pub(super) struct SigRoots<W: WorldModel> {
 impl<W: WorldModel> SigRoots<W> {
     /// Set up as `of`, with nothing under way.
     pub(super) fn like(&mut self, of: &SigRoots<W>) {
-        self.makings = of.makings.as_ref().map(|m| Makings { thread: m.thread, world: m.world, start: m.start });
+        let same = |m: &Makings<W>| Makings { thread: m.thread, world: m.world, start: m.start, ahead: m.ahead };
+        self.makings = of.makings.as_ref().map(same);
         self.check = of.check;
     }
 
@@ -117,6 +127,8 @@ impl<W: WorldModel> SigRoots<W> {
             running: None,
             last: None,
             waiting: None,
+            ahead: None,
+            hashed: 0,
             #[cfg(test)]
             fault: None,
         }
@@ -125,6 +137,9 @@ impl<W: WorldModel> SigRoots<W> {
     /// The replica's teardown: a running job stops at its next stage, and `reaper` joins its thread.
     pub(super) fn end(&mut self, reaper: &crate::rerun::Reaper) {
         self.waiting = None;
+        if let Some(h) = self.ahead.take() {
+            reaper.adopt(h);
+        }
         if let Some(r) = self.running.take() {
             r.started.stop.store(true, Ordering::Release);
             if let Some(h) = r.started.handle {
@@ -187,6 +202,16 @@ where
     Ok(Started { out, stop, handle: Some(handle) })
 }
 
+/// [`ReplicaImpl::tree_ahead`]'s thread.
+fn ahead<W: WorldModel + 'static>(world: W, on_start: Option<fn()>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new().name("pe-tree".into()).spawn(move || {
+        if let Some(f) = on_start {
+            f();
+        }
+        world.root();
+    })
+}
+
 impl<W: WorldModel> ReplicaImpl<W> {
     /// Take each signature frame's root on a thread of its own ([`sig_thread`](self)), which runs `on_start` first (to
     /// lower its priority). It needs [`ReplicaConfig::skip_unsigned_roots`], and does nothing with
@@ -213,8 +238,26 @@ impl<W: WorldModel> ReplicaImpl<W> {
         W: Clone + 'static,
         W::Saved: 'static,
     {
-        self.sig_roots.makings = Some(Makings { thread, world: W::clone, start: start::<W> });
+        self.sig_roots.makings = Some(Makings { thread, world: W::clone, start: start::<W>, ahead: ahead::<W> });
         self
+    }
+
+    /// Brings the world's tree up to date on a thread where a full place came or went. Which things lie in a cell is asked of the
+    /// tree, by a player who walks over a border or by the next place that comes, and without this the first to ask would hash
+    /// everything new in its step: the next signature root may be more than a second away. The tree is shared by all copies of the
+    /// world and follows any state, so it doesn't matter when it is ready, nor that the world goes on meanwhile.
+    pub(super) fn tree_ahead(&mut self) {
+        if let Some(h) = self.sig_roots.ahead.take_if(|h| h.is_finished()) {
+            self.faults += u64::from(h.join().is_err());
+        }
+        let Some(Makings { thread: Some(on_start), world, ahead, .. }) = &self.sig_roots.makings else { return };
+        let things = self.world.pe_world().map_or(0, |w| w.store().objects().len());
+        if self.sig_roots.ahead.is_some() || things.abs_diff(self.sig_roots.hashed) < MANY {
+            return;
+        }
+        // Without a thread, whoever asks first does it.
+        self.sig_roots.ahead = ahead(world(&self.world), *on_start).ok();
+        self.sig_roots.hashed = things;
     }
 
     /// Whether [`Self::with_sig_thread`]'s roots are compared with ones taken in the step: a debug build's default, and a
@@ -262,12 +305,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             return;
         };
         let (world, expect) = ((makings.world)(&self.world), state.expect);
-        if world.in_parts() {
-            self.given.insert(at, (key.clone(), self.cells.arrivals.came_before(at.next())));
-            let from = self.given_from.unwrap_or(Frame(u64::MAX));
-            while self.given.len() > walking::GIVEN && self.given.first_key_value().is_some_and(|(f, _)| *f < from) {
-                self.given.pop_first();
-            }
+        if world.in_parts() && self.open_loss().is_none_or(|l| at <= l) {
+            self.given.insert(at, ForOthers::new(key.clone(), self.cells.arrivals.came_before(at.next())));
+            self.trim_given();
         }
         // A state the step had no whole root of is compared with one taken from it here: that checks the thread alone.
         let expect = match expect {
@@ -309,6 +349,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.sig_heads.get(&gone.frame).is_some_and(|s| s.job == Some(gone.job)) {
             self.drop_sig_record(gone.frame);
         }
+    }
+
+    /// Of the states that others are given from the newest stay, [`walking::GIVEN`] of them. And that at the last settled frame, since a player's part
+    /// ends no earlier: what they alone have goes on from their last frame that counts. While something late is still to come in, that may be
+    /// any up to there.
+    pub(super) fn trim_given(&mut self) {
+        let (from, low) = (self.given_from.unwrap_or(Frame(u64::MAX)), self.late_low());
+        let settled = self.open_since.and_then(|s| self.given.range(..=s).next_back()).map(|(f, _)| *f);
+        let open = |f: Frame| settled.is_some_and(|s| f >= s) && low.is_some_and(|l| f <= l);
+        let stays = |f: Frame| f >= from || Some(f) == settled || open(f);
+        let may_go: Vec<Frame> = self.given.keys().copied().filter(|f| !stays(*f)).collect();
+        let n = may_go.len().saturating_sub(walking::GIVEN);
+        may_go.iter().take(n).for_each(|f| drop(self.given.remove(f)));
     }
 
     fn start_sig_job(&mut self, mut seed: Seed<W>) {
@@ -369,9 +422,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.sig_counts.dropped += 1;
     }
 
-    /// (Tests and tools) Waits for the job that runs and the one that waits.
+    /// (Tests and tools) Waits for the job that runs and the one that waits, and for the tree.
     #[doc(hidden)]
     pub fn finish_sig_roots(&mut self) {
+        if let Some(h) = self.sig_roots.ahead.take() {
+            self.faults += u64::from(h.join().is_err());
+        }
         while self.sig_roots.running.is_some() {
             self.sig_roots_poll();
             std::thread::yield_now();

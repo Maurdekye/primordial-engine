@@ -229,13 +229,26 @@ struct Names {
     here: BTreeMap<MemberKey, String>,
     /// Every name seen in this run, the newest for each key.
     seen: BTreeMap<MemberKey, String>,
+    /// The other players in the present domain, near or far.
+    others: Vec<MemberKey>,
 }
 
-static NAMES: Mutex<Names> = Mutex::new(Names { here: BTreeMap::new(), seen: BTreeMap::new() });
+static NAMES: Mutex<Names> = Mutex::new(Names { here: BTreeMap::new(), seen: BTreeMap::new(), others: Vec::new() });
 
-/// The names a session's world holds now, empty for a player without one: `present`, the domain this machine is in, whose players tell two alike apart.
+/// The names a session's world holds now, empty for a player without one: `present`, the domain this machine is in, whose players
+/// tell two alike apart. Its world may hold only those near this one (regions): the rest is in [`set_others`].
 pub fn note<'a>(names: impl IntoIterator<Item = (MemberKey, &'a str)>, present: bool) {
     NAMES.lock().unwrap_or_else(|e| e.into_inner()).note(names, present);
+}
+
+/// The other players in the present domain, near or far.
+pub fn set_others(others: Vec<MemberKey>) {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).others = others;
+}
+
+/// The other players in the present domain, near or far, as of the last half second.
+pub fn others() -> Vec<MemberKey> {
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).others.clone()
 }
 
 /// How a page names player `who` (module doc), or `None` for one whose name this run hasn't seen. For the API; a line about to
@@ -340,6 +353,14 @@ impl Names {
             }
             if present {
                 self.here.insert(k, name);
+            }
+        }
+        // Who is far away is here too, by the name last seen.
+        if present {
+            for k in &self.others {
+                if let Some(name) = self.seen.get(k) {
+                    self.here.entry(*k).or_insert_with(|| name.clone());
+                }
             }
         }
     }
@@ -554,6 +575,20 @@ mod tests {
         // A received name is cleaned again.
         n.note([(key(5), "ev\u{202e}il\n")], true);
         assert_eq!(n.shown(key(5)).as_deref(), Some("evil"));
+    }
+
+    /// Two players in one domain who share a name are told apart also while one of them is too far away to be in the world here.
+    #[test]
+    fn a_code_shows_also_when_one_of_two_alike_is_far_away() {
+        let key = |b: u8| MemberKey([b; 32]);
+        let mut n = Names { others: vec![key(1), key(3)], ..Names::default() };
+        n.note([(key(1), "Ann")], true);
+        assert_eq!(n.shown(key(1)).as_deref(), Some("Ann"), "the other's name isn't known yet");
+        n.note([(key(3), "Ann")], true);
+        assert_eq!([1, 3].map(|k| n.shown(key(k)).unwrap()), ["Ann (0101)", "Ann (0303)"]);
+        n.others = vec![key(3)];
+        n.note([(key(3), "Ann")], true);
+        assert_eq!(n.shown(key(3)).as_deref(), Some("Ann"), "the other left");
     }
 
     /// A name can't pass for another player's coded name or key form: it always carries its own code.

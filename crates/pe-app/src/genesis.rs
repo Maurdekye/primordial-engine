@@ -499,11 +499,12 @@ impl Genesis {
         node
     }
 
-    /// What the table of roles starts with beside the members (guest rights): a player's home, the only world with a
-    /// `home_access`, is stricter with an admin's friends. The world and pe-agree both start from it; a joiner takes the table
-    /// from its cut.
+    /// What the table of roles starts with beside the members (guest rights): a player's home is stricter with an admin's friends.
+    /// Any other world has a `home_access` only for its range, the built-ins too. The world and pe-agree both start from it; a joiner takes
+    /// the table from its cut.
     fn table(&self) -> pe_seams::GovTable {
-        let home = self.home_access.is_some();
+        let home =
+            self.home_access.as_ref().is_some_and(|a| !a.only_range) && self.preset() == Ok(preset::Preset::Home);
         pe_seams::GovTable::joining_as(if home { pe_seams::JOINS_A_HOME_AS } else { pe_seams::JOINS_AS })
     }
 
@@ -1000,19 +1001,33 @@ fn parts_every(on: bool, c: &NodeConfig) -> u64 {
 }
 
 /// (Regions) Whether the games that this process plays state their parts where a domain has a range, without which nobody can give
-/// anybody a place, or join there. Off unless main reads `PE_REGIONS=1` or is given `--range`. A consensus setting: a domain's record
+/// anybody a place, or join there. Off until main sets it, as every game that somebody plays does (`regions_on` there). A consensus setting: a domain's record
 /// says nothing of a range, so everybody in it has to run with the same, and a game that doesn't is refused by name.
 static STATES_PARTS: AtomicBool = AtomicBool::new(false);
 
 /// Set [`states_parts`], before any session is made.
 pub fn set_states_parts(on: bool) {
     STATES_PARTS.store(on, Ordering::Relaxed);
+    pe_api::names::offer_range(on);
+}
+
+/// (Regions) What a new domain starts with, in cells: [`Reach::NEAR`](pe_seams::presence::Reach::NEAR), also a small one (the user's
+/// default); 0, all of it, in a game that states no parts.
+pub fn new_range() -> u32 {
+    range_of_new(states_parts())
+}
+
+pub(crate) fn range_of_new(parts: bool) -> u32 {
+    match pe_seams::presence::Reach::NEAR {
+        pe_seams::presence::Reach::Cells(n) if parts => n.into(),
+        _ => 0,
+    }
 }
 
 /// (Regions, step 5) Whether members then also send each other only what concerns the other. Only with this is whoever comes back after a
 /// dropout held back, and both sides' work put together ([`NodeConfig::parts_only`]). Without it the others go on without whoever is silent
 /// all the same, and what that one did meanwhile then goes in below what is settled, action by action: neither the way from before
-/// regions nor this one, so nothing about coming back is to be tried that way. Off unless main reads `PE_REGIONS=2`; a consensus
+/// regions nor this one, so nothing about coming back is to be tried that way. Off until main sets it, as every game that somebody plays does; a consensus
 /// setting too.
 static PARTS_ONLY: AtomicBool = AtomicBool::new(false);
 
@@ -1020,6 +1035,11 @@ static PARTS_ONLY: AtomicBool = AtomicBool::new(false);
 pub fn set_parts_only() {
     set_states_parts(true);
     PARTS_ONLY.store(true, Ordering::Relaxed);
+}
+
+/// [`set_parts_only`].
+pub fn parts_only() -> bool {
+    PARTS_ONLY.load(Ordering::Relaxed)
 }
 
 /// [`set_states_parts`].
@@ -1242,19 +1262,51 @@ mod tests {
         assert_eq!(hands, 2, "A's two hands");
         let home = Params { preset: preset::Preset::Home, home_access: Some(Default::default()), ..alone.clone() };
         let (home, _, at_home) = Genesis::ball_pit(&home, clock(), runner()).expect("a home");
+        // Another world with a range of its own is no home.
+        let ranged = pe_world::preset::HomeAccess { range: 2, ..Default::default() };
+        let ranged = Params { home_access: Some(ranged), ..alone.clone() };
+        let (g, _, node) = Genesis::ball_pit(&ranged, clock(), runner()).expect("with a range");
+        use pe_seams::presence::Reach;
+        assert!(g.world().expect("its world").sim_range() == Reach::NEAR);
+        // The built-ins have the home's preset and a range, and are nobody's home.
+        let built = pe_world::preset::HomeAccess { range: 2, only_range: true, ..Default::default() };
+        let built = Params { preset: preset::Preset::Home, home_access: Some(built), ..alone.clone() };
+        let (built, _, at_built) = Genesis::ball_pit(&built, clock(), runner()).expect("the built-ins");
+        let before = Params { preset: preset::Preset::Home, home_access: None, ..alone.clone() };
+        let before = Genesis::ball_pit(&before, clock(), runner()).expect("without a range").0;
+        let [now, was] = [&built, &before].map(|g| g.world().expect("its world"));
+        assert_eq!((now.sim_range(), was.sim_range()), (Reach::NEAR, Reach::Everything));
+        assert_eq!((now.who(), now.invited()), (was.who(), was.invited()), "who may join stays as it was");
         // A confidant of an admin, a friend of one, another player's friend, a stranger (the user, 2026-12-23).
-        for (g, node, wanted) in [(&g, &node, [0, 0, 1, 1]), (&home, &at_home, [0, 1, 1, 1])] {
+        for (g, node, wanted) in
+            [(&g, &node, [0, 0, 1, 1]), (&home, &at_home, [0, 1, 1, 1]), (&built, &at_built, [0, 0, 1, 1])]
+        {
             let world = g.world().expect("its world");
             let joins = pe_seams::Row::ALL.map(|row| world.snapshot(world.frame()).gov().cell(row));
             let agreed = pe_seams::Row::ALL.map(|row| node.genesis_table.cell(row));
             assert_eq!((joins, agreed), (wanted, wanted), "who comes in as what, in both tables");
         }
         let got = Genesis::decode(&g.encode()).expect("a record");
-        assert_eq!(got, g);
+        // Its range isn't in the record: whoever joins has that from a signed state.
+        assert_eq!(got, Genesis { home_access: None, ..g.clone() });
         got.check_joining(BUILD).expect("a joiner's check");
         assert_eq!(got.check(B, A, BUILD), Err(GenesisError::Members("not exactly two")), "the interim's");
         let (two, _, _) = Genesis::ball_pit(&params(), clock(), runner()).expect("the interim's genesis");
         assert_ne!(two.line(), g.line(), "the members are in the line");
+    }
+
+    /// (Regions) In a home whose file gives it a range the limits go by cell from the end of its first frame on. In one without, they are for
+    /// all of it. That it is so in the game of whoever opens it and in a joiner's, a whole game in `sim.rs` shows. Red as it was: nothing switched them on.
+    #[test]
+    fn a_home_with_a_range_limits_each_cell() {
+        for (file, by_cell) in [("range = 1", true), ("", false)] {
+            let home_access = Some(crate::home::Settings::decode(file).access());
+            let p = Params { joiner: None, preset: preset::Preset::Home, home_access, ..params() };
+            let (g, ..) = Genesis::ball_pit(&p, clock(), runner()).expect("a home");
+            let mut world = g.world().expect("its world");
+            world.end_frame(world.frame());
+            assert_eq!(world.limits_by_cell(), by_cell, "{file:?}");
+        }
     }
 
     /// A joiner's check of the record refuses one field altered, naming it, before anything is built.

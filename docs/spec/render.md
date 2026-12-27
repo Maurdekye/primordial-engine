@@ -395,11 +395,11 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
   - Pictures and cards are in a stand-in with their average colour, which the app keeps without the image; one mostly
     see-through isn't in it, so lettering on a clear ground vanishes that far away. The shadow has the things themselves.
   - Display only: two machines may show different versions of the same world.
-- **What comes and goes with its place** (regions; `RenderSettings::fades`, off by default): when a part of the world is
-  loaded or dropped, its things fade in or out over 0.3 s. What is made, removed or thrown in beside the player does so at
-  once, and never waits.
-  - **Which those are** is told, never guessed: `SceneKeeper::set_with_place` names the objects that came or went so. One
-    that isn't named appears or vanishes as ever, so a mistake costs a fade and hides nothing.
+- **What comes and goes with its place** (regions; `RenderSettings::fades`, on by itself from the first picture of a
+  domain with a range): as places come into the player's range or leave it, their things fade in or out over
+  0.3 s. What is made, removed or thrown in beside the player does so at once, and never waits.
+  - **Which those are** is told, never guessed: `FrameView::places` names the objects that came or went so in the last
+    quarter of a second (replica.md 7), with all that `Edge` needs below. One that isn't named appears or vanishes as ever, so a mistake costs a fade and hides nothing.
   - **They thin out pixel by pixel** (`left_out`, scene.wgsl), so nothing has to be sorted. The pattern lies on the thing
     itself, with a grain that goes by its distance in steps of two: it turns and moves with the thing, and both eyes see
     the same holes. Where a player's shader moves the surface, it stays on the unmoved mesh. A see-through thing gets
@@ -412,7 +412,7 @@ impl DepthRange { pub fn xr_depth_info(&self) -> XrDepthInfo; }   // min/max dep
     doesn't wait: what is solid there, a floor say, has to be seen, if only as a box. One that comes back while it goes
     goes on from there.
   - **A new renderer** (as VR starts, or after the card was reset) shows at once what is there, whatever it came with.
-  - **In portions** (`pe_replica::arriving`, not connected yet): a step lets 500 drawn parts into the view or 200 out of
+  - **In portions** (`pe_replica::arriving`; replica.md 7): a step lets 500 drawn parts into the view or 200 out of
     it, or a share of each. What comes goes first, and of either the nearest. A thing's parts go together. What is
     within 16 m of the player, moves, is touched or is deleted doesn't wait.
   - **Another player** fades as their things do (avatars.rs; 8.5): in by their pose as it is, out as they last stood. The

@@ -962,7 +962,8 @@ Off by default (`PE_ENTER_EARLY=1` in a joiner's own game, for a trial): nobody 
   nobody ever has all of it, these have to be worked out in the world's own step.
 - **What the player reads** (crate::entering in pe-app; @gnosarium-ux's words): "Joining: loading what's around you…"; "You're in.
   More of this domain is still arriving." once, if it takes longer than 5 s; and at most once a minute, when more of the world
-  put them back by more than 1 m or something they did no longer counts, that it did.
+  put them back by more than 1 m or something they did no longer counts, that it did. Whoever is in and has had no body for two seconds
+  (world-model.md 8.2, the void) reads "Loading what's around you…" until it is back.
 - [I: none of this has run yet.]
 
 ### 4.5g Cells are fetched while a player walks (regions, step 3c)
@@ -979,10 +980,22 @@ answers, and the replica says what is lacking, gives and takes in (replica.md 6.
   yet*). If none of them has a cube whole, its cells are asked for one by one.
 - **`F` is a frame the asker stated** (agreement.md 3b). Every action from before it is there on both sides, so the hashes of two
   who are right are equal. It may be older than the asker's presence.
-- **When a cell that is here is asked for again:** each has the frame it was known to be right at. Until a player is present in a
-  place, nobody tells them what happens there. So a cell is old if somebody else was present in it or beside it between that frame
-  and the one from which the player is told (`Trail::others_came`). Where nobody was, nothing is asked: whoever walks alone causes
-  no traffic.
+- **When a cell that is here is asked for again** (`Trail::is_old`; @engine-architect, @chunks-reviewer): each has the frame it was known to
+  be right at. Where somebody is present, only those who are there too are told what happens. In a cell in which nobody is present time stands
+  still, and only what comes over from a cell beside it changes it: that is told to everybody who has it in their range or in the *ring*, one cell
+  further out (world-model.md 3.5b). So a cell is old
+  - if somebody else was present **in** it since that frame, before the player was told;
+  - or beside it, which is having it in their own ring, before it came into the player's ring (`Range::ring_since`): so what is fetched
+    ahead of the way is asked for once more, by its hash, if somebody had it there meanwhile. Of two each never waits for the other;
+  - or if a player's end becomes known only later: what a copy from in between has of their place, or beside it, ran on too long
+    (`Trail::undoes`).
+
+  Where nobody was, nothing is asked. Two who stand together and don't move ask each other nothing.
+  - **Not covered yet:** what comes to stand in a cell that is in nobody's ring either. Something small that is thrown fast leaps over some of
+    its own small cells, and the end of a long row of things that touch may lie there. Whoever has it is to keep it, and to tell it to the first
+    ones who get the cell into their ring (@chunks-reviewer, @engine-architect). An ordinary thing would have to fly 32 m in a frame.
+- **If neither of two can give a cell,** since one left just as the other came, the one who is asked still says "the same" if their hash is the
+  asker's, and nobody but the asker makes their copy old: what the asker did they know best themselves.
 - **What others did there before the player was there** is asked for as soon as they are (agreement.md 4.0; `asked_before.rs`): from the
   frame the cell came as of to the one from which they are present, of whoever gave it, and only if somebody else was in it or beside it.
   With those actions here, what is asked for once more by its hash is mostly the same.
@@ -996,22 +1009,44 @@ answers, and the replica says what is lacking, gives and takes in (replica.md 6.
 - **Where members send each other only what concerns them, that action isn't sent to whoever came after it,** and they don't ask for it
   either: what was done there before they came was all here when they asked. So whoever gave them the place tells them that it is another
   now (tag 36: up to 512 cells), and they ask for it once more by its hash, of that member first (`gave.rs`; @engine-architect).
+  If nobody gives it, their own stays, provided that all of it is here (`Walking::stays_own`): two who each told the other so are both in doubt
+  of the same place. The same goes for what somebody got as of a later frame than such an action and asks for again by themselves
+  (`Walking::changed_from`), of whoever gave it first. It never begins empty or from an older copy because of that. Whoever has all of it and is only in doubt answers "not yet" to
+  everybody who has had it for a shorter time, or not at all. So the one who has had it longest stays with theirs, and the others get it from them: if
+  something was done there before the others came, only that one has it. Two who have had it as long both stay with theirs; both were sent
+  everything that was done there.
   - It is told of a change from before the frame up to which every action was here already. Whatever comes later is asked for anyway.
+    That is judged as the action comes, and not once it is stepped: poses wait up to a tenth of a second for that, and by then newer frames are
+    complete. It is told once it is stepped. A place that comes in here is no change of that kind, though the frames from its own on are
+    stepped again: whatever others got from here was right without it.
   - Told of are all cubes that somebody got within the last minute and wasn't present in at the frame of the change, wherever the action
     was: what it set in motion may have gone from cell to cell since.
   - Where a cube that was given on is replaced since it was wrong, those it went to are told too, but for the one it comes from now.
   - It is said every 2 s until they ask for the cube, for a minute at most. What somebody says of cells that didn't come from them
     counts for nothing.
-- **Whoever gives a cell has to be sure of it** by the same rule. A machine with the whole world always is.
+- **Nobody waits for somebody who waits for them.** Whoever isn't in a place and asks for it hasn't got it: their "not yet" is no word of somebody who may give it. And what is in doubt at whoever has been
+  in it longest counts as they have it once it has been asked for for five seconds, wherever the asker is; of two who came at once the lot says who is first (`tie::whose`), and the next one's turn is
+  five seconds later. Not what is only an older copy there, nor where somebody else is known to have it right. If it differs from another's after all, the statements show it (4.5h).
+- **Whoever gives a cell has to be sure of it** by the same rule, for the frame it is asked for. A machine with the whole world always is.
 - **What the giver signs:** the frame, the digest of the actions, the zone, each cube with its hash, and one hash over what came along
   and lies in none of them. An answer that isn't signed, or in which anything isn't as it says, is thrown away whole, and that
   member isn't asked for a minute.
 - **A second player's word.** Somebody else who is present there is asked for the hashes alone. The cells are in by then. If the two
   differ for the same actions, a third one decides; where there is none, the word of whoever has been there longer counts. Whoever
   gave the other one isn't asked for a minute, and the cubes are fetched again.
-- **At most four requests at a time to one member,** and in all about what the line carries in a second, so that what somebody walks
+- **An answer brings about what the line carries in two seconds at most** (`Wanted::most`), for it comes whole or not at all, and one name may stand
+  for all that is near the asker in a cube of 16 km.
+  - The giver goes in the order asked. What has no more room in the answer it says so of (`Says::NoRoom`), and it is asked for with the next one.
+  - What touches goes together, in whatever cells it lies, so it counts once. A group that is more than that by itself comes all the same, one in
+    each answer, and what else lies in its cells finds room beside it.
+  - A cube that is more than that without its largest group is *too much*: the cell alone and each of its eight parts are asked for instead, for ten
+    seconds (`Walking::apart`). A single cell always comes, however much it is.
+  - Of a cube that the asker has already, and that is another now, only an eighth of that may come: so it is asked for in parts until little more comes
+    than what changed. Whatever put the cube in doubt puts each part in doubt then (`Walking::may_be_old`), for the cell alone says nothing of them.
+  - What came and is only still to be stepped in isn't asked for again (`Walks::with_own`), also where an older copy is still here.
+- **At most four requests at a time to one member,** one until something has come of any, and in all about what the line carries in a second, so that what somebody walks
   up to never waits long for what was asked before. Nothing for 3 s, beyond the time that what is before it takes, and the next
-  one is asked.
+  one is asked. A piece of one answer counts for all that was asked of that member after it, since they send one after the other.
 - **What is behind the player goes only where it is kept elsewhere** (`Sim::with_letting_go`), and in small lots. Without that
   everything stays: this machine may have the last copy.
 - **What lies around a thing that moves far from the player** and that nobody is present to tell of is wanted too, once it looked there
@@ -1043,49 +1078,144 @@ The file is on the machine that opened the domain. It gives cells to its own pla
 - **A place that can't be read** is asked for again after a minute, and the console says why.
 
 **Where a player is about to be** (a teleport, or somebody who arrives and has no body yet; `Walking::aim`) is fetched the same way, as if
-they stood there already, while they stay where they are. They may go once all within 16 m of it is here. What came less than two seconds
-ago counts as new, although others are there and tell them nothing yet; once they have signed that they are there, everything that may
-have changed since is asked for once more by its hash. What they stand on now still goes first.
+they stood there already, while they stay where they are. They may go once all within 16 m of it is here. Others are there and tell
+them nothing yet; once they have signed that they are there, everything that may have changed since is asked for once more by its hash. What they
+stand on now still goes first.
+- **All of it is asked for as of one frame**, the newest there is when it begins, for up to 16 s (`Aim::as_of`). What came as of that frame
+  counts as new until then, and so does what is up to two seconds older. Asked for as of the newest frame each time, what came first would be old before the last is here as soon as that
+  takes a slow line more than two seconds, and nobody would get in where somebody else is.
+- **After 16 s** a later frame takes its place. What is here already is asked for by its hash then, which costs next to nothing, so
+  each time less is lacking.
+- **While all since a frame is being stepped again beside the game,** nothing more is asked for as of that frame or a later one, and answers as of such a frame wait
+  (`walking/held.rs`). They go in together once it is through, right after the rest has been asked for as of the frame that is the newest by then. Without it each answer
+  began the same once more: until that is through no later state counts, so what was lacking was asked for as of the same frame again, and nothing settled for as long as anything
+  was lacking (case 31: back to one frame sixteen times in 27 s). Only what the player stands on or could touch next and hasn't got at all, not even as a guess, is asked for and goes in at once. Whoever is only about to be somewhere asks as of one frame anyway (above), so they
+  go on asking, and only what comes waits. It is for 5 s and two rounds of stepping at a time, and two minutes at most, so whatever else has it stepped again without end holds nothing up for good. Not for 5 s alone: where a round takes longer, something went in during each, and the same was stepped again for ever (case 45). [@chunks-reviewer, @engine-architect]
+- **What is on its way still goes in at its frame when it comes** (`Walks::keep_since`): the states since are kept until then, up to 24 s,
+  as long as others keep theirs to give. That goes for whatever a walking player asks for too. Without it, all that took longer than settling does
+  was thrown away.
 
 ### 4.5h Two who differ in some cells (regions, step 3c)
 
 With regions nobody signs a root, so the ladder's steps 2 and 3 (4.2, 4.3) go by cell instead (`pe-app/mending.rs`, `walking.rs`).
 
-- **When:** the statements say that two members differ at a frame though nothing is left to wait for there (`Stating::apart`), and have
-  said so for 5 s, counted from when neither an answer about missing actions nor one of these is waited for any more (agreement.md 4.0).
+- **When:** the statements say that two members differ at a frame though nothing is left to wait for there (`Stating::apart`): each two
+  by the newest frame that both have stated, whatever a third one has yet to say. With somebody who was apart it is so as soon as all of theirs is in here and their actions count as the same,
+  though settling still goes on without them: else they never would count again. From then on each of the two asks the other one for the places that it lacks since, too, whatever else one of them still lacks
+  or guesses (`Stating::put_together`): the other one may be the only one who has them, and as long as places are missing the two can't be compared. They have to have said so for 5 s, counted from when neither an answer
+  about missing actions nor one of these is waited for any more (agreement.md 4.0).
 - **Which cells:** one asks the other for the hashes of a few large cubes that hold all cells in its range, by tag 24. Where they are as
   its own, nothing below is looked at. Where not, the cell itself and the eight cubes in it are next, down to single cells. A cube the
   other can't answer for whole is looked through as well. At most 256 cubes at a time and 512 cells in all. If the frame is no
   longer kept, the same is asked as of a later one.
 - **Whose counts:** everybody present in one of these cells is asked for their hashes, as of one frame. For each cell the more of a kind
   are right (4.3's rule among those who are there), and it is fetched again from one of them, in place of what is here. The rest of
-  the world notices nothing. **One against one** nobody outranks the other: the player may take the other's version of these cells.
+  the world notices nothing. **As many against as many,** such as one against one, go by the rule of 4.5h2.
 - **Whoever went on with a version of their own** after a time in which they were too slow (4.5m, entry 23) has no word on a cell that somebody
   else had before that without a break, by being there or by a link, however many of them there are: that one's counts, and no player is
   asked. Both sides read it from who signed to be where. Else an old state could win over a newer one. [@engine-architect] It is so for
   two minutes after they went on, by the frame that is asked about: they ask for one at most, and a difference shows after 5 s. What
   differs later has nothing to do with it, and nobody outranks another for good. [@chunks-reviewer]
+- **Before anything is compared** each of the two works its own part out again, once for as long as they are apart, from the last frame at
+  which everybody's statements fit (`Replica::recheck`, `walking/differ.rs`). If a machine went wrong once, its statements fit again
+  then, and nobody fetches anything. Without such a frame, or if that fails or takes more than 60 s, they compare at once.
 - **What two share that lies in no cell of both** (agreement.md 3b's `things`) isn't found by this.
+- [I: none of this has run yet.]
+
+### 4.5h2 As many against as many (regions)
+
+**No player is ever asked** (the user's ruling, 12-25). Where as many have a place one way as another, the version with the lowest hash
+counts, and the others fetch it (`pe_seams::tie`). It goes by the states alone: not by who has one, by their key, or by who came first.
+
+- **Both compare the same frame:** the first multiple of 10 s once the difference has stood for 5 s, counted from the first frame at which
+  their signed statements differ. Both have the same statements, so both find the same frame, whatever arrived first. With the newest
+  frame of each, the hashes would be others, and each could find the other's lower: they would only swap.
+- **If somebody has no state of that frame any more,** the next multiple counts.
+- **An answer that can't be compared,** since it goes by other actions, leads to the next multiple likewise. If the other one's second answer
+  never comes, their hash from the search counts: it is of the same frame.
+- **If nobody fetches what counts here** by the lower number, the other one may count a player whom this one doesn't hear, and both would wait for
+  good. So the third time in a row whoever has the higher key takes the other's, and the fourth time whoever has the lower one
+  [@panel-input]. That is counted, too (`WalkCounts::yielded`).
+- **Two who still swap** differ afterwards as before and compare again, later. It is counted (`WalkCounts::swapped`) and written to
+  the log, and is to be 0.
+- **The log says of each place** which it is, the frame, all hashes, what decided and how often it differed there, since each of them is a
+  fault to be found.
+- **Not with somebody whose own return isn't in while this player's is,** nor the other way round (`Alike::not_one_yet`, `Walking::isnt_one_with`). What differs between them is what the other side did, and each would take places
+  from before the return from the other, by the hashes of another frame: two worlds in which nothing settled any more (`far_there_before_long_after_*`, @provenance-eng). They have no vote on anybody else's place either. Both know it
+  by the same question, whether the other one's is in, and for three minutes at most.
+- **Nor does anything else that they say change a place that is certain here** (`Returns::others_behind`) [@engine-architect, @chunks-reviewer]. All they give is taken for a guess: it goes in where something is lacking, and never over what
+  the return brought, even if somebody was there after that and it counts as old. Else what had been worked out was gone again: a crate that somebody had thrown lay where it had been, for everybody who stayed. The log says how many
+  places stayed so, and against whom.
+- **What the player reads** (one line, nothing to press): whose place is another now, and only if that shows (5 cm, 3 degrees, 2 % of its
+  size), which place it is and with whom it differed. After 30 s both read that it is being sorted out, and once more after 2 minutes;
+  whoever read that reads "Back in sync" at the end, unless they read the line above.
+- [I] A changed game could look for a state with a low hash. The release takes the last state that all agreed on instead.
 - [I: none of this has run yet.]
 
 ### 4.5i Joining a domain of cells (regions)
 
-Nobody has the whole world, so an ask for it (4.5c) is refused with `ImageRefusal::InParts`, and the one who joins starts in a part
-(`pe-app/part_start.rs`, `Sim::drive_start`):
+Nobody signs a root of the whole world, so an ask for it as an image (4.5c) is refused with `ImageRefusal::InParts`. Whoever joins gets the whole domain as one player has it at one
+frame, once what every part has of it is confirmed (`pe-app/part_start.rs`, `Sim::drive_start`):
 
 1. **What every part has** is asked of whoever let them in, then of the others, by tag 24 for the cube of everything alone, as of the
    giver's newest stated frame (replica.md 6.6).
 2. **A second one's word** for the same frame, if there is a second one: today's rule for coming in early (4.5f). A word for other
    actions says nothing, and both are asked again. Two against one count. Two who differ with nobody to decide it keep a player out for
-   30 s at most: then the one whose invitation it is counts, or whoever was asked first.
+   30 s at most: then the one whose invitation it is counts, or whoever was asked first. If nobody says anything of that frame for 10 s, a newer one is asked for: states are
+   given for a few seconds only, so whoever couldn't say it then never can. Another one is asked first then,
+   since whoever gave the first may lag behind all others. It is no failure of theirs. **Whoever says that they can't tell** (something of
+   it is a guess at theirs, or they have come that far and are working it out again) objects to nothing: if all the others say so, the one word there is counts after 5 s, and the log says so. Whoever is
+   silent, or only not that far yet, is waited for, but for 30 s at most since the first start came: then a fresh one counts without a second word, the inviter's if they gave any.
+   The same if somebody has other actions each time. Whoever has no world yet says at once that they can't tell, so two who join at the same moment don't
+   wait for each other.
 3. **Of the five tables that may differ,** components and scripts should fit. If they don't, another one is asked for 5 s, then the
    giver's are taken and it is written to the log.
-4. **The world starts there, and agreement with it,** with the table of roles and the last action of every chain. The present is reached at once.
-5. **The place they are to be in** is fetched as in 4.5g, "where a player is about to be": where they said last that they are, else where
+4. **Then all of the domain is asked for,** of whoever gave the confirmed start and as of the same frame (`CellAsk::ALL`, replica.md 6.6). One answer has everything, so
+   everything is in it once, however old some of it is. Only now, since states are kept for seconds: a second word on it afterwards would come too late on a slow line. The giver
+   makes the answer once, beside its game, and keeps nothing for it. While pieces of it come nobody is asked for another one. If it stops for 15 s, or its giver leaves, all begins
+   anew with a newer frame, and somebody else's turn comes first; after eight times the join fails.
+   Whoever only says that they can't tell, since something of it is a guess at theirs, hasn't failed: they're asked again by turns, for 15 minutes
+   at most. So a newcomer at a standstill waits, and begins once all have begun anew.
+   - **Only a frame before which its giver has everybody's actions** is given: nothing from before it can come late then, but from somebody whom nobody heard at the time.
+     Or one that is 2 s old: whoever only joins has done nothing yet, so from their admission on nobody has everybody's actions until they have a world, and they would wait for
+     themselves. Nor does anybody silent keep others out. This goes for the frame that a giver chooses; a second one gives their word on the one that is named.
+   - **What of it is old its giver says:** where somebody else was since the giver last had it from them, what is only a guess there, and what is just waking. It comes as it is there
+     at that frame, never as an older certain state: from another frame a thing could be in it twice, or not at all. Such a place has the frame up to which it was right, all others have
+     that of the start; and whatever has an earlier one than the start is old until it comes anew (`World::hold_all`, `Trail::began_with_all`). A newcomer couldn't find that out:
+     they don't know who has been where before.
+   - **Up to where the giver has everybody's changes** comes with it, and the newcomer's rounds go on from there. That is what is in the very state given (`World::words`), and not
+     what came to the giver since.
+   - **So do the places that have changed lately** at the giver's: whatever differs from any common state that they still keep, 2 minutes back, and what they were given that way
+     themselves (`Exchange::lately`). Whoever did it may have left, and the giver may be next, before everybody was told of it. The newcomer tells it to whoever asks them for the
+     first time (`Exchange::begins`), and gives it on with their own world.
+   - What of it isn't in what every part has is the giver's word alone, signed by them. Whoever is in a place, or the hash over quiet places, puts it right.
+   - An answer has 64 MB at most, about 30,000 things [I]. That has to go before v0.4.0.
+   **If nobody is left to ask, the join ends and says why:** ten seconds after the last of them has quit, which closes the link (`Lifecycle::Lost`). A link that only fell silent is dialled again, so then it is two minutes (`Starting::nobody_gives`). Whoever has no world yet knows of nobody
+   present, so it goes by the links alone. Before, it waited for good, and the
+   player saw the domain loading (batch 1105). **That isn't over with the domain** (`part_start::Follows`; @chunks-reviewer, @engine-architect; batch 1137): it is
+   from before the newcomer was let in, so what the others did since is still missing, the newcomer's own admission with it. If all others are gone before that is here, up to 5 s before the present, the join ends in
+   the same way. Before, the newcomer stayed as no member of their own world, without a body, and nothing ever settled. It decides nothing else: they come in and play as soon as they can.
+   [not run yet: `whoever_lacks_what_was_done_since_can_t_stay_alone`, `whoever_has_just_come_as_everybody_disappears_is_told_or_has_all_of_it`,
+   `whoever_has_just_come_as_everybody_quits_goes_on_alone_with_all_of_it`] Two who both still load are linked to each other, so each still waits, for those 15 minutes at most while they load, and without
+   an end once both have the domain but not what was done since [not solved; @chunks-reviewer].
+5. **The world starts there, and agreement with it,** with the table of roles and the last action of every chain, and steps up to the present. That takes longer the longer the
+   domain took to come. It is no sign of a slow machine, so nobody is put back to the others (4.5m) before they have come within two seconds of the present, or come no nearer for ten.
+6. **The place they are to be in,** if it is old, is fetched as in 4.5g, "where a player is about to be": where they said last that they are, else where
    members arrive. They are in once all within 16 m and their own body are here.
 
+- **What comes in as of a stated frame changes only its own cells there** (4.5g): the state kept for others stays as it was stated, and all else of it is
+  still given and asked by. The cells in which the newcomer changed anything are "not yet" until the next stated frame. Frames stated after it are
+  stepped again, and are given with it as soon as that is done, but none before the floor has passed it: the others have none newer either, and whoever
+  asked by one would only hear "not yet".
+- **Somebody whom nobody hears since before the start** is no reason to begin anew: whoever gave the start had gone on without them too, so what
+  they may have changed is open from the start on (`go_on_without`).
 - **An action from before the start that turns up later** isn't in the start and can't go into any state here. Nothing here is vouched for
   from then on, and a later start is fetched beside this one (4.5m).
+- **But not one that names where it acts** (@provenance-eng, @engine-architect): whoever gave the start is sent only what concerns them, so they may never have heard of it, and the
+  newcomer, who asks for all from before their admission by its place, gets it. No place is in the start, and each one comes as of a frame no earlier than that, from somebody who
+  was there: what the action did is in it (`Node::is_for_all`, `leave_out_places`). With the whole domain the place is here already, without that action: it is old from then on, and
+  is asked for again (`are_old`). In the real game half of all who came in while somebody was doing something began anew for this
+  [V: cases 1, 6 and 24, rows 331].
 - [I: none of this has run yet.]
 
 ### 4.5m A slow player goes on where the others are, in a domain of cells (regions, step 4)
@@ -1103,6 +1233,15 @@ world beside their own, as a newcomer begins theirs (4.5i), and goes over into i
 | 5 | **They say that they go on** (entry 23). Its frame is F | |
 | 6 | **What nobody else has had since h** goes in as it was at h, with all its times moved to F and nothing caught up, and the cells of it that they weren't present in stand there as they stood | once F is stepped |
 
+- **Where every player holds the whole domain** (4.5i), three of these steps are different:
+  - *Step 2:* all of the domain is asked for, as a newcomer asks for it. So nothing is missing in the second world, but what the slow player had to
+    themselves is there as it was before them.
+  - *Step 6 comes before step 5:* as soon as they are in the second world, and before they are anywhere in it, what they had to themselves goes in
+    as an answer of theirs as of h (`Places::own_behind`, `Walks::take_own`). It goes by thing: what lay in one of their places and had moved on by h is
+    named where it lies then, so nothing is there twice or not at all. Everybody's edits since h are done again on top, read from the log. Where
+    nobody else has been since h, it is right as of now.
+  - *The others hear of it* with the next round, like of anything else that one player alone knows. What the running world does after h is told
+    to nobody.
 - **Entry 23 comes last,** so if the fetching fails nothing has begun: the old world goes on, and it is tried again after 30 s, from the same h.
 - **Which places are their own** follows from who signed what (`Trail::left_to`). Somebody who was next door doesn't have them. Where another
   one was, theirs counts, also for what this player held or stood on.
@@ -1122,7 +1261,11 @@ world beside their own, as a newcomer begins theirs (4.5i), and goes over into i
   - *Their own word is all there is:* what they stated names only what others had too, so nothing shows whether the copy is as it was. It is
     signed, and nobody else computed that place before either.
 - **They themselves** ask no file for a cell that only they have.
-- **An action from before the second world's start** begins it anew. In the same way a player who has only just joined gets a new start:
+- **In the second world they can take part in a return** as in the first (`beside::empty` takes that along). Without it, whoever had gone over once never again said what they did in a time apart, and never came
+  back from one themselves: the others waited for their notes and their history, and one of them never settled again. [not run yet: `whoever_joins_while_a_return_waits_settles_with_the_others`, red without it]
+- **An action from before the second world's start** begins it anew. The first time the next start is asked for at once, then after 2 s, and after twice as long each time it turns out wrong again, up to a
+  minute (`leap::pause`): each start is some 700 KB, and if they all lack the same action, none of them ever helps. It counts anew once one is gone over to, when somebody comes or goes, and after a failure of another
+  kind. The log says so once a minute at most [test: `whoever_goes_over_in_vain_waits_longer_each_time`; not run yet]. In the same way a player who has only just joined gets a new start:
   they have nothing to end, so nothing is signed, and nothing of the old world is kept.
 - **Left alone for 5 s, or with nobody linked whose newest statement is 5 s ahead,** they go on in the world they have, as soon as their last
   frame is known there: they say that they go on, and nothing goes in. With others linked, what those did where both have cells is asked for
@@ -1136,6 +1279,23 @@ world beside their own, as a newcomer begins theirs (4.5i), and goes over into i
 - **Nobody waits for good** (step 4b, decided 2026-12-24). 15 s behind and not catching up, the end is said whatever keeps the jump from
   beginning, such as a retry that waits (`leap::Lags`, `Leap::held`): over 5 s they make up less than a quarter of the time. The fetching
   comes once nothing does. Not within 15 s after going on, nor right after a return was put in.
+- **Nor for a newcomer who never settles anything** (`leap::Waited`, `102-no-wait-without-a-limit.md`; @engine-architect). The rule above goes by how far somebody's world is behind the present. In case 40
+  (`h40-1024`) a newcomer's world was two seconds behind at most, but they stepped the same frames again and again and never got to state any, and nothing settled for anybody for 140 s. So whoever hasn't settled
+  anything since they came in, or since they went on last, says that their part ends once the others have waited for them alone for 30 s in all, and once more each time that it is so again. They go over as
+  somebody whose world is wrong does: going by who is ahead, they would stay in their own world and be waited for again. They are in the game all the while.
+  - *They alone* (`Stating::waits_for_me_alone`): at some frame all others who count have stated the same and miss nothing. While a return is on its way, also their own, or two others differ, it doesn't run.
+    With two newcomers who both never settle anything neither is waited for alone, so for them there is only the standstill after three minutes.
+    It counts however old that frame is, so somebody may let go of their part though the others soon wait for each other too (case 46, `l46-1100g`). As nobody else steps much again for it, that costs only them.
+    But the frame has to be from after they came in or went on last: up to their word their part counts, so what is older waits for them however often their part ends, and they would go round and round, every 30 s
+    [measured].
+  - *A newcomer who has settled something* (`leap::is_new`; case 45, `l45-1107d`): their minute begins anew with each frame that settles, or one of them would settle a single frame and be waited for until they
+    leave. A newcomer is whoever came in less than 5 minutes ago, at least a minute after everybody else. Anybody else has settled something and isn't sent over for a bad minute (@engine-architect).
+  - *Not for whoever still loads the domain:* they are nowhere yet and have nothing to end.
+  - [I: small tests run; not run yet in the engine: `whoever_joins_and_never_settles_anything_holds_nobody_up_for_long`, `whoever_joins_while_a_return_waits_stays`]
+- **Nobody goes over for being slow who would throw away more than they gain** (case 45, decided 2026-12-27; `leap::throws_away`). Their part ends no earlier than what the others have settled, but while
+  those stand, that is long ago: somebody a few seconds behind lost nearly seven minutes. So the way from their own frame back to the lowest one that any of the others has settled, by the newest statements,
+  is at most 30 s, or at most as long as they are behind. Else they stay, and look again every 5 s. Whoever really is too slow falls further behind until it is worth it. Whoever isn't one with this
+  side yet counts with the frame at which the two parted: all since then would go. Those don't count who are silent, have let go themselves, or have only just come. Not for whoever's own world is wrong, and not if the player asks for it.
 - **Nobody jumps to somebody as slow as themselves.** There has to be one whose newest statement is 5 s ahead of the running world, not of
   the present: with one player at half the speed and the other 6 s behind, the first one jumps.
 - **Which places are still theirs** when they go on: where nobody came since the end, and where somebody did but everybody who was asked said
@@ -1158,14 +1318,70 @@ is told which (entry 17, world-model.md 3.5a). `pe-app/walking/handed.rs`, by th
 | | What | |
 |---|---|---|
 | 1 | **Everybody is asked how old theirs is** (`Cells::ask_old`, tag 24 with flag 2), at the same time as the slow one for the place itself | They answer `Says::Older` with a frame, or "not". Whoever says nothing for 5 s has none |
-| 2 | **The newest one is fetched** as of now: what stands in it is as it was then. Of two as old, one's own | A "not" takes the next one at once, silence after 5 s, and whoever goes on saying "not yet" after 30 s |
+| 2 | **The newest one is fetched** as of now: what stands in it is as it was then. Of two as old, one's own | A "not" takes the next one at once, silence after 5 s, or 10 s for whoever lacks it too, and whoever goes on saying "not yet" after 30 s |
 | 3 | **It wakes** at the frame at which the first one who is there came, with up to a minute caught up, and goes in instead of this machine's own older copy | |
-| 4 | **Nobody has any:** it begins empty | |
+| 4 | **Nobody has any:** it begins empty, but only if it isn't here at all | |
 
+- **A place that is here never begins empty,** whoever asks and however long it was in doubt. One that is a guess, or in doubt, counts as no copy of this machine's own, so nobody had any, and an empty
+  place went in over it: four boxes were gone for the player who stood there, and then for everybody to whom they gave the place (case 44, 727). It goes on as it is and is looked for no longer, also not from
+  whoever was to give it: the next rounds in vain count, and the guess ends (`Walking::guess_stays`, @chunks-reviewer). It is no
+  newer by that: whoever has a newer one still counts, and the guess ends like any other. One that is only on its way isn't here, whatever lies in it by now: that isn't all there was
+  (@world-chunks, @engine-architect).
+
+- **Whoever never answers holds up nobody for long** (`SAYS_NOTHING`). None of this begins while somebody may have the place as it is now: they said "not yet",
+  or nothing. Whoever says nothing at all is waited for 10 s, and as long as they are in the place themselves, but whoever asks for it with nothing there isn't, see below. It takes about 18 s until the place begins: 3 s until
+  a request counts as unanswered (for each who is silent, one after the other), the 10 s, and 5 s in which everybody is asked how old theirs is. The same 10 s
+  count where a newer copy is known of and looked for: after that the older one counts, and whoever has the newer one all the same says so (4.5h).
+  - **Everybody is asked once before anybody is asked again** (`Cells::whom`), or a round of several who are silent, or of many, would never end.
+  - **What a slow player had to themselves is only taken for theirs after a "no" from everybody** (4.5m), as before. Silence isn't one there.
+  - [not run yet: `what_goes_into_a_place_while_somebody_is_asked_for_it_stays`, `a_round_ends_however_many_there_are`]
+- **Whoever lacks a place themselves isn't waited for, also if they stand in it** (`Walking::lacks_it`): they have asked for it within 12 s, with nothing there. A place that is on its way to somebody is answered
+  with "not yet", so two who stood in one that both lacked after a return waited for each other. In case 44 (`l44-750a`) that took 130 s until frames were stepped again and the word was forgotten by chance, and nothing
+  settled meanwhile. Whoever says "not yet" and asks for nothing is still waited for: their return isn't in, or they step something again (@engine-architect).
+  - **A guess that all of them only have as one** ends by the same rule: a "not yet" of somebody who asks for it themselves counts as a round in vain (`Walking::may_have`, 3.5 minutes in a small game of @domain-eng's).
+  - **What somebody had there before their return counts too** (`Places::give_before`): everybody says how old theirs is, and gives it, as of the frame of that world. Before that each knew only their own, and
+    whoever went on with it didn't know that somebody else's was newer.
+    What was kept at different returns is of different frames, so one answer has the most that were kept together, and the rest had no room. That word is no silence: they are asked again, and the next older
+    version doesn't get its turn meanwhile (@chunks-reviewer).
+  - **Whoever has begun it keeps it.** While others come in and haven't said what they do there it is a guess, so it is asked for once more. As long as it is here it counts as as old as the copy that it began
+    from (`Walking::begun_from`), and nobody's older one goes in in its place. Else somebody who had begun it from the newest there was went on with an older one a second later [measured, 776]. Whoever asks them
+    how old theirs is hears that. Not "not yet": two who had begun it from the same copy would wait for each other as long as it is a guess for both, and whoever comes there would wait for somebody who has begun
+    it and left (@engine-architect). Whoever asks for the place itself hears "not yet" until it is no guess any more, and waits for that half a minute at most, unless what they began from is their own version
+    from before a return: that is given at once. If two begin one all the same, the copy that is right up to later counts for all, which each says when they begin it ([`Copied::step`]).
+    Once somebody else's guess has gone in there it counts no more (`Walking::guess_over`): that is nobody's copy, and says nothing of what this player began (@chunks-reviewer).
+  - Not repaired: **how long somebody has played on in it doesn't count.** As long as it is a guess it is as old as the copy it began from, so somebody who was there after that start, left, and comes back with their copy
+    has the newer one (@chunks-reviewer) [inferred; not seen]. Before this a guess didn't count at all.
+  - Not repaired: **what was deleted there since that frame is there again,** as with any older copy. The log says how many things went in with one and how many of them were deleted since (`Places::deleted_since`).
+  - **One chooses for all,** whoever has been there longest, and if they go or fall silent the next one, at once: the newest there is, and of two as old their own. The others have it from them, so all have the same one,
+    also where two were as old and not the same. They wait for the word of whoever lacks it too for up to 10 s (`LACKS_IT`), and ask them once more: nobody else can say that theirs is newer.
+  - Not repaired: how long somebody whose return is in still counts as apart (`waits_for_others`, for places of which this player had something before). In `l44-753a` that was 54 s for A and B [measured].
+  - Tests: `two_in_a_place_that_both_lack_don_t_wait_for_each_other`, `one_of_those_who_lack_a_place_takes_the_newest_version_for_all`, `what_was_here_before_a_joining_is_given_to_whoever_lacks_it_too`,
+    `an_older_copy_may_be_of_an_earlier_frame`, `two_who_began_a_place_from_the_same_copy_don_t_wait_for_each_other`, `whoever_began_a_place_and_left_is_not_waited_for_for_good`,
+    `a_place_over_which_a_guess_came_is_not_as_old_as_it_was_begun_from`, `a_place_that_began_empty_is_looked_for_if_somebody_began_it_from_a_copy`; [not run yet] the game `a_place_that_all_three_lack_goes_on_with_the_newest_version`.
 - **From when a copy is:** it was right when it came here and as long as this player had the cell, whichever is later. A place that went from memory
   because it is in the domain's file is as new as this player had it last, and one they never had is older than the session (0).
 - **The file is one of the copies.** Whoever has it brings a place for others at once only if nobody who is here had it later, whoever asks among them.
   Else those are asked first, and the file when its turn comes: then they say "not yet" and give it as any cell once it is in.
+- **What a copy says of things that lie elsewhere is no news of them** (`lies_elsewhere` in `stood.rs`) [@vdw-physics, @engine-architect]: the
+  floor of a hall that lies in a larger cell, a group that something hangs in, a crate that somebody carried off since. They go on as they
+  are at the frame from which on the place does, the same for everybody, and what leaned on them falls or is pushed in its minute. If
+  this machine lacks that floor's cell, or has the floor or the group only as a guess, the place waits for it, for 5 s at most
+  (`Places::waits_for`). Where nobody is, a copy whose floor has changed doesn't stand in: it waits until somebody comes.
+  [not run yet: `an_older_copy_goes_on_with_what_lies_elsewhere_as_it_is_now`, `a_place_waits_for_the_floor_it_lies_on`]
+- **If somebody is there already with an older copy of their own** [@engine-architect, @diverge-eng], the newer one goes in as of the frame at which the
+  first one came, and everything since is stepped again. If no state from then is kept any more, it goes in as of the next frame. Then what was
+  thrown or carried in meanwhile stays: from when a place is in use while a newer copy is looked for, the machine remembers what lay in it
+  (`Places::uses_older`, `Arrival::older`). What was moved there of the older copy's own things goes back to where the newer one has it, and what
+  was deleted of them is there again. [not run yet: `what_came_into_an_older_copy_stays_when_the_newer_one_comes`]
+- **A place beside a player's that nobody has stands in from such a copy, or empty,** and nobody is told before it's used [@chunks-reviewer]:
+  - **What lay in it is remembered from when it came in.** Whatever comes there after that stays when another copy goes in, a newer one or the
+    real one (`Places::uses_older`, `Places::came_into`).
+  - **As long as somebody is asked for a newer one, a use is only remembered.** Once they have said, everybody is told once: with the newer copy, which has
+    gone in by then, or with the one that stood there. After that nobody is asked for it any more. Whoever has a newer one all the same says so (4.5h).
+  - **It is no real state, also if somebody had begun the place before and is gone.** So it isn't given as one, nor stored.
+  - [not run yet: `what_was_thrown_into_a_place_that_stands_in_stays_when_a_newer_copy_comes`, the same `_when_the_real_one_comes`,
+    `while_somebody_is_asked_a_use_is_only_remembered`, `what_goes_into_a_place_while_somebody_is_asked_for_it_stays`,
+    `a_place_that_was_begun_before_stands_in_as_any_other`]
 - **What lay there then and lies elsewhere by now,** where somebody is present, stays where it is (`Places::handed_older`). Where nobody is, there can be two of
   it until the count of crossings settles that (regions, `40`).
 - **Their word is all there is,** as in 4.5m. Whoever has the place as it was last says so afterwards (entry `Here`), and then both count.
@@ -1178,13 +1394,79 @@ here: `pe_seams::noted` for what was noted, `pe_replica::replica::past` for a hi
 
 - **What is asked for** is somebody's notes from a frame on, or the history of some cubes from one frame to another, at most 512 cubes. Whose it is
   and who is asked are two things: anybody who has it may hand it on. Of somebody who was let in anew it can be their old game's.
-- **The answer** comes in pieces of 64 KB, up to 64 MB. With the first comes what it holds: up to which frame it is its side's alone, whether nothing
-  happened in it after that, the last entry of each chain in it, and which before those aren't. The member in whose game it was made signs
-  all of it, with the question.
+- **The answer** comes in pieces of 64 KB, up to 64 MB. They may arrive in any order, and each is kept by its number until all are here. With the first comes what it holds: up to which frame it is its side's alone, whether nothing
+  happened in it after that, the last entry of each chain in it, and what is held back, in runs of places, each with the stamp of its first
+  entry. The member in whose game it was made signs all of it, with the question.
 - **"Not yet"** says a member whose world hasn't come to the end of its own side. It is asked again. Whoever has nothing, or lets nothing be heard for
   four seconds, hasn't got it.
 - **At most four requests** are under way to each member, and eight of one member wait for an answer.
+- **A history is gathered beside the game** (`returning/giving.rs`), one after the other, from what is kept as it begins, and signed with what was held then. To gather it took 0.4 to 0.7 s for a cut of 40 s and seconds
+  for one of five minutes, and in the tick everything stood still for so long.
 - [I: not run yet.]
+
+### 4.5r What somebody who is gone leaves behind (every player holds the whole domain)
+
+Where only one player is, only they work out what happens; the others are told now and then. If their game crashes, or they leave, nobody can ever say more of it than what somebody has.
+
+- **Everybody says what they have of it with the end of that player's part** (`Parted::word`, in the entry `Gone`): up to which frame all that changed in their places is in, and
+  each place that they have as of later, by where they stood themselves or had asked. All of them (tens of thousands go into an entry): one left out would count as right for whoever has less.
+- **After that nothing of theirs goes in any more** (`World::is_too_late`): the others have been told what this player has, and with more than that it would keep another place than they do.
+- **For each place the newest of all that counts** (`Ends::word`), and what was done there after it never happened. It follows from the log, so it is the same for everybody, whoever was
+  asked first.
+- **If whoever had the newest is gone as well, the next newest counts.** With the end of somebody's part everybody also says anew what they have of those who were gone before them
+  (`Words::older`), since they may have been given some of it by then. From the frame on at which that end is known the word of whoever is gone themselves doesn't count (`Present::words_of`).
+- **Two sides that were apart** when somebody was taken out: each says by itself what it has. Once they are together the one whose word didn't count says it afterwards
+  (`Asked::late`, `Gone::late`), once, and from then on the newest of both counts. Nothing else of the end changes by that, since others have settled with it.
+- **Whoever has less has an old copy until they have as much** (`AsItWas::find_old`). They get it as any other answer: whoever has the newest knows the place from then on, and names it when
+  they are asked. Everybody asks at once as the end becomes known.
+- **From then on the place is right, though the one who is gone was there for longer:** time stands there from the end of their part on, for everybody alike (`World::stand_since_the_end`).
+- **What they had taken along** and nobody was told of stays where it was last seen: whoever worked it out until then keeps it, whoever says that it isn't there (`Ends::is_last_of`).
+- **Until the end is known** nothing is right there: they may only be silent, and come back.
+- **While somebody is only silent,** their places run as a guess where others come there. If several do who hear each other, the copy counts for all of them that rests on the silent one's later
+  word, and with the same word a lot decides (`ReplicaImpl::rests_on_later`). They ask each other once (`Exchanging::share`), and it is taken as of a frame at which both were there, so from
+  then on both work out the same. It stays a guess, as right as the word it rests on. It holds up no settling (agreement.md 3b), and it is saved as a guess.
+- **Whoever lets go of their own part** (4.5m) is still here and has the newest of it themselves. None of this goes for them.
+- [I: not run yet. `of_somebody_who_is_gone_the_newest_that_anybody_has_counts`, `what_a_player_who_crashed_did_is_as_the_newest_word_of_it_has_it`,
+  `whoever_had_the_newest_word_of_a_crashed_player_may_crash_too`.]
+- [I] **Open:** of somebody who let go of their own part and is gone before they went on nothing of this is said. The others only have what they were told of their last frame.
+
+### 4.5q Whoever's own part is wrong (regions)
+
+Something that others told, or a late action, may come when no state is left here from which it could be stepped again (replica.md 4.5). Then
+this machine knows from which frame on its part of the world is wrong, and says nothing more of it: it states no later frame. As it is
+still heard, nothing settles for anybody from there on.
+
+- **They go over to the world of somebody who is there** as in 4.5m (`Leap::lost`), but whether that one is ahead or not. Whoever is about to go
+  to another world themselves isn't asked. What they had to themselves goes in as it was at the last frame that counts.
+- **It is tried until it works:** there is no staying in a world that is known to be wrong. After a failure they wait 30 s.
+- **They give nobody a cell from after the loss,** and the states since the last settled frame stay until they have gone over: the one at
+  their last frame that counts has what only they had.
+  - **Their last frame may be one that had settled for somebody else, but not yet for them.** Then its state is gone, and the newest one
+    they still keep before it counts. All goes by that frame: what somebody else had between the two is theirs.
+- **With nobody there who has stated anything** for five seconds (somebody who is still joining has no world yet) there is no other version, and theirs counts as it is (`Replica::let_loss_be`): what was lost stays out of
+  it, and nothing waits for that any more. The same goes if everybody who is there has to go over themselves and does so first. Else
+  nobody would have a world to go to.
+- **An action from before one's world began** is handled alike (`lacks_an_action`): whoever lacks it gives nobody anything, since every state they have
+  is from after it, and goes over. If two lack one each, one of the two worlds counts without either.
+- **Whoever notices last has the world that counts** [@engine-architect, @chunks-reviewer]: if all the others are on their way to another world already, this
+  one counts as it is at once. Else the others would ask for good, and this player would have nobody to go to. Also if it still has a state from before
+  the loss: whoever begins with that asks for the places as of the next frame that is stated, and that is from after it.
+- [I] **Open, to be done before v0.4.0:**
+  - **An action by which somebody comes or goes** is never let be, since who is a member can't differ from what everybody has signed. If everybody
+    who is there lacks one, there is no way out: that world gives nothing and settles nothing. The log names it.
+  - **If whoever signed the missing action has left,** the others still see that the world they go over to lacks it, and begin anew each time.
+- **Whoever is only arriving** has nothing to end, and starts anew (4.5i).
+- **Whoever was on their way because they are too slow** (4.5m) and loses something too doesn't stay in that world either, though nobody is ahead
+  (`Leap::is_lost_too`).
+- **Of two who lose something at once** each finds alike who goes: the one whose part ended first, and in the same frame by the name
+  (`leap::goes_first`). The other one's world counts.
+- **The log says it** when it is noticed, and when they go over, with the reason: something that couldn't be stepped again, an action from before
+  the start, or that somebody's part ended and it became known too late.
+
+[I: `whoever_lost_something_goes_on_trying`, `whoever_is_slow_and_lost_something_does_not_stay`, `whoever_lost_something_goes_over_to_the_others`,
+`whoever_lost_something_keeps_what_only_they_had`, `somebody_joins_a_world_whose_loss_was_let_be`, `somebody_joins_just_as_something_is_missing_there`,
+`two_who_each_lack_an_action_from_before_their_start_settle_again`, `whoever_notices_last_that_something_is_missing_has_the_world_that_counts` and
+`of_three_who_lack_something_the_last_one_s_world_counts`, not run yet]
 
 ### 4.5k The course of a return (regions, step 4)
 
@@ -1193,46 +1475,354 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
 
 - **Gathering.** Everybody connected is asked for their notes and what their world holds (4.5j), from five seconds before the first action held back
   here on, or from further back if somebody turns out to lack something from before that. Whoever holds the same is of one side, whomever they heard.
-  What doesn't come within ten seconds counts as all where its player was; so does what still names an action that nobody has ten seconds later.
+  What was for others only doesn't tell two apart, as long as it may be: at the end of a chain each names up to where it was so (`Holds::passed`), but not of somebody whose
+  world isn't put together with theirs yet. Else two who are far from each other counted as two sides, only one of them was joined, and the other one brought a second return,
+  from states of before the first: what the returned player had deleted was there again (case 4). [not run yet: `whoever_was_not_meant_by_what_somebody_did_last_is_of_their_side`,
+  `what_was_for_others_at_the_end_of_a_chain_is_said_with_what_a_world_holds`, `what_somebody_did_apart_is_not_said_to_be_for_others_until_it_is_in`]
+  That all of somebody's is here may be known before how far their chain goes. So nobody says what their world holds before they know that of everybody on their side, but for ten seconds at most and not for whoever is gone or silent, and what is
+  known only later comes to what they say. Else the last action before a return is missing in one of the two, stays held back, and no state is left to begin it with: nothing settles any more (the small game on
+  the laptop). [not run yet: `what_was_for_others_right_before_a_return_is_said_however_late_it_is_known`,
+  `how_far_a_chain_goes_is_waited_for_before_it_is_said_and_said_later_if_need_be`]
+  What doesn't come within a minute from somebody who is heard counts as all where its player was; so does what still names an action that nobody has ten seconds later. The log then says whose notes the return goes without, for which action, and which places
+  count as theirs for that.
+  **An edit counts from any distance,** so where somebody was isn't all that stands for their notes (`Here::did_without_notes`, `Returns::did_far_away`). All held back edits are done once, in their order, to what both sides had as they
+  parted. For each one of whoever gave no notes that says where the thing was, where it went, what went along, and where something was made, and one that is refused for want of what others did in the meantime counts
+  where it would have put something. These places count as such in which somebody only acted from afar, not as such in which they were: nobody is asked for them, and whoever plans works them out. Without that such an edit was in no plan. Whoever
+  had got the notes in time had it, and somebody who was too busy didn't and never asked for it, and nothing settled any more for the two (`far_e6`, @world-model).
+  Only where notes are missing: it costs some 15 µs for each edit on the game's thread. *Known gap:* where this side's own notes are missing, its own edits from afar aren't named here; they are in its world. [`an_edit_from_afar_counts_though_nobody_noted_it`,
+  `what_somebody_made_far_away_is_there_though_nobody_noted_it`, `what_somebody_did_to_what_another_one_made_counts_though_nobody_noted_it`]
+  **What nothing here can date any more** (case 46, `l46-1052a`, `l46-1052c`): an action may be here, and still nothing says where its chain stood when the two parted, as that stretch isn't on disk. That never gets better. So after the same
+  ten seconds all histories, this machine's own too, are compared from the first frame on from which each of them can be placed (`Course::compares_from`), with everybody's notes, and the log names both frames. The parting itself is known all the same if
+  one of them names the first action that they lack, with its stamp. *Known gap:* if nobody does, what the two did
+  otherwise before that frame no return brings together; it shows only in the comparison of what is there now, and another machine that can still read it may plan from an earlier frame.
+  The two may then also see a first action that they don't share at a different frame each (`first_of_both`). Where only one version may stay, each could choose another one.
+  Whether a game that has ended did anything after its end is looked at too. If nothing here can date that end any more, the game counts as given without notes after the same ten seconds (`after_its_end`,
+  @chunks-reviewer): its actions stay as they are, and all places where its player was count as theirs. Whether they go in is still an admin's to say.
+  [not run yet, red without it: `what_can_t_be_read_any_more_holds_no_return_up`, `a_game_whose_end_can_t_be_read_any_more_holds_no_return_up`]
+  Whoever steps again only from a later frame on than the one at which their history became a mixture gives their notes and their history up to before that frame all the while, since nothing changes there any
+  more; the notes say that they end there (case 44, l44-757c: somebody stepped again without a pause, and the others' returns waited for a hundred seconds; case 4, l4-757d: for ten
+  minutes, for its history). Their own return is planned, worked out and put in meanwhile too, as long as it is as of an earlier frame. While notes are missing, the log says every 30 s
+  whose, and at theirs why they aren't given.
+  Whoever asks for notes names the frame that they have to reach (`ApartAsk::Noted`): the first end of any history that it knows of, its own or another's. Whoever steps again only from after that frame gives
+  them, whatever their own end is. Somebody who has everybody's actions in has none, and else said "not yet" for as long as it stepped anything again: in case 45 (l45-884) another player's return waited 18
+  minutes for that. If the two are compared up to a later frame after all, the notes ended too early, and the next question names that one (@engine-architect, @chunks-reviewer). [V, both red without it:
+  `what_was_before_the_frame_from_which_it_steps_again_is_given`, `a_question_for_notes_names_the_frame_that_they_have_to_reach`]
+  Whoever answers "not yet" is there, and steps its past again: they are waited for until thirty seconds after they last said so, a minute at least and five at most. So is whoever is heard and says nothing (`HEARD`, 60 s): their answer may lie behind megabytes of late actions. After ten seconds two went on without each other's notes, with ten thousand places each (case 45) [not run yet: `whoever_is_heard_is_waited_for_though_they_say_nothing`]: a busy PC may need more than one, and the other half of
+  the time until one of them goes (4.5s) is left for the return itself (@engine-architect). The time in which this
+  machine does so itself doesn't count (`Course::stands_still`). For everybody joins as of the earliest end that somebody's notes name, and whoever is left out takes theirs
+  with them: then each side joins as of another frame, and nothing settles any more (case 4). [not run yet: `whoever_says_not_yet_is_not_taken_for_silent`,
+  `the_time_in_which_this_machine_steps_again_itself_is_no_waiting`, `two_who_step_their_past_again_still_wait_for_each_other`]
+  Notes begin where whoever wrote them first missed somebody: whoever is asked from an earlier frame gives them from there on, and says so. Most often
+  all sides have the same up to there. A machine that can't say what it did itself waits, and after those ten seconds counts as all where its own player
+  was, by the trail of who was where, never as if it had done nothing.
+- **Notes that begin only after the parting** (`Noted::since`). Of the time before a joining, or before somebody came, or before it missed anybody, a machine has no notes, and
+  it says from when on they name all there was. Whoever never missed anybody has no notes at all, though the other one may have missed them. If nobody on a
+  side has noted everything since the first frame that not all sides share, all counts besides where these players were from then on, and where those
+  were who did something there and aren't here any more. Whoever only came later did nothing before. As long as one has noted everything, that names
+  all places in which anybody of the side was.
+- **Whoever holds what both sides did gives all of it, but not if they came only after the parting** (`Course::givers`, @world-chunks, @engine-architect). A newcomer begins with the world of one side. The other one's actions come to
+  them as to everybody, but nothing of what came of those from before their start. If they had begun to note since, both sides fetched every place from them and nobody worked anything out: what one side had done was given up for a
+  copy that never had it. So their world has to go on from before the parting: whoever is let in, also once more or after a crash, begins a new chain, and whoever goes over to the others' world has an end of their part, and
+  both say the same on every machine (`came_since`). Or they have said that they put the two together; and they don't say that they lack
+  the part of either. As long as anybody else holds what a side did, that side isn't joined by way of them either. Whoever got their start from a world with both in it has all of it too and isn't asked: that costs only that it is
+  worked out. [not run yet: `whoever_came_only_since_they_parted_gives_nothing`, `whoever_has_no_notes_at_first_makes_them_once_they_have_been_asked_for_a_while`]
+- **Notes that end too early** (`Noted::reaches`, @chunks-reviewer, @engine-architect). A slow machine may be behind the frame up to which the sides are compared. What
+  moves there until then would be missing from its notes, and nothing else names it: a box of theirs may roll into a place where this side did something too. So notes
+  say how far their machine had come, and all that its side did is here (`HoldsBack::side_here_to`), and whoever's end before that frame is asked again each second, for a minute from when that turned out. A machine that is behind itself
+  waits until it is there. [not run yet: `notes_that_end_too_early_are_asked_for_again`, `whoever_was_early_is_asked_again_after_somebody_else_s_silence`]
+  - **The same goes for what they say that their world holds,** which comes with the notes. Somebody is asked as soon as anything of theirs comes, some frames before they
+    notice that they hear the others again. Joined by that answer as of a later frame, each side left out the other one's last actions, and the two came to something
+    else (seen in a trace). [not run yet: `what_was_said_just_before_they_heard_each_other_is_asked_for_again`, `nobody_says_more_than_what_is_here_of_their_own_side`]
+- **From which frame the sides are compared:** the first action that one of the histories holds and another one doesn't, also if that lies before anybody was
+  apart from this machine: somebody may never have got to join what this side joined back then. By that frame (`Job::parted`) every machine sorts the
+  places alike. Each works them out only from where its own world has everything that anybody did up to then (`Job::apart`), and has its states from.
+  - **Whoever lacks an action says when it was** (`Holds::parted`, @chunks-reviewer). They hold it back, so it stays in their memory, while it leaves that of
+    whoever has it in effect after about 70 s. If both hold back the beginning of a run, and one has what came after it, that beginning
+    counts. It goes only by what the two say, so both find the same frame. A stamp that is too early costs work and does no harm. One that is too
+    late hides what was done before it, and the other side takes those places without it: whoever gives a history is believed about it anyway.
+  - **Known gap** (@chunks-reviewer): if one of the two answers before any action of a third one has reached it, it can't name them as held back. The other one then
+    goes by when anybody was last apart from it. It takes somebody joining the third one right before the two lose each other.
+  - **If `apart` is later than `parted`,** the other side's states of `apart` lack something. So a machine begins only with its own. It fetches a place of
+    which it has none from then (`Job::elsewhere`), with whatever hangs together with it, by where things went here and by what the others say.
+    Whoever still holds something back has the states from `parted` on and can work it out. They don't leave it to whoever is there: if somebody's notes
+    begin only after `parted`, everybody works out all the disputed places that they have. Each place needs a state of the frame from which it is worked out, also where
+    both are known to have come only later: whose notes begin late names nothing that came there before (@chunks-reviewer).
+  - **Something in a disputed place may be a guess for both sides in the states it would begin with.** Whoever has only just come into a world has guesses for some seconds, and may lose the others before
+    they end. Nothing in a small world ends one, so all of it was worked out for minutes, came to nothing at the end, and was tried again the same way, until the player was sent away and what
+    they had done was lost (case 44, 721: another player's hand, a kilometre away). So:
+    - **The small world looks before its first step.** What turned out to be right just as it is, on either side, is no guess (`is_known_by_now`). If one is left in a place of its own, it names that place
+      (`Ran::CantBegin`), and the return is planned anew without it, at once and without counting as a try. What is a guess only for a place that isn't there doesn't count: that one may still come.
+    - **Who works the place out then:** of those who were in it since `parted`, whoever has been there longest without a break, by the signed positions as of `parted`, which go along with a world that
+      somebody gives. So everybody finds the same one, however far back their record goes (@chunks-reviewer). They leave it to nobody, the others fetch it. If nobody was there, it is
+      the player on the side whose version would stay, with the smallest key. Whoever that is and has no guess there works it out as ever.
+    - **If they have a guess there too,** it begins with the first state of either side in which there is none. If there is no such state, it counts as it is: nobody knows better.
+    - **A guess that comes in only on the way, from outside,** shows as it is to be put in. If it was one before the small world began, the places it came to are named the same way.
+      Where such a place counts as it is here, since nobody knows better, the guess ends there: named once more, the next plan came to the same, five times (case 45, `l45-960a`).
+    - **Known gap** (@chunks-reviewer; for v0.4.0): if it begins with a later state, since there is no guess in that, what the other side did in the place before that state is lost.
+    - **Known gap** [@light-bounce; for v0.4.0]: if whoever is named has a guess there and only states from after `parted`, they leave the place too, and nobody works it out.
+      It is empty for nobody then: whoever had it goes on with what they had there before the joining, as with any place that nobody gives. That may be two versions, which the comparison by cell
+      (4.5h) settles, and what was done there apart counts only as far as the one that stays has it.
+  - **A place may be wanted before the frame it comes in at,** when somebody comes to it in which something of the small world lies already. Whoever comes there first often had only an old copy before that,
+    and then neither side has the place from earlier. It comes in as it was to, with the first state in which a side has it for certain, and what came to it by then waits (`Again::later`). The whole
+    return was given up for that, three times in one game, and another player was sent away for being gone too long (case 4, 730).
+    - **Known gap** (@chunks-reviewer; for v0.4.0): until it comes in, which was 43 s in that game, what this side did in it isn't in the result. If something waits there that is in the other side's state
+      too, that one takes its place, so a push that only this side gave it is gone. And the two sides may begin the place at different frames and come to different results; the comparison shows that.
+  - **If nobody of the two sides has notes from `parted` on,** nobody has the states either, and nobody is left to leave a place to. Each did so all the same, all three fetched the places in which
+    they had met, and a box that was put there while they were apart was gone from every world (case 44: in seven of seven such games, and in none of four others). So one of them works it out for all
+    (`Job::for_all`), whether they have the place or not.
+    - **Who:** of whatever hangs together, the one of those who were there since `parted`, by their signed actions, whose notes begin first. Of several that begin at once one on the side whose version
+      would stay, then the smaller key. If nobody was there, the same among all. That goes only by what everybody can see, not by what this machine has. It doesn't hold if somebody never missed
+      anybody or gave no notes, or if somebody on neither side has it from `parted` on: then nothing changes.
+    - **From what:** their own state. A place of which they have none begins with nothing (`Base::Nobody`): the others' notes begin later, or one of them would have been picked, so nobody can give a
+      state. Only if several begin at once is it the earliest that anybody has.
+    - **Where it goes:** into their world also if the place is still on its way there, since nobody else has it. If it began with a real state it is as old as that; if with nothing it counts as older than
+      any copy that somebody has (`Joins::for_all`).
+    - The others still work out what they can begin themselves, so there may be two versions of a place. Both have all the actions in them, and the comparison by cell (4.5h) settles it.
+    - **Known gap** (@engine-architect; for v0.4.0): what somebody did between `parted` and the first step of whoever works it out, and whoever does couldn't hear yet, is in nobody's world. It is up to
+      2.5 s, and half a second in the game it was seen in [I].
+    - **Known gap** (@chunks-reviewer, @engine-architect; for v0.4.0): in a place that began with nothing, what the others did to a thing that already stood there is lost. The thing itself stays as whoever
+      works it out has it, and what was made there is in it.
+    - **Known gap** (@engine-architect; for v0.4.0): if that place still isn't there when the return goes in, it counts as of frame 0. Then somebody far away who has a copy from before the parting has
+      the newer one, and what was made there meanwhile is gone with it. The other way round all that stood there would be gone.
+    - **Known gap** (@chunks-reviewer, @engine-architect; for v0.4.0): somebody has whole notes from `parted` on, but the place is still on its way to them. Then everybody leaves it to them, and nobody
+      works it out. To do: whole notes only count for a group of places if their owner was there since `parted`. Otherwise one is picked as above, and the owner leaves those places too.
+    - **Known gap** (@world-chunks, @engine-architect; for v0.4.0; read, not seen in any game): the machines may name different sides. If one counts somebody as on its own side who counts it as on neither, it may
+      leave a place to them that they don't work out for it. To do: whoever is picked must be one whose own plan has the same two sides.
+  - **What something came to from such a place** goes with it (`Job::take_what_was_reached`, @chunks-reviewer). Otherwise each of the two would fetch it from the other: the
+    one who worked it out since it was the other's alone, the other one since something came there. So whoever works out what the other side may have had to leave takes over
+    the places of theirs that it came to, if it has them from then, and names them. Whoever has one of those and works nothing of it out, since somebody else is there, fetches
+    it. If it hasn't, the other side keeps its own version, and what came there is in nobody's
+    world: it is counted (`Counts::nowhere`) and a line says so [I: not solved].
 - **R** is the first frame at which one of the histories became a mixture, over everybody who was gathered from. An end before which the two sides
   hold the same is older than their parting: it says nothing of it, and whoever named it counts as if their notes hadn't come. If no history is a
   mixture, R is the last full ten seconds as the gathering began. It begins only once everything stamped before R is here.
+  - As long as a return can't be planned, a line in the console says so every 30 seconds, with what it waits for (`Course::take_lines`).
+- **Whoever goes over to the others' world while a return is worked out, or waits to be** (4.5q; case 44) hasn't got their own history any more, and what they did after the end of their part counts for
+  nobody. If their part ended before R, the return is dropped and planned anew at once, by what everybody holds and says from then on; if it ended later, all they did up to R counts, and it goes on
+  (@chunks-reviewer, @engine-architect). They themselves say at once that a history from before that frame is gone, never "not yet". While it is only gathered, their notes are asked for anew.
+  - **Whoever's part has ended and who isn't in another world yet** (4.5q) answers only until that one stands beside theirs, and then not until they are in it: more than two minutes in case 4. So ten
+    seconds after the end is known here they are neither asked nor waited for any more in that return, and a line in the console says so.
+    [not run yet: `whoever_is_on_their_way_to_another_world_is_not_waited_for`, `whoever_goes_over_while_it_is_gathered_is_asked_anew`]
+  - Whoever gives nothing of a history for ten minutes though they are heard isn't asked for any more of it in that return (@engine-architect): each thing that the small world lacked after that took as long again. Until
+    then they may only be busy with a return of their own: then they say "not yet", or nothing while they gather it, one after the other. After a minute without a word it is asked for again under the
+    same number, so whoever is at it goes on, and the answer counts whenever it comes. It was one minute at first, and then the return went on as if that player had nothing.
+    [not run yet: `a_history_is_waited_for_as_long_as_somebody_is_heard`]
+  - Whoever isn't heard any more is waited for half a minute from when there was a link to them last: a link may be quiet for a moment, and in games it was for 5 to 20 s. If they are back by then, they are asked
+    again; whoever gives it has dropped what was asked of them. After that the return goes on without their history. Notes are asked for anew in any case (@engine-architect, @chunks-reviewer).
+  - If some of an answer is here already when it is asked for again, that is thrown away, and the request gets a new number: gathered anew, it may come to something else, and pieces of two answers put together
+    are signed by nobody (@chunks-reviewer). [not run yet: `a_history_outlasts_a_moment_without_a_link`, `a_link_that_is_quiet_for_a_moment_costs_nobody_their_history`, `two_answers_to_one_request_are_never_mixed`,
+    `a_return_is_out_of_date_once_one_of_them_has_gone_over`, `a_return_that_is_out_of_date_is_planned_anew_at_once`, `whoever_has_gone_over_says_that_their_old_history_is_gone`, `whoever_gives_nothing_for_ten_minutes_is_not_waited_for_again`]
 - **Two sides at a time,** mine and another one that holds something mine doesn't; those whose games stayed open first. When that is in, it looks again.
+- **It begins only once everything stamped before R is here,** and an author's count says that only up to where it has decided to whom its actions go (agreement.md 2,
+  `Carries::said_whom_below`): that takes some frames, for it goes by where things are at an action's own frame. Before that rule the last two to nine frames of the
+  other side came after the two were put together, in every return. They were held back then, and a second return had to go back to before the world that had just gone in.
+- **It ends** (`Course::give_up`). If nothing comes of it, for whatever reason, it rests for half a minute, and begins sooner only if somebody else is there or more is held
+  back. After three tries with the same players one version stays wherever both did something: that of the side that has the first action the two don't share.
+  Nobody is asked [the user, 2026-12-25]. **Only the side whose version that is gives up.** The others go on trying, find that all of it is in there,
+  and fetch what it has. So all come to the same, also where only one of them couldn't do it. After twelve tries they give up too. Everybody's actions go in all the same.
+  It is counted, and a line says in how many places. [I: if not even what belongs to no place can be worked out, it is tried on and on; nothing known leads there.]
+  - **Whoever gives up says so** (`Kept`, tag 38; @chunks-reviewer), once it is in there: in which places its side's version stays, which it has, and as of which frame. Everybody
+    who hears it fetches these places from there and doesn't work them out, also if their own part is in already (for two minutes, like any late word). For
+    both sides may give up: each try is as of a later frame, and by then another side may be the larger one. And a slow machine may come to an end with it after the
+    other one gave up.
+  - **If both said so,** the version stays of the side that holds the first action that the two don't share (its frame, then its author's key). That is the same on
+    every machine whatever frame each put it in as of. Of several of one side the earliest frame counts, or their versions would differ by what was done in between. It goes place by
+    place: what only the other side named is theirs.
+  - A word counts only for the same parting, and only in places that both sides did something in. It names who was on the other side: of three who all parted, the same first
+    action may stand between each two of them. So it counts only if the giver is on one of the two sides, and one of those named is on the other.
+  - **A thing is in one place** (`Job::gone`, @chunks-reviewer), here and where a script keeps one version: both had a box in place 5, one side brought it to 7, the other one to 6. If the
+    first one's version of 5 stays, the box is in 7. The other side takes it out of 6 as it puts its part in, and says that place without it. What else was done in 6
+    stays.
+    - **It goes by one side's history, the same one on both machines:** by that of the side whose version stays of the last place in which both had the thing. The notes
+      say where it lay as they begin (`Noted::lay_first`) and all places since. They begin before the two sides differ, so as long as both say the same it only went on alike
+      on both, and what both have in the same place in the end stays there. If the other side never moved it, or that side removed it, it is taken out here just the same.
+    - If that side brought it to a place of which the other one's version counts, it isn't there. Then it goes by the other one's history.
+    - What somebody only carried through such a place lay somewhere else at first, and what they made there and took along lay nowhere: both stay with them.
+    - A player's body is never taken out that way.
+    - **Known gap** (@chunks-reviewer): what the other side brought into such a place from one of their own and left there is in nobody's world. By the version that stays it is
+      where it came from, and that place is taken from the side that carried it off.
+    - [I: if nobody on either side has notes from the parting on, a thing may still be in both places, or its first place isn't the right one.]
+  - **More than two minutes later** nothing is worked out once more. Then the repair by cell (4.5h) is what is left, wherever two of them have the place.
 - **As late actions,** without a small world: the first action that isn't shared lies at most ten seconds back, no game had ended, and nobody
   began a place without its latest state.
 - **Else it is sorted** (`returned::sort`). What only the other side did anything in is fetched, and so is what somebody has already joined. What both
   did is worked out here if this machine's player is there, or it is up to this machine. What belongs to no place, such as members, rights and
   settings, is worked out every time, also without any cell.
+  - **A place in which one side only acted from afar is worked out on both** (`only_marks`). Such an action is refused, as whoever does it is too far away, but it leaves its mark on the thing it named (agreement.md 3b).
+    By the log nobody ever was there, so nobody is asked for the place: the other side kept its own without the mark, nothing fitted any more, and whoever had acted never counted like anybody again (797).
+    It costs the places that such actions named, each as it lay, since no time runs there. Not where something came in or left as well: that only one side has.
+    [not run yet: `a_place_that_somebody_only_acted_in_from_afar_is_worked_out_on_both`, `a_push_that_was_refused_while_apart_leaves_nobody_apart`]
 - **An admin's word** is needed for a game that had ended if its player was let in anew more than a minute after the parting and the game had gone on
   for more than three seconds after that (the user's ruling of a minute, as @engine-architect reads it; below three seconds nobody counted as silent,
   so those are the last actions before a crash). It is one rule, `HeldBack::needs_a_word`, for a return and for what goes in as a late action
   (`HoldsBack::take_over`), and it goes by the log alone: the parting is the first action of that game that was ever held back here, and the game's end
-  the last one that is here. So nobody is asked less because the returner's machine says that its game ended early, has the actions named by its new
+  the last one that is here. It is always needed for somebody who went since their return never got in (4.5s). So nobody is asked less because the returner's machine says that its game ended early, has the actions named by its new
   game, or names them a few seconds at a time. What goes in unasked after a longer time is counted. Until the word is settled the joining is told of in
   `Course::asking`, and others go on. R is then the word's frame at the latest.
+  **Nobody waits for it because somebody else crashed** [@engine-architect]. If two were cut off together and one of the games ended, what it had done
+  is part of the other one's history, whose game stayed open: it goes in with that, without a word, each action with its own author's rights. That
+  counts for somebody of whom something is held back here from no later than three seconds after the first action of the old game that is; whoever was
+  heard meanwhile can't have had it. What the old game did after the other one had lost it too is in nobody's history, and waits for a word by
+  itself.
+- **What others told meanwhile of its places doesn't count** (`LeavesOut`, `Arrivals::leave_out`). From the frame as of which a return goes in until it is in, minutes may pass, and the players ask each
+  other how places are and repair what differs, each by their own side's world. Stepped again on top of what both did, such an answer undoes the other side's part: a crate that somebody had deleted while
+  away came back at a player's, and from them at everybody's (case 4, g727b) [V, read in the consoles]. So of all places that the return says anything of, also those that are fetched, whatever came
+  since that frame goes, and they are asked for again. Once more (a late word) only those go in which this player has been ever since.
+  - **While a player's own return is under way, what others tell of single things as of a later frame than its own waits** (`ReplicaImpl::puts_words_aside`), from the plan until it begins to go in. Their world is replaced
+    from that frame on, and a slow machine had stepped it again from 8 to 27 s back for each such word, over and over: that took 5 minutes instead of one (case 45, `l45-1175b`) [V, read in the consoles]. Once the
+    return goes in, its world is stepped up to the present, and each word goes in shortly before that gets to its frame, but for what the return knows better. All at once they had the game stand still for up to 2.3 s: up
+    to 53 of them, 30 to 40 ms each (`l45-1195a`, `l45-1195b`) [V, read in the ticks]. If nothing comes of the return, they go in bit by bit, the oldest first. What is told as of the return's frame or before counts at
+    once, since the return begins with it. A word that waits counts as got, as any other whose state is here. [V, run: `what_is_told_while_a_return_is_under_way_waits_and_goes_in_at_once`,
+    `what_waited_for_a_return_doesn_t_count_if_that_knows_better`, `words_that_waited_go_in_one_after_the_other`, `words_wait_from_the_plan_on_until_the_return_goes_in`]
+  - **Also what was said from afar** (`far.rs`, `Shared::leave_out`), and with it everybody's word since that frame: not all of theirs is in any more. So once the return is in, everybody is asked again
+    from where their word stands in this world (`Exchanging::goes_back`; @chunks-reviewer).
+  - **What a return has worked out here is in no doubt** (`Walking::are_right`); once more only where this machine's player has been from its frame on, since elsewhere what others gave stays. All that came since the parting is put in doubt as a return goes in
+    (`Walking::changed_from`), since it was worked out without the other side's actions. That went for the places too that the return had just worked out with them: whoever had fetched them there got "not yet", and
+    all who stood in a large place waited for each other, for 47 s in one game and for 176 s in another (case 44, l44-753a, l44-750a) [V, read in the consoles, that this was the reason is I].
+    Nor is a larger place in doubt with all that lies in it, if a worked-out one does (@chunks-reviewer): whoever isn't done yet would give all of it as a guess, and the worked-out one would be a guess again.
+    And no copy that somebody begins such a place from counts over it, of whatever step it is: whoever begins one lacks it. Else the copy it had begun from here before would still be compared with theirs, and
+    it would be in doubt for good (loss game, round 2, @diverge-eng: what one player had put down was missing for another to the end) [V for the doubt and the two copies, read in the console].
+    Clearing a place out is an edit, which goes to all and is in what is worked out; no such copy stands for it. Test: `what_a_return_has_worked_out_here_counts_over_any_copy_that_somebody_begins_from` [I: not run yet].
+    Tests: `what_a_return_has_worked_out_here_is_in_no_doubt`, `what_is_worked_out_here_and_not_fetched_is_right`, `a_place_that_a_return_has_worked_out_is_in_no_doubt_once_it_is_in` [I: not run yet].
+    While this player's return is in and somebody else's isn't, for three minutes at most, a guess takes the place of nothing that is right here: whoever gives it may still have the world of before
+    (`right_since_return` in `cells.rs`; case 45, `l45-1175a`). What is lacking, old or a guess here comes in, and so does whatever somebody has for certain. Everybody who is
+    linked is asked whether theirs is in, not only those whom the return names (`Alike::may_be_out`): it is planned once enough notes are there, and whoever's weren't is often the last one. A guess that came in
+    before the return was even planned, as of a later frame, goes with it wherever the place is certain in the joined world (`Arrivals::leave_out`; case 45, `l45-1195a`).
+  - **Nothing counts that was asked for before the return was in,** whatever frame it is as of (`Walking::forget_asked`, `Cells::forget_asked`; @engine-architect). Whoever gave it may not have had their own return in,
+    and the frame doesn't show that: an answer about nine places as of a frame long after the return's, asked for before it and let in two seconds after it, brought a deleted tower back (case 4, l4-753d) [V, read in
+    the consoles]. So in the very tick in which the return's world is there, before anything goes into it, all that waits is dropped: answers held back while something is stepped again, those still on their way,
+    lists asked for (`Exchange::forget_asked`), older copies being looked for or stepped beside the game, and those read from the domain's file. What is lacking is asked for anew, which takes one way there and back.
+    Whoever is asked then and isn't done yet says "not yet" or gives a guess (`Walking::has_the_world_of_before`). A place that this machine wakes itself may go on: it only goes in if it is as it was when that began.
+  - **And what comes while its last steps are made** (`ReplicaImpl::leaves_out_now`): it would go into both worlds, and may be from somebody whose own return isn't in yet (@engine-architect).
+  - Tests: `what_came_before_it_goes_in_the_first_time_doesn_t_count`, `what_was_said_from_afar_of_a_return_s_places_doesn_t_go_in`, `after_a_return_it_is_asked_again_from_before_it`,
+    `what_was_asked_for_the_world_before_comes_to_nobody`,
+    `a_list_asked_for_the_world_before_comes_to_nobody`, `once_a_return_is_in_nothing_is_looked_for_that_was_before` [I: not run yet].
+  - **Nor does what was told of single things** (4.5), from the return's frame on: those that lie in one of its places in its own world, and those that went (`ByReturn` in `cells.rs`; @engine-architect, @domain-eng). Whoever
+    told of one had only their own side's world, wherever they had it: a box that somebody had deleted, and the tower that they had toppled, were back for everybody, since a third player had told of them for a later
+    frame before their own return was in (case 46, `l46-1107a`) [V, read in the consoles]. The same goes for what this player had decided of a guess that nobody has for real (`Ended::leave_out`), and for
+    what is told while the last steps are made. It goes in again once it is told otherwise.
+    What somebody tells of them after this player's return is in, but before their own is, doesn't count either (`Returns::others_not_in`): the returns of slow machines go in up to half a minute apart. Who that
+    is this player knows from asking for what their return came to (`alike.rs`), for a minute at most. They are asked each second, and say it at once, though something is stepped again there: that alone had taken half a minute (`l46-1107a`), and all that they told meanwhile
+    would have been lost (@chunks-reviewer). [not run yet: `what_is_told_of_single_things_before_the_tellers_own_return_is_in_doesn_t_count`]
+    **Known limit** [for v0.4.0]: what was right of it isn't told again, so a ball that somebody throws to where only this player is, in those very seconds, can be gone. [not run yet: `what_was_told_of_single_things_before_it_goes_in_doesn_t_count`,
+    `what_was_decided_of_a_guess_before_a_return_doesn_t_count`]
+  - **Nor does what comes along with another place.** An answer brings whatever is held to something in its places, wherever that lies, and with the largest places nearly all there is around somebody.
+    Those are no places of a return, so an answer about eight of them alone brought a deleted tower back two seconds after the return was in, and again each time those steps were made anew (case 4,
+    `l4-741-p4`, `l4-739d`). So whatever is held to something in a place that is left out stays away with its own place, which is asked for again (`Arrival::but_all_in`); of a floor, or a
+    group without a body that things hang below, only that one itself, if it lies the same in the world of the return. [not run yet: `what_hangs_with_something_in_a_place_left_out_stays_away_too`]
 - **Whoever was away once more while it was worked out** stays apart: only what the job was about goes in of theirs, and the rest is a return of its own.
-- **Where a script lies, one version stays,** in all cells that both did something in and that hang together with it (`course/together.rs`): what one
-  group lay in, where one thing went, and what lies next to each other. The rest is worked out. It goes by the two sides' notes alone, so every
-  machine finds the same cells, whatever of them it has. The version that stays is that of the side on which more players did something after the
-  parting, of two as many that with the lowest key; of a game that had ended an admin says which.
-  **A stopgap for trials**
-  [@engine-architect]: it goes against 4.3, where players with two versions choose. Once scripts run in the small world, only rare cases are
-  left, and there the players choose, place by place. It mustn't be reached once regions are on for players. Until then both versions are
-  saved, and both players read a line.
+- **Scripts run in the small world** ([@engine-architect], step B; `replica/again.rs`, `replica/script_runs.rs`). There they run as if all of the world were there. After each frame it is looked up what they went by, and what
+  isn't inside joins, as for an action or a touch; then the frame is stepped once more with it.
+  - **Of one that runs on something inside:** what it asked for by its id, what it did something to, and whatever is where it searched.
+  - **Of one outside, on the side that is right about it:** if it did something to a thing inside, asked for one that has changed, or searched where one is.
+  - **Each history says what its scripts went by** (`Notes::runs`, in the bytes of a history from version 3 on): by object, with ranges of frames. One at rest costs a line however long it lasts, 68 bytes for ten minutes and 58 kB for
+    a thousand objects [V, `ten_minutes_at_rest_cost_a_line_for_each_object`]; one that goes by its own rows alone costs nothing. A search that moves has a box a little larger than it is, so there is a new line every few metres.
+  - **What lies far away and at rest costs next to nothing** (`replica/by_what.rs`): the lines of a side are looked up by what they name and by where they searched, so a step goes by what is inside, not by how many objects with
+    a script there are. 4,000 far away that search around themselves: 0.25 to 0.29 ms a step, 4,000 without a script 0.21 to 0.22, nothing 0.11 to 0.14; with all lines gone over it was 16 to 29 [V,
+    `what_scripts_at_rest_far_away_cost`, Windows, one run]. The same are found as by going over all of them [V, `the_same_are_found_as_by_going_over_all_lines`].
+  - **What it doesn't do:** what scripts may use together isn't looked at, and in the small world fewer of them run. What was a guess on its side has no line. A pure link outside that reads something inside doesn't run while
+    nothing changes, so it has no line either, and doesn't join when that something changes: it is due in the next step after the return, and its value comes right by itself, but what came only of a value in between is missing (a
+    counter that would have gone up twice) (@chunks-reviewer). A method called on another object that searches there counts as a search of its caller's, around the caller.
+  - **It still ends with `Failed::Scripts`** if a script elsewhere did something to a thing that lies in no place and nobody's notes say which. Whoever lacks a module is refused, and tries again later. After that one version stays, as below.
+  - **An old game** in which a script lies still asks an admin which version stays.
+  Tests: `again/scripts.rs` in pe-diverge [V], `a_place_with_a_script_is_worked_out_like_any` [V]. Before, one version stayed in all cells that hang together with one in which a script lay: with one
+  script a kilometre away that was nearly everything two had done apart (case 45, `l45-818`) [V, read in the consoles].
+- **Where a place can't be worked out, one version stays** (`Did::Cant`: a script that can't run along, or whoever gave up), in all cells that both did something in and that hang together with it (`course/together.rs`): what one
+  group lay in, where one thing went, and what lies next to each other. The rest is worked out. The version that stays is that of the side that has the first action the two don't share. It goes by the
+  actions alone, so every machine finds the same; of a game that had ended an admin says which. Both versions are saved, and both players read a line. It goes against 4.3, where players with two versions choose, place by place; only
+  rare cases are left for that.
+  - **Only the side whose version stays puts its own in, and says where** (`Kept`, as whoever gives up). The other one waits, looks again after half a minute, and once that is in it fetches what is
+    disputed from there, like after somebody gave up; what it lost it knows by that word. After four times as many tries as elsewhere it gives up itself. For the two may take other
+    places for disputed: whoever got the notes too late takes all where the other player was. Each going by its own list left places to the other one, and nobody had them (case 45,
+    `l45-818`; @world-chunks, @engine-architect).
 - **Before anything goes in, everybody says where things went** (`course/went.rs`). Each works out only the disputed places its player is in, or that
   are up to it. But with both sides' actions a ball may roll on from one of them into a place where it was on neither side, and whoever has
   only that one can't know.
+  - **Also what went from one disputed place to another one** (`went::to_say`), though both are disputed for everybody. Somebody may work out only the second one: whoever is only there, or comes later, when whoever was first has
+    all of it in and gives everything but that place. By themselves they see nothing come, as in neither one's own history it did, and their version counts where they are: a crate that both had pushed was in no world any more
+    (@api-eng, `what_goes_where_only_one_of_them_was_with_what_both_did_is_there`; `what_went_from_one_disputed_place_to_another_is_worked_out_in_both`) [V: the second one, and the game but for its third part, whose limit of 10 s is too tight: a place comes after 14 s there]. If there are too many such groups
+    to be named, only what came to a place that isn't disputed is.
   - Once a small world has come to R, its machine names groups to everybody connected (tag 34): the disputed places that something went between, and
     every other place that anything of theirs left or came to since the parting, on either side or now. It goes by what happened, not by
     whether it came out otherwise. Whoever comes in meanwhile hears it as well, and whoever has nothing to join says so.
   - Whoever has one of these places, or works out one of the group, adds the group's disputed ones to its own and works from the parting once more, as
     of the same R. So does a machine whose own small world comes to a disputed place that it didn't work out. That can go on, but the
     set only grows; after the third time all disputed places are worked out at once.
+  - **If a machine works any out and leaves at most 256 to others, or fewer than it works out itself, it works those out too, from the start** (`Job::take_the_rest_too`). Something nearly always went into one of
+    them, and all was stepped once more for that: 16 to 36 s, for 20 places among 280 (case 45). At first only "fewer" counted: 41 of the 48 returns in cases 44 to 46 that worked out 7 to 61 places and left 15 to 62 were
+    stepped two or three times. The time goes by the steps, hardly by the places: about 20 s with 16 places as with 64 [V, read in 390 returns' consoles]. The limit was 64 until a machine
+    left 117 to others and stepped all of it twice, 175 and 158 s, for 15 of these (`l45-1157b`). In 728 returns a step took 3 to 5 ms at the median, with up to 16 places as with more than 512
+    [V, read in the consoles]. Beyond 256 it stays as it was: somebody far away may have a quarrel of their own there. A machine that works out nothing doesn't begin to for that. The console says each time why it is worked out once more, and for which places. [not run yet:
+    `the_few_places_that_are_left_to_others_are_worked_out_from_the_start`, `up_to_256_places_are_worked_out_in_one_go_and_more_are_left_to_others`]
   - It goes in once all have said it, or after ten seconds without a word from somebody. Whoever is still at it says so every three seconds.
   - What somebody says only after that still counts for two minutes: it is worked out once more from the histories of before, which are kept for that, and
     goes in as of the same frame.
-  - **Until two have the same, they compare nothing:** at R the hash over the actions that both were to have takes in the disputed places from which
-    anything reached a place that both had then (agreement.md 3b). Somebody who had none of them isn't held up.
+  - **Until two have the same, they compare nothing, but for two minutes at most:** from R on the hash over the actions that both were to have
+    takes in the disputed places from which anything reached a place that both had then (agreement.md 3b). Somebody who had none of them isn't
+    held up. In statements of later frames than two minutes after R, as long as a late word counts, they aren't in it any more, whatever made
+    them differ. Then the two compare what they have: if it's the same they are one again, and if some places differ, those are put right by
+    cell (4.5h), also while the returner doesn't count yet. [@engine-architect]
+  - **Whoever fetches from somebody who has joined the two already** puts it in as of that one's R, if it isn't later than their own, and takes over
+    the groups that one has said, with what they came to. So both reckon with the same.
+    A place that they name and don't have themselves they can't give with what came to it there: that is worked out here, from where it came,
+    if this machine has the place (@shader-reviewer). What they said of earlier joinings since the parting counts as well.
+  - **Whose notes came too late** (more than a minute): whoever lacks them takes all places where that player was for disputed, more than the
+    others do. If they name one the others don't know of, those work it out too, but only if one of those the return is about was there
+    between the parting and R, by what they signed.
+- **If somebody else falls silent before all here are one again,** their return begins at the R of the one before (`Returns::shares_up_to`): up to there this world
+  has what everybody here did, and its states from before that are gone. It doesn't if they fell silent before that R and the return didn't count them. As long as it went by the first
+  parting in any case, there was no state to begin from, and the return came to nothing every time (`NoState`).
+  **Unless that somebody hadn't all of it in yet:** then they share less with this world than everybody else here does. A, B and C: C was away, and B has put C's part in, while A is held up with it. If A drops out now,
+  B's world and A's part at C's parting, not at R. So as long as anybody who is heard says that somebody's part isn't in yet (`Stating::lack_a_part`, by `With::not_in_yet`), a machine keeps its
+  states and notes from before that return, as it does while somebody is away (`Job::keep`, decided as the return is planned), and doesn't count all as together. It costs what being away costs, until that one is done, and for ten minutes at most: whoever states nothing any
+  more goes on saying what they said last. Without it
+  B never got what A did after dropping out: each return came to nothing (842). [not run yet: `what_one_of_three_never_got_to_join_isn_t_lost_when_they_drop_out`]
+- **What was thrown into a place that isn't here** [@engine-architect, @chunks-reviewer]. A thing stops there, since nobody is there, and is a
+  guess on the machine that knows of it. It stays until some place holds it for certain:
+  - **Each side says which places it only knows of** (`Noted::lacks`). Such a place is worked out from the other side's version. Nobody fetches it
+    from them (`Noted::gives`).
+  - **If neither side has it** (`Base::Nobody`), each works it out, begun with nothing, with what went there on both sides. It isn't here afterwards
+    either, and the things wait in it as guesses. If only one side threw something in, whoever threw it keeps it.
+  - **If both began the place with nothing,** it is worked out from nothing, with all that both did. If they began it from copies, or one of them did
+    and the other only threw something in, it goes on from the first kept state of the newer version, with what the other side made there or
+    brought there.
+    What that side did there **on purpose** before that state (an edit, or an admin's `Clear`) counts at its own step
+    [@engine-architect]: what it is about joins by itself, before its place is there (`Again::before_it_began`), so that what
+    both did to the same thing is in its order. As the place comes in, what is here and is another by then stays as it is, and what went stays gone
+    (`is_newer_here` in `cells.rs`; case 45: a deleted box was back for everybody). [not run yet: `what_was_deleted_before_its_place_began_stays_deleted`,
+    `what_was_done_on_purpose_before_its_place_began_counts`]
+    **Known limit** [@engine-architect, for v0.4.0]: what followed only from pushes, hands and scripts there before that state isn't in it, so a
+    box that somebody carried there lies where the other side has it; nor is an edit on what was a guess for whoever made it. The console says how
+    many changes of whom on which things, and names the edits among them (`WorksOut::dropped`); `ReturnCounts::dropped` counts them.
+  - **Whenever a place begins here,** empty, from an older copy or from the file, what waited there comes in with it, gets the minute it missed, and
+    is no guess any more (`begins` in `from_file.rs`). If the place's real state turns up later, what had waited there before comes along
+    (`Again::waited`).
+  - **If somebody else began the place without knowing of it,** no copy of theirs takes the thing away, however often one comes and whatever else
+    made it a guess (`waiting` in `cells.rs`): it was a guess since before the place began. It stays one until they have been told, as soon as
+    one of them has the place in the ring around their range or is present there (world-model.md 3.5b), and say so. The same
+    where the place begins here and the thing was a guess before it got there.
+  - **If the place comes in standing still, by nobody's word,** since it lies in the ring and nobody has it, what waited there stands on in it as
+    it was, with a mark that says since when, and is no guess any more.
+  [not run yet: `what_waited_in_a_place_that_comes_in_standing_stands_on`, `what_waits_in_a_place_that_somebody_else_begins_stays`, `what_was_a_guess_before_waits_too`,
+  `what_both_threw_into_a_place_that_neither_has_waits_there`, `what_waited_in_a_place_that_was_never_here_stays_once_it_begins`,
+  `what_waited_in_a_place_stays_when_its_real_state_comes`]
+- **A place that was worked out is right up to the frame as of which it goes in** [@engine-architect, @world-chunks] (`put_worked`), whichever side's state it began with, and however long that side had
+  had it: the state was right there, and all that both did in it since is in. Only one that began with an older copy is as old as the copy (`Worked::since`): somebody may have been there after it. What
+  the other side did while the two were apart makes nothing old (`Trail::joined`).
+  - **Why not as old as the state it began with,** as it was until 2026-12-26: whoever had come there after the other player then took their own for old. They looked for a newer one, gave theirs to nobody,
+    and took what the other one still had from before the return. A box was gone from every world (case 44, `l44-739c`).
+  - **What this player had in a place that is fetched is right only up to the parting** (`own_in`), however long they were there afterwards: what the others did from then on isn't in it. It goes on, if nobody
+    gives the place, and anybody's newer one takes its place.
+  - **Whoever was to give it has gone before it came** (`Course::takes_over_from_the_gone`): all of the other side who had been there since the two parted, and nobody else has all of it in. What they did there is in the log here, so the return
+    is worked out once more with those places, from this machine's own state of when they parted, as a late word has it done. Else an old copy went on as right, without what they had done there, for everybody who stayed and without a
+    word: a crate that somebody had thrown lay where it had been (`far_e3`, @world-model). It is looked at once a second for five minutes after the return is in (`TO_COME`), as long as a place is still to come from them: only what somebody gives for certain counts as come, by whichever way (`Walking::is_given`), and not the old copy that goes in after a minute so that settling goes on, nor another one's old copy that somebody passes on after the place began from it. Of several places only those that can begin here are worked out, and the log names the others. What is worked out wins over that one, also where somebody has walked in since and it is awake: it wakes anew from what was worked out (`still_is`). While it is on its way in no old copy goes in on top (`Walking::go_without`). All from the return on is stepped once more beside the game for it, three times at most; what can't be had in the end is said in the log. Nothing changes as long as one
+    of them is heard. [`a_place_whose_giver_has_gone_is_worked_out`]
+  - **Of such a place nobody can know that nobody gives it, until all who are linked are one with this side** (`waits_for_others`): whoever still puts the two worlds together isn't asked, and can't say
+    what came of it. So it waits for them, however long that takes. Any other place that a player comes to waits a minute for them at most. [For v0.4.0: show this player's old version there meanwhile, as
+    a guess (@engine-architect).]
+  - **Known limit:** if it turns out only later that a third player was there between that state and the return, and neither side knew it, nobody looks for theirs. If they come back, that is a return of its
+    own, and it counts then.
+  [not run yet: `a_place_that_was_worked_out_is_right_up_to_where_it_goes_in`, `what_was_worked_out_is_newer_than_what_anybody_had_before`, `whoever_still_puts_it_together_is_waited_for`]
 - **A late word on who had a place last** [@engine-architect] (`course/starts.rs`). The places that somebody had used without their real state begin
   from the newest there is, and which that is follows from everybody's signed actions alone. If one of these comes only after the return went in, this
   machine may have taken another state. So for two minutes it looks once a second whether its log names another now; that costs nothing as long as
@@ -1244,7 +1834,7 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
     whoever got them from here has the wrong ones still. **Where the player had left and come back,** nobody here knows what was done in
     between, so what came then stays, and the repair by cell is left with it.
   - What is compared with is always what is in. If it comes to nothing the second time, it is tried again after half a
-    minute. What never went in, as when somebody comes back while it runs, is counted as too late. If a script turns out to lie in it, one version
+    minute. What never went in, as when somebody comes back while it runs, is counted as too late. If it ends with `Failed::Scripts`, one version
     stays, as at the first time.
   - Whoever got one of these places from this machine since is told that it is another now, and asks for it again (4.5g). What was given is
     remembered for four minutes.
@@ -1255,6 +1845,16 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
   game. For those seconds the log is ahead of the running world, so nothing goes out by the log: a joiner, a request for notes or for a history gets
   "not yet", statements go by what the running world was stepped with, and a game that is closed is saved as before the joining. If the small
   world comes out open, nothing was taken in.
+- **The small world begins at this machine's own newest state from before the parting,** also if the other side gives its history only from later on: it gives it from the first
+  action on that the two don't share, and that may be long after, if nobody did anything for a while. All actions before that are shared, so this side's own notes name
+  what the other one's would. [not run yet: `it_begins_before_the_other_side_s_history_does`]
+- **Each place begins at a state that both sides have,** from after both partings, and those are never the same frame. So for ten seconds after somebody fell silent
+  every machine keeps a state each half second, at the same frames; after that one in ten seconds. The first of them is the last one from before the parting, and all is written down
+  and stepped again from there: both mostly go on acting without a pause, so the first action that the two don't share comes right at the parting. The other side is asked for its history from this machine's own newest
+  state on: whoever parted later has some that the other one lacks, and a history that begins at one of those would go with nothing here (@chunks-reviewer). What both did in
+  between the two partings, if there is such a frame between them, still can't be worked out: then one version stays after some tries. A silence is noticed only after some seconds, and all since the parting is
+  then stepped again beside the running world: that re-run keeps the same states and hands them over. [not run yet: `what_both_did_soon_after_unlike_partings_can_be_worked_out`,
+  `what_both_did_after_the_close_states_can_be_worked_out`, `what_both_did_before_they_noticed_can_be_worked_out`]
 - **If the small world comes out open,** or no state from before the parting is left, nothing goes in, and it is tried again after 30 seconds, or once
   somebody comes or goes.
 - **How it goes in** is in world-model.md 3.5e.
@@ -1294,10 +1894,14 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
   alone and do nothing with the other's. What went in as late actions is told of nowhere.
 - **The driver** is `pe-app/returning.rs`, one step each tick after the cells were looked at:
   - Whoever is asked for notes or a history signs it, and says "not yet" while frames are being stepped again, while it isn't known what its world
-    holds, or while its log is ahead of its world. Nobody answers for an old game: whose player let it end has no notes of it any more, so it counts
+    holds, or while its log is ahead of its world. Also of a time that its world hasn't come to: else a slow machine would sign that nothing
+    happened there. A request for a history that ends before it begins isn't heard at all.
+    [not run yet: `nobody_says_what_happened_in_a_time_that_has_not_come_yet`, `nobody_asks_for_a_time_that_ends_before_it_begins`,
+    `what_somebody_asks_for_ends_nobody_s_game`] Nobody answers for an old game: whose player let it end has no notes of it any more, so it counts
     as everything where that player was.
   - Of the other side's history everybody on it is asked, each for the same places: each gives only what they were present for, so one alone may lack a
-    time. Whoever says "not yet" is asked again for up to 20 seconds. A history that became a mixture before R isn't used, nor is one that doesn't go
+    time. Whoever says "not yet" is asked again for up to ten minutes, and as long an
+    answer may take to begin: the request may lie behind megabytes that go the same way. Without somebody's history the small world comes to something else. A history that became a mixture before R isn't used, nor is one that doesn't go
     with this machine's: its giver isn't asked again until nobody is held back any more.
   - The small world is stepped on a thread of its own below the game's priority, and so is putting it together with this machine's own world of R.
   - `take_in` and the start of the steps from R to the present are in one tick. If those steps end without having gone in, they are started again: the
@@ -1305,6 +1909,20 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
   - Whoever is too slow meanwhile and goes on in the others' part (4.5m) waits with that for up to 30 seconds after the actions went in. If they
     go over, the return is dropped, and what is still held back is looked at anew in the new world.
 - [I: not run yet.]
+- **Once whoever was cut off is heard again, a player gives nobody places from far away until the two are put together** ("not yet"). Not while they are simply away. What they have up to the present is still one side's world. Somebody else of
+  their side may be done already and would take it for the newest, and they would later take it back from them. Only whoever is leaving gives what they have.
+  - **Whoever comes to a place meanwhile is given it as a guess** (`Says::Guess`), so that they stand on something. It stays one until the giver is put together with whoever was cut off, tells
+    them so, and gives it once more; nobody gets it from whoever has it only as that. While they have it, they don't settle.
+    The giver works such a place out in their own return, also if somebody has it in already: whoever came has only the guess by then, and whoever isn't there doesn't give it. What that return
+    is to fetch isn't given any more to whoever has a version of their own. If working it out comes to nothing three times, the place is fetched like the rest. All of that also holds for each place in a larger one that was given with all around it. If whoever came leaves it again, only the larger one is asked for from afar, and not each place in it (a known gap). Not done is also whoever has everybody's actions in and whose world with them isn't the one that is played in yet. An older copy of a place isn't given either as long as the giver isn't done: they say "not yet", and whoever asks waits and keeps their own until the giver says how old theirs is, or is gone. Whoever has nothing there is given it as a guess.
+    If they walk off before that, the place is fetched from afar, of whoever has it for certain.
+  - **Whoever asks gets no more than that, those who come back too, until this player's own return is in** (`Walking::is_coming_back`; @engine-architect). Whoever has theirs in may count this player as put
+    together already, since that goes by the actions alone: in 13 of 165 returns they did before this one's was in, for up to 68 s [V, measured in the consoles]. What both sides did in one place isn't in
+    the world of before, and taken for certain it would be gone for all (case 45, `l45-1123c`: eight things that somebody had built while they were apart). [not run yet: `the_world_of_before_ends_as_the_new_one_is_in`]
+  - *A known gap:* whoever joins meanwhile and asks this player for the whole domain gets the world of before for certain. (v0.4.0: they get it from somebody who is put together with everybody.)
+  - *A known gap:* whoever was cut off drops out again after somebody else is done and before this player is. Then nobody is heard again any more, and this player gives their world of before as
+    right, near and far. (v0.4.0)
+  - *A known gap:* somebody hears whoever was cut off again, and is done, before this player hears them at all. Then this player still gives them the world of before.
 
 ### 4.5l Cells that only the other side had (regions, step 4)
 
@@ -1338,6 +1956,68 @@ merged, with a line that says so [the user's ruling, 2026-12-22]. `pe-app/their_
   in their own side's world, without that line.
 - **If it can't be had** within 30 s, they go on seeing their own side's, and it is tried again after another 30 s. If the machine falls 10 s behind
   with two worlds, the one looked at goes first.
+- [I: not run yet.]
+
+### 4.5s The way out of a return that never gets in (regions, step 4)
+
+A return (4.5k) may never be planned, be tried without end, or go in and come out otherwise on each side. Whatever the reason, the two don't count as one then, and nothing settles any
+more. So one side goes on in the world of the other. `pe-app/way_out.rs`:
+
+- **When:** somebody is heard again, and two minutes later they are still held back here (agreement.md 3c). The time begins anew if they lose each other once more. While what
+  they did apart still comes in no return can be planned, so the two minutes count from the last of it, up to five minutes in all. While a return is being worked on
+  they have five minutes too, whether it gets on or not. Once it is worked out and waits to go in, or is in, they have nine: the others may still be at theirs, and until these are in too the two
+  don't count as one (`whoever_tries_has_five_minutes_and_nine_once_it_goes_in`, `whoever_has_theirs_in_waits_for_the_others`). That holds too once nothing of the others is held back here and only their word says that they lack
+  this player's; and in the first minute after that nobody goes by such a word, since it may be from before theirs was in (`nobody_whose_return_is_in_goes_by_an_old_word`, not run yet; `l45-1157b`: sent away 7 s after theirs was in). In case 4 (739) one was thrown out 0.16 s after theirs was in, and the others
+  had theirs 24 s later. After one that came to nothing the next one has a minute to begin, within the five. Not while a player goes over to another world anyway (4.5m).
+- **A return that can't work holds nobody up** (`Returning::cant_work`): its tries don't count, and they go after the two minutes. That is so if it didn't go in twice for one of the same guesses, unless there are fewer of
+  them than the last time and places to leave out for the rest. As of which frame it was to go in doesn't matter: in `l45-1050e` that was another one each time, and a player stood in everybody's way for six minutes.
+- **A return stops early for a guess that nothing ends any more** (`Returning::stops_early`): something in one of its places has been a guess there for 600 frames, and all that it was to begin with is in. It counts from the step in which it became one there, not from the frame
+  that the guess names: one that came over from beside had been one elsewhere for long, and stopped it at once, twice in one return (`l45-1221a`). The place is left to others, and the rest is
+  planned anew at once instead of at the end, a minute or more later. It names only what made it stop: any other guess may still end by itself. Such a try doesn't count as one that didn't go in. After two since the same parting
+  the next ones go to the end and count as ever, so that one which would always stop at the same place is given up. [@engine-architect, @chunks-reviewer; case 45, `l45-1050e`; not played yet]
+- **Whoever goes last** counts as one with whoever stays, and so does somebody they are apart from. The one with the higher key goes, a minute later than otherwise: after six minutes, or three if their return can't work
+  (`tries_that_can_t_work_don_t_hold_up_whoever_goes_last`) [not run yet].
+- **Whether a return still gets on** (`Returning::gets_on`, @engine-architect), for each reason for which it can stand still:
+
+  | It waits | It gets on |
+  |---|---|
+  | to be planned: for notes, or for actions that were never sent here | yes |
+  | until this machine has stepped its own history again | yes |
+  | for this machine, which works it out | yes, however slow |
+  | for somebody's history | yes, as long as everybody who is asked is heard, or was within the last half minute; else for half a minute after something last came of it |
+  | for the others' word where things went, or to be put in and stepped up to the present | yes |
+  | since there is nothing to plan, or half a minute after one that came to nothing | no; the next one has its minute |
+
+  In case 4 (747) one was sent away after 307 s while they waited for the history of somebody who was busy with their own. [not run yet: `what_stands_still_for_a_reason_gets_on`,
+  `whoever_waits_for_somebody_who_is_heard_isn_t_sent_away`, `nobody_goes_while_their_return_is_being_planned`]
+- **Who goes:** whoever isn't on the side of the player who opened the session: that is their home as a rule, and their game saves it. They are the only one who has been a member since frame 0,
+  and everybody's table says so. If they aren't there, or it can't be told, the side with the lowest key stays, of those who were in before the two parted. The number of players on each side isn't
+  asked: where three are apart from each other, nobody knows whether the other two are one, and all three might go.
+- **Who is on which side** goes by what is held back, not by who has a link: whoever is heard only through a third player counts too. There has to be a link to one of the others, though.
+- **The two may know different things,** as when whoever opened the session left and came back while they were apart. So the side with the lowest key of all, if it is the one to go, goes only a minute
+  later, and not if the other one is gone by then.
+- **How:** their version is saved as one of their own under Domains. If that can't be done they stay, read why, and it is tried again a minute later. Before they go it is asked once more
+  whether they are still to: a return may have gone in meanwhile. Then their game leaves and joins again, at an address of whoever stays if one is known, else at the one it came by. If that fails they are at
+  home, and can try again. So the others are free at once. What was done apart stays in the log as an old game's, and an admin can still have it put in.
+- **Their leaving says that they go this way** (`pe_seams::is_out`, one more byte at the end of the `Leave`), so all others know it from the same entry [@engine-architect, after @provenance-eng's finding]. From there on
+  what they did apart needs an admin's word (`HeldBack::out`), however short the two were apart, whether they come back or not, and before they do. A return that somebody is in who goes, and that is being worked out or waits to go in, is dropped, and planned
+  anew with whoever else it was with. What the one who went did goes in with it only as far as one of those has it in their world, and the rest waits for a word: so it is the same at everybody, whoever their returns were with. Before, it was only dropped once all of
+  them had gone. In `l45-1285h` W's return was with two, one went, and W had marks to the end that nobody else had. As long as nobody goes this way none of it does anything. One that is
+  already going in goes on, and so does one that is worked out once more after it was in. Whoever had dropped it and then finds that somebody else has all of it in their world puts it in without a word, or the two would never have the same world. They look for that every ten seconds at first and every half minute after a minute, for ten minutes in all (`OUT_S`): it may be in only minutes later on a slow machine, or at a third one who takes it from that one. They don't look while their machine steps its own history again: in `l45-1285h` it never came to that for ten minutes, as the machine was up to 364 s behind. Whoever just leaves in the middle of a return
+  says nothing of the kind, and theirs goes in as before. Nor does it hold if the leaving never arrives: then they count as away, and what they did goes in as any return once somebody hears of them.
+  Before this, nothing told the others until the player was let in anew: they planned the return in between, and had to settle two minutes of it again. [V: `a_return_is_dropped_once_they_go_out`,
+  `a_return_is_planned_anew_once_one_of_them_goes_out`, `what_is_going_in_or_was_in_goes_on_once_one_of_them_goes_out`,
+  `what_somebody_did_apart_waits_for_a_word_once_they_go_out`; not run yet in the engine: `two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same`]
+- **Whoever crashes after somebody has joined them** (`Course::joined_since`): somebody else was too busy to do so while they were there, and looked only once afterwards, when nobody had it in their world yet. Then the
+  two had other worlds, and nothing settled (`goes3_crashes_late_planned`, @world-model). Now they look again once anybody says that they came to the end of a return since then: as soon as nothing is under way and nothing rests after a try that failed, then as often and as long as for whoever went this
+  way. They take in from there what the one who crashed did, with nobody asked, also if that one is in again as a newcomer by then: whoever joined them can't take it out any more. Without such a word an old game
+  waits for an admin as ever, and a word that an admin has said and that has settled counts as ever, too. For whoever was sent out nothing changes by this. [V in the model: `what_somebody_did_who_crashed_goes_in_once_somebody_else_has_joined_them`]
+- **What nobody saves** is gone with it: a world that is no home has no versions, and the player's line says so.
+- **Whoever is one with everybody lost nothing** (`way_out::Seen::only_behind`). They may be sent all the same, by the way out of a standstill, if their machine is minutes behind: in case 45 (`l45-1107c`) a player's return had been in for
+  20 minutes, and they read that what they had done wasn't there, though all 30 things were. They read now that they fell too far behind, and that everything is still there. If their world is known to be another one, they read
+  that instead, and where their version is saved (@chunks-reviewer). Whoever is apart from somebody, or whose own part has ended, reads the old line. [@engine-architect; not run yet: `whoever_is_one_with_all_and_goes_lost_nothing`,
+  `whoever_goes_for_being_behind_reads_that_nothing_is_lost`]
+- Nobody gets a say over what happens in play by this, only over which of two copies goes on.
 - [I: not run yet.]
 
 ### 4.6 A member that can't keep real time
@@ -2414,11 +3094,9 @@ The user's rulings of 19:45-19:59Z (file 14 section 8; file 18; file 20) [R].
     and a remove of one member decided by the ordinary order and the witnessed rule (9.3). So a removal made on one
     side during a short split survives, and no one is restored without being asked [design-reviewer, review of
     8edd08db];
-  - **a consented merge** (a rejoin, or a later merge) returns both sides' admins together, as the user ruled
-    [R; file 18 7], and the preview lists every admin the merge would restore. The ruling chose this
-    for exactly the case where one side removed someone, on the ground that agreeing to merge is agreeing to share
-    the world. [C: the union applies to consented merges only, since the ruling says it is "shown in
-    the preview" and only consented merges have one; the user may overrule.]
+  - **a consented merge** (a rejoin, or a later merge) makes nobody an admin by itself: an existing admin of the open world approves each admin that
+    would come with the other version [R, the user, 2026-12-08, in place of the earlier ruling that both sides' admins come together]. The preview
+    lists them, and whoever agrees to the merge says yes or no to each there. Those they turn down come in as ordinary members [C]. [Design, not built.]
 
 **One origin.** Every world descends from one empty origin; preset worlds branch from it with preset content; a
 world is a version, a point in one tree; creating a world is branching [R; file 20].
@@ -3154,7 +3832,7 @@ mid-session never moves a bound that is already running [design-reviewer].
 - **For @world-model and @engine-architect:** R-W1, world and line identity under one origin (9.6).
 - **Settled by the user**: the back-dating rule (9.3); components on deleted
   objects (R-O1); branches after a minute and the later merge (9.4); the visible-error and visibility targets (8).
-  Then files 18-20: no world owner, rejoin merges with both admins' consent, admin lists unioned, one origin
+  Then files 18-20: no world owner, rejoin merges with both admins' consent, each admin who comes with one approved, one origin
   (9.6).
 - **Settled by the coordinator:** untouched groups need to be deterministic,
   not bit-exact (9.5), both at 20:40Z; M1's logic edit compiles in under 2 s.

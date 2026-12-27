@@ -17,6 +17,7 @@
 //!   the component out on that object.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pe_sim::ComponentId;
 use pe_world::WorldSnapshot;
@@ -115,6 +116,21 @@ fn split(name: &str) -> (&str, Qualifier<'_>) {
     }
 }
 
+/// Whether the game can have domains that aren't there whole for everybody ([`offer_range`]).
+static RANGES: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// [`offer_range`] for one test alone.
+    pub(crate) static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From here on every domain with settings shows `SimRange`, how far things are there, also one that never had it: whoever sets it
+/// brings it in. Without this only a domain that has it does, since nobody could join one that got it.
+pub fn offer_range(on: bool) {
+    RANGES.store(on, Ordering::Relaxed);
+}
+
 /// One snapshot's visible component types and their names. Owned, so a view can keep it.
 #[derive(Clone, Debug, Default)]
 pub struct Names {
@@ -132,6 +148,11 @@ pub struct Names {
 
 impl Names {
     pub fn new(snap: &WorldSnapshot) -> Names {
+        #[cfg(test)]
+        let here = HERE.get();
+        #[cfg(not(test))]
+        let here = false;
+        let ranges = here || RANGES.load(Ordering::Relaxed);
         let mut n = Names::default();
         let mut active: BTreeMap<ComponentId, AssetId> = BTreeMap::new();
         // A script without a running version shows its idle entry's: they can be on objects already (logic.md 6.2c).
@@ -164,6 +185,11 @@ impl Names {
                 n.name_of.insert(id, d.name().to_string());
                 n.by_name.entry(d.name().to_string()).or_default().push(id);
             }
+        }
+        let range = pe_world::components::ids::SIM_RANGE;
+        if let Some(d) = snap.component_desc(range).filter(|_| ranges && !n.visible(range)) {
+            n.name_of.insert(range, d.name().to_string());
+            n.by_name.entry(d.name().to_string()).or_default().push(range);
         }
         n
     }

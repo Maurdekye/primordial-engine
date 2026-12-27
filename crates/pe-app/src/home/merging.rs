@@ -719,7 +719,7 @@ mod tests {
         }
         // Nor does a save that had begun before she went over, and has the others' state by now.
         // Also if she's back by then.
-        assert!(job.save_state(&snap(&boxes(9, 9.0)), None, "autosave", Some(0)).is_none());
+        assert!(job.save_state(&snap(&boxes(9, 9.0)), None, "autosave", Some(0), &Default::default()).is_none());
         assert_eq!(fs::read(job.store.content_path()).unwrap(), was);
         assert_eq!(r.versions(), [(Others, true, (8, 3.0))]);
         r.show(boxes(8, 4.0));

@@ -290,12 +290,14 @@ fn check_table(target: Hash, index: u8, bytes: &[u8], proof: &[Arc<Node>]) -> Op
 }
 
 /// A table record's entries: `count u64 ‖ lp(key) ‖ lp(value) …`.
-fn mismatch() -> ImportError {
+pub(crate) fn mismatch() -> ImportError {
     ImportError::RootMismatch { got: Hash::ZERO }
 }
 
 /// A registry of exactly `descs` (the built-ins among them, as every world registers them).
-fn registry_of(descs: impl IntoIterator<Item = pe_sim::ComponentDesc>) -> Result<pe_sim::Registry, ImportError> {
+pub(crate) fn registry_of(
+    descs: impl IntoIterator<Item = pe_sim::ComponentDesc>,
+) -> Result<pe_sim::Registry, ImportError> {
     let mut r = pe_sim::Registry::new();
     for d in descs {
         r.register_engine(d).map_err(|_| mismatch())?;
@@ -743,34 +745,19 @@ impl World {
     /// Re-solve step 4, L4's handover at P0: each of `ids` becomes `from`'s object, its record as `from` holds it, or
     /// gone if `from` has none; nothing else changes (tables, config, other objects). Both worlds must be states of
     /// one session under one registry (a masked job's copy and the live history's keyframe): refused, with this world
-    /// unchanged, for another registry (`RootMismatch`) or a record that doesn't decode here (`BadProof`, its index in
-    /// `ids`). Nothing is proven: `from` is this machine's own state.
+    /// unchanged, for another registry (`RootMismatch`). Nothing is proven: `from` is this machine's own state.
+    /// The rows are taken as they are, not written as a record and read again.
     pub fn copy_objects_from(&mut self, from: &World, ids: &[ObjectId]) -> Result<(), ImportError> {
         if self.store.registry().iter().map(|d| d.id()).ne(from.store.registry().iter().map(|d| d.id())) {
             return Err(mismatch());
         }
-        let mut objects = Vec::with_capacity(ids.len());
-        for (i, &id) in ids.iter().enumerate() {
-            let o = match from.object_record(id) {
-                Some(bytes) => {
-                    Some(decode_object(self, &bytes).filter(|o| o.id == id).ok_or(ImportError::BadProof(i))?)
-                }
-                None => None,
-            };
-            objects.push((i, id, o));
+        let same = |(a, b): (&pe_sim::ComponentDesc, &pe_sim::ComponentDesc)| schema_hash(a) == schema_hash(b);
+        if !self.store.registry().iter().zip(from.store.registry().iter()).all(same) {
+            return Err(mismatch());
         }
         let mut w = self.clone();
-        for (i, id, o) in objects {
-            match o {
-                Some(o) => {
-                    let rows: Vec<_> = o.rows.iter().map(|(c, b, v)| (*c, b.as_slice(), *v)).collect();
-                    w.store.import_object(id, &o.node, &rows).map_err(|_| ImportError::BadProof(i))?;
-                }
-                None => {
-                    w.store.import_remove(id);
-                }
-            }
-        }
+        w.store.import_from(&from.store, ids);
+        debug_assert!(ids.iter().all(|&id| w.object_record(id) == from.object_record(id)));
         w.settle_guests(self, ids.iter().copied());
         *self = w;
         Ok(())
@@ -884,12 +871,13 @@ impl World {
             table::CLEARED => self.cleared = Arc::default(),
             table::ARRIVED => self.arrivals = Arc::default(),
             table::AGREED => self.agreed = Arc::default(),
-            table::CALLED => self.called = Arc::default(),
-            table::FREED => self.freed = Arc::default(),
+            table::CALLED => self.called = Default::default(),
+            table::FREED => self.freed = Default::default(),
             table::PRESENCE => self.present.clear(),
             table::STARTED => self.present.clear_started(),
             table::HAPPENED => self.happened = Default::default(),
             table::STOPS => self.stops = Default::default(),
+            table::SOUGHT => self.sought = Default::default(),
             _ => {}
         }
     }
@@ -932,6 +920,7 @@ impl World {
             table::FEED => Arc::make_mut(&mut self.per_player).feed.drop_object(id),
             table::HAPPENED => drop(self.happened.remove(&id)),
             table::STOPS => drop(self.stops.remove(&id)),
+            table::SOUGHT => drop(self.sought.remove(&id)),
             STATICS | GROUPS => self.bodies.set(t, id, None),
             _ => {}
         }
@@ -999,6 +988,15 @@ impl World {
                     self.stops.insert(key_id(k)?, since);
                 }
             }
+            table::SOUGHT => {
+                for (k, v) in rows {
+                    let (reader, what) = k.split_at_checked(16)?;
+                    let since = Frame(u64::from_le_bytes((*v).try_into().ok()?));
+                    let mut of = self.sought.get(&key_id(reader)?).cloned().unwrap_or_default();
+                    Arc::make_mut(&mut of).insert(key_id(what)?, since);
+                    self.sought.insert(key_id(reader)?, of);
+                }
+            }
             STATICS | GROUPS => {
                 for (k, v) in rows {
                     self.bodies.set(t, key_id(k)?, Some(Hash((*v).try_into().ok()?)));
@@ -1024,8 +1022,8 @@ impl World {
             table::CLEARED => self.cleared = Arc::new(crate::cleared::from_entries(&entries)?),
             table::ARRIVED => self.arrivals = Arc::new(crate::arrive::from_entries(&entries)?),
             table::AGREED => self.agreed = Arc::new(crate::agreed::from_entries(&entries)?),
-            table::CALLED => self.called = Arc::new(crate::called::from_entries(&entries)?),
-            table::FREED => self.freed = Arc::new(crate::freed::from_entries(&entries)?),
+            table::CALLED => self.called = crate::called::from_entries(&entries)?,
+            table::FREED => self.freed = crate::freed::from_entries(&entries)?,
             table::PRESENCE => self.present.set_entries(&entries)?,
             table::STARTED => self.present.set_started(&entries)?,
             table::MODULES => {

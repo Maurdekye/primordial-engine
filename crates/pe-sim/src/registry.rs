@@ -280,6 +280,24 @@ impl FieldDesc {
     }
 }
 
+/// What was made of a description once ([`ComponentDesc::hash_once`]). It follows from the rest, so any two are equal.
+#[derive(Clone, Default)]
+struct Once(std::sync::Arc<std::sync::OnceLock<[u8; 32]>>);
+
+impl PartialEq for Once {
+    fn eq(&self, _: &Once) -> bool {
+        true
+    }
+}
+
+impl Eq for Once {}
+
+impl std::fmt::Debug for Once {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Once")
+    }
+}
+
 /// A validated component description.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComponentDesc {
@@ -290,6 +308,7 @@ pub struct ComponentDesc {
     schema_hash: u64,
     /// The row a new one starts as; `None` for all zero.
     default: Option<std::sync::Arc<[u8]>>,
+    hash: Once,
 }
 
 impl ComponentDesc {
@@ -355,7 +374,15 @@ impl ComponentDesc {
             h.write_u64(f.unit.len() as u64);
             h.write(f.unit.as_bytes());
         }
-        Ok(ComponentDesc { id, name: name.to_string(), size: at, fields, schema_hash: h.finish(), default: None })
+        Ok(ComponentDesc {
+            id,
+            name: name.to_string(),
+            size: at,
+            fields,
+            schema_hash: h.finish(),
+            default: None,
+            hash: Once::default(),
+        })
     }
 
     /// The same description, whose new rows start as `row`: one valid row, a zero one meaning no default. In a world's
@@ -368,6 +395,7 @@ impl ComponentDesc {
             return Err(Error::BadLayout(format!("component {}: its default for {f} isn't valid", self.name)));
         }
         self.default = row.iter().any(|&b| b != 0).then(|| row.into());
+        self.hash = Once::default();
         Ok(self)
     }
 
@@ -396,6 +424,12 @@ impl ComponentDesc {
 
     pub fn fields(&self) -> &[FieldDesc] {
         &self.fields
+    }
+
+    /// The hash that the world's tree has of this description, made by `make` the first time and kept: it is asked for with every
+    /// row of every object that is hashed, copied or read. There is one of them, so whoever asks has to make the same.
+    pub fn hash_once(&self, make: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+        *self.hash.0.get_or_init(make)
     }
 
     /// Hash of the description, less its fields' link types: snapshots record it, and restoring into a different schema
@@ -551,6 +585,18 @@ mod tests {
         assert_eq!(field(FieldKind::F32).with_note("m"), Some(field(FieldKind::F32).with_unit("m")));
         assert!(LinkType::Mesh.takes(LinkType::CollisionMesh) && !LinkType::CollisionMesh.takes(LinkType::Mesh));
         assert!(!LinkType::File.takes(LinkType::Sound));
+    }
+
+    /// The kept hash is made once for all copies of a description, and one with another default row has its own. Red where that one
+    /// goes on with the kept one.
+    #[test]
+    fn a_description_s_hash_is_made_once_and_anew_with_a_default() {
+        let d = ComponentDesc::new(ComponentId(2000), "c", vec![FieldDesc::new("f", FieldKind::U32, 0, 1)]).unwrap();
+        let copy = d.clone();
+        assert_eq!(d.hash_once(|| [1; 32]), [1; 32]);
+        assert_eq!(copy.hash_once(|| unreachable!("made already")), [1; 32]);
+        let with = d.clone().with_default(&7u32.to_le_bytes()).unwrap();
+        assert_eq!((with.hash_once(|| [2; 32]), d.hash_once(|| [3; 32])), ([2; 32], [1; 32]));
     }
 
     #[test]
