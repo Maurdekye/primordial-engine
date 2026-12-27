@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "fe5da32491ed8be8af687f943df4828fd09b5123",
+   "args": [
+    "test",
+    "-p",
+    "pe-replica",
+    "--features",
+    "logic",
+    "--test",
+    "scripts_stand",
+    "--",
+    "where_a_script_is_counts_for_whoever_came_there_and_gives_no_notes"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
