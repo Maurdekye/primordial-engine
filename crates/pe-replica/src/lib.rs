@@ -21,6 +21,7 @@
 pub mod arriving;
 mod blobs;
 pub mod bodies;
+mod by_place;
 pub mod costs;
 pub mod drive;
 pub mod follows;
@@ -46,6 +47,7 @@ pub mod rerun;
 pub mod resim;
 pub mod ring;
 mod rootlog;
+pub mod runs;
 pub mod vector;
 pub mod world;
 

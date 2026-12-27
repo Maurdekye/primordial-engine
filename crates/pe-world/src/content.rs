@@ -45,6 +45,7 @@ use crate::components::{
 use crate::edit::{Actor, MAX_ROW_BYTES, Op, Row, Target, Transaction};
 use crate::file::Manifest;
 use crate::guests::Maker;
+use crate::here::Found;
 use crate::inline;
 use crate::links::{links, relink, typed};
 use crate::piles::{self, Pile};
@@ -52,6 +53,7 @@ use crate::saved::{content_desc, format_1_hash, is_settings, saved_desc};
 use crate::saved_scripts::Scripts;
 use crate::script::is_kept_for_it;
 use crate::templates::playback_at;
+use crate::together::Brings;
 use crate::world::World;
 
 /// The first bytes of encoded content, in every version: an older build tells a later one's save by the number after them
@@ -140,6 +142,12 @@ pub struct Content {
     /// Materials a copy left behind because someone else protects them, for the caller to report: what used them draws
     /// grey. Not encoded.
     pub kept_back: Vec<KeptBack>,
+    /// More may stand loose on what was copied than what came along: it is farther away than this machine has the domain
+    /// ([`World::taken_with`]). For the caller to report. Not encoded.
+    pub loose_left: bool,
+    /// Materials that a copy did without because they aren't here, for the caller to report: what used them draws grey. Whether they
+    /// are far away or were deleted long ago, nobody can tell who has only a part of the domain. Not encoded.
+    pub materials_away: usize,
     /// Objects of an older save whose rows held something no row may now, put right as they were read, for the caller to
     /// report. Not encoded.
     pub corrected: usize,
@@ -220,9 +228,10 @@ pub enum ContentError {
     Component(ComponentId),
     /// It holds this component in a layout this build can't read. Not damaged either.
     Layout(&'static str),
-    /// Only a part of the domain is loaded ([`World::is_part`]), and this needs all of it: what hangs under an object may not be
-    /// all there.
+    /// Something of it isn't here: only a part of the domain is ([`World::here`], [`World::is_part`]).
     Part,
+    /// Something of it is a guess ([`World::open`]): only a part of the domain is loaded, and what isn't may have changed it.
+    Guess,
     /// The object is not in the world.
     Unknown(ObjectId),
     /// The object, or one under it, is a member's hand or body, which belongs to the member, not the domain.
@@ -256,6 +265,7 @@ impl std::fmt::Display for ContentError {
             }
             ContentError::Malformed(what) => write!(f, "its bytes are damaged ({what})"),
             ContentError::Part => write!(f, "only a part of the domain is loaded"),
+            ContentError::Guess => write!(f, "it depends on a part of the domain that isn't loaded"),
             e => write!(f, "{e:?}"),
         }
     }
@@ -362,6 +372,9 @@ impl Content {
         origin: Pos,
         taker: Option<MemberKey>,
     ) -> Result<Content, ContentError> {
+        if world.lacks_some() {
+            return Err(ContentError::Part);
+        }
         let (mut c, index) = Content::copy_from_world(world, roots, origin, taker, false)?;
         let scripts = Scripts::of_world(world, &index);
         for s in &scripts.scripts {
@@ -414,9 +427,6 @@ impl Content {
         taker: Option<MemberKey>,
         any: bool,
     ) -> Result<(Content, BTreeMap<ObjectId, u32>), ContentError> {
-        if world.is_part() {
-            return Err(ContentError::Part);
-        }
         let store = world.store();
         let mut c = Content::default();
         // Every object's place in the content, for the links between them.
@@ -437,7 +447,9 @@ impl Content {
                 over = store.parent(p);
             }
             let weighed = RigidBody::weighed_from_above(store, root);
-            for (j, &x) in store.subtree(root).iter().enumerate() {
+            let (taken, more) = world.taken_with(root)?;
+            c.loose_left |= more;
+            for (j, &x) in taken.iter().enumerate() {
                 if store.has::<Hand>(x) || store.has::<Player>(x) {
                     return Err(ContentError::MemberObject(x));
                 }
@@ -452,6 +464,11 @@ impl Content {
             }
         }
         for m in c.materials_outside(&index) {
+            if world.isnt_here(m) {
+                c.materials_away += 1;
+                continue;
+            }
+            world.has_it_right(m)?;
             let Some(uses) = store.get_raw(ids::MATERIAL, m).and_then(material_rows) else { continue };
             if let Some(owner) = world.protected_by(m).filter(|o| Some(*o) != taker) {
                 let text = store.get::<Name>(m).and_then(|n| world.blobs().get(&n.text));
@@ -572,9 +589,6 @@ impl Content {
     /// blob its rows reference, once each, with whether a simulation field holds it, and whether any object in it has
     /// a `Protection` row. The same rows as the copy: no node or body state, no script component; the same errors.
     pub fn shape_in_world(world: &World, root: ObjectId) -> Result<Shape, ContentError> {
-        if world.is_part() {
-            return Err(ContentError::Part);
-        }
         let store = world.store();
         if !store.exists(root) {
             return Err(ContentError::Unknown(root));
@@ -584,7 +598,7 @@ impl Content {
         }
         // Its objects whole, then the materials outside them, which come along ([`Content::from_world`]), less the rows
         // that stay behind.
-        let subtree: BTreeSet<ObjectId> = store.subtree(root).into_iter().collect();
+        let subtree: BTreeSet<ObjectId> = world.taken_with(root)?.0.into_iter().collect();
         let mut all: Vec<(ObjectId, Option<Vec<ComponentId>>)> = Vec::new();
         for &x in &subtree {
             if store.has::<Hand>(x) || store.has::<Player>(x) {
@@ -601,6 +615,10 @@ impl Content {
                 subtree.iter().filter_map(|&x| store.get_raw(desc.id(), x)).flat_map(|row| typed(desc, row))
             {
                 if takes == Some(LinkType::Material) && !subtree.contains(&to) && outside.insert(to) {
+                    if world.isnt_here(to) {
+                        continue;
+                    }
+                    world.has_it_right(to)?;
                     let uses = store.get_raw(ids::MATERIAL, to).and_then(material_rows);
                     all.extend(uses.map(|u| (to, Some(u))));
                 }
@@ -727,12 +745,12 @@ impl Content {
 
     /// The ids [`Content::place`] gives the items with `draft`: the one each was saved with ([`Content::ids`]), or one
     /// derived from `draft` and its place. A file can say anything: an id that is another item's before it, a home's
-    /// scenery's, the physics' own or one that a link would take for an item is as good as none.
+    /// scenery's, a player's hand's or body's, the physics' own or one that a link would take for an item is as good as none.
     pub(crate) fn placed_ids(&self, draft: &Draft) -> Vec<ObjectId> {
         let mut taken: HashSet<ObjectId> = crate::preset::home::scenery_ids().into();
         taken.extend([ObjectId::NONE, ObjectId::from_u128(u128::MAX)]);
-        let mut saved =
-            self.ids.iter().copied().map(|id| Some(id).filter(|id| item_at(*id).is_none() && taken.insert(*id)));
+        let mut may = |id: &ObjectId| item_at(*id).is_none() && id.of_player().is_none() && taken.insert(*id);
+        let mut saved = self.ids.iter().copied().map(|id| Some(id).filter(&mut may));
         let runs = self.batches().into_iter().zip(draft.seq..);
         let derived = runs.flat_map(|(b, seq)| {
             (0..b.end - b.start).map(move |k| ObjectId::created(draft.line, draft.author, draft.chain, seq, k))
@@ -1148,9 +1166,10 @@ pub(crate) fn item_at(id: ObjectId) -> Option<u32> {
 }
 
 /// Whether `id` can be an object's of a world: as a link in a content or a saved home's file, no item's place and no number.
-/// An object's id is a hash, so none is as small as those.
+/// An object's id is a hash, so none is as small as those. Nor is it a player's hand or body ([`ObjectId::of_player`]): no file has any, and
+/// no edit makes one.
 pub(crate) fn is_real(id: ObjectId) -> bool {
-    id.to_u128() > 1 << 64 && id != ObjectId::from_u128(u128::MAX)
+    id.to_u128() > 1 << 64 && id != ObjectId::from_u128(u128::MAX) && id.of_player().is_none()
 }
 
 /// The rows a material is, whose `Material` row is `row`: that and the built-in shader's inputs, which stand for a
@@ -1316,6 +1335,7 @@ impl Content {
             ids::ACTIVE,
             ids::FOLDER,
             ids::ONE_THING,
+            ids::SEPARATE,
         ];
         let id = |i: u32| ObjectId::from_u128(u128::from(i) + 1);
         for (i, it) in (top..).zip(self.items.iter().skip(top as usize)) {
@@ -1463,6 +1483,62 @@ impl crate::WorldSnapshot {
 }
 
 impl World {
+    /// What a copy of `x` that leaves the domain takes: `x`, then what is below it depth-first, children in their order. And
+    /// whether more may stand loose on it elsewhere.
+    ///
+    /// With all of the domain here that is all below it. Of a part (3.5a) an object is taken only with all its own parts, and with
+    /// the loose things on it that are here and have theirs. What a mere group holds may lie anywhere, so one that may have more
+    /// is refused, as is a guess, which would be the truth where it goes. This is one machine's reading of what it has, not a verdict:
+    /// others may read otherwise.
+    fn taken_with(&self, x: ObjectId) -> Result<(Vec<ObjectId>, bool), ContentError> {
+        let s = self.store();
+        if !self.lacks_some() {
+            return Ok((s.subtree(x), false));
+        }
+        // While a domain still arrives in portions there needn't be a map, and without one it would count as whole.
+        let has_all_below = |x| self.brings_all_below(x) || !self.is_part() && self.children_whole(x);
+        // Without cells there are no marks that say where more may hang.
+        let group = self.along(x) == Brings::Nothing && !has_all_below(x);
+        if !self.goes_by_cell() || group || self.is_alone(x) {
+            return Err(ContentError::Part);
+        }
+        let (mut out, mut more, mut stack) = (Vec::new(), false, vec![x]);
+        while let Some(at) = stack.pop() {
+            self.has_it_right(at)?;
+            more |= !has_all_below(at);
+            out.push(at);
+            let (whole, half): (Vec<_>, Vec<_>) = s.children(at).partition(|&c| !self.is_alone(c));
+            more |= !half.is_empty();
+            stack.extend(whole.into_iter().rev());
+        }
+        Ok((out, more))
+    }
+
+    /// Whether something of the domain may not be here: it has a range and isn't held whole, or is still arriving.
+    fn lacks_some(&self) -> bool {
+        self.is_part() || !self.here().is_all() && self.holds_all().is_none()
+    }
+
+    /// Whether `x` isn't here and nothing here shows that it is gone.
+    fn isnt_here(&self, x: ObjectId) -> bool {
+        match self.find(x) {
+            Found::NotHere => true,
+            Found::Never => self.is_part(),
+            _ => false,
+        }
+    }
+
+    /// Whether what this machine has of `x` is all there is to it by itself and the truth. One that is gone counts as that.
+    fn has_it_right(&self, x: ObjectId) -> Result<(), ContentError> {
+        if self.isnt_here(x) {
+            Err(ContentError::Part)
+        } else if self.open().things.contains_key(&x) {
+            Err(ContentError::Guess)
+        } else {
+            Ok(())
+        }
+    }
+
     /// The roots that make up a domain's content: every root except those in `exclude` (a domain's own scenery), those
     /// holding a member's hand or body, and the domain's settings root (one holding a [`ids::SETTINGS`] row: its
     /// `Limits` or `Access`, which no player carries off; the coordinator's ruling 12-17), in id order.

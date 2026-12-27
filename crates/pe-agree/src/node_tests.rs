@@ -3998,6 +3998,8 @@ mod stating;
 mod numbers;
 // Regions, step 5: chains of which a member gets only what concerns it.
 mod gaps;
+
+mod slow_ticks;
 // Regions, step 4: what somebody did apart from the others.
 mod holding;
 // Regions, step 3: what members tell each other of things that come near them.

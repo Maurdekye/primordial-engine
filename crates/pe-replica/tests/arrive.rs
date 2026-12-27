@@ -212,6 +212,54 @@ fn the_arrival_spot_never_fails() {
     assert!(apart(feet(&r, 0).expect("a body"), spot) < 0.6, "whatever is in the way");
 }
 
+/// In a domain of which everybody has a part, player 1 comes in anew, standing still, 0.9 m from the arrival spot. Something of 10 cm is
+/// no obstacle, at that place or 2 m from it, also on a machine that has it; another doesn't have it and knows of nothing that
+/// small. Half a metre is one for both: they put the body beside it, in the same place. Red with small things asked of the physics.
+#[test]
+fn small_things_are_no_obstacle_where_not_everybody_has_them() {
+    use pe_seams::presence::Going;
+    use pe_world::components::SimSize;
+    use pe_world::here::Here;
+    // Cells of 8 m, the smallest that count.
+    const LEAST: i32 = pe_seams::presence::ORDINARY - 2;
+    for (half, x) in [(0.05f32, 0.0), (0.05, 2.0), (0.25, 0.0)] {
+        let mut w = plane(PlayerKind::Walked);
+        w.set_sim_range(1).expect("a range");
+        let spot = w.join_spawn();
+        let place = spot.checked_add(Offset([0.0, 0.0, 0.9])).expect("in range");
+        let thing = ObjectId::from_u128(0xA);
+        wall(&mut w, 0xA, place.checked_add(Offset([x, 1.0, 0.0])).expect("in range"), [half; 3]);
+        w.insert(thing, SimSize { metres: 2.0 * f64::from(half) }).expect("a size");
+        let small = w.places().cell(thing).expect("a cell").level < LEAST;
+        assert_eq!(small, half < 0.1);
+        let mut part =
+            w.part(w.store().objects().filter(|o| !small || *o != thing).collect::<Vec<_>>()).expect("a part");
+        part.set_here(Here::only_from(LEAST));
+        let came = [w, part].map(|w| {
+            let (mut s, mut b, mut other) = (Source::default(), builder(1), builder(0));
+            let centres = Going { at: spot, speed: 0.0, scale: 1.0 }.signs(None, Frame(2), 60).expect("a place");
+            let here = Input::Present { centres, jumps: false };
+            s.add(input(&mut b, 2, &here));
+            s.add(input(&mut other, 2, &here));
+            s.add(input(&mut b, 20, &anew(Some(place))));
+            let mut r = replica_of(w);
+            r.ask_who_tells(Arc::new(|_, _, _| true));
+            r.advance(Frame(21), &mut s);
+            assert_eq!(r.faults(), 0, "{half}, {x}");
+            let new = ObjectId::body(LINE, member(1), 0, Frame(20));
+            assert_eq!(r.world().world().body_of(member(1)), Some(new), "{half}, {x}");
+            feet(&r, 1).expect("a body")
+        });
+        let far = came.map(|at| apart(at, place));
+        match (small, x == 0.0) {
+            // Whoever has it steps out of it at once.
+            (true, true) => assert!(far[0] < 0.4 && far[1] < 0.01, "{far:?}"),
+            (true, false) => assert!(far[0] < 0.01 && came[0] == came[1], "{far:?}"),
+            (false, _) => assert!((0.55..2.0).contains(&far[0]) && came[0] == came[1], "{far:?}"),
+        }
+    }
+}
+
 /// An arrival that comes late gives the same world as one in time: the physics is asked at its frame.
 #[test]
 fn a_late_arrival_gives_the_same_world() {

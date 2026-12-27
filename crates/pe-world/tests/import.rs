@@ -233,6 +233,7 @@ fn a_part_s_lists_go_on_over_what_is_missing() {
             target.insert(oid(100 * n + k), at((40 * k) as f64)).expect("placed");
         }
     }
+    target.settle_apart_anew();
     let full = full_import(&target);
     let mut base = bare(&target);
     base.go_by_cell(true);
@@ -264,7 +265,7 @@ fn a_part_s_lists_go_on_over_what_is_missing() {
         };
         taken += 1;
         assert_eq!(got.store().objects().collect::<std::collections::BTreeSet<_>>(), here, "round {round}");
-        // What hangs under a thing may not be all here, so no copy is made of it.
+        // What hangs under a mere group may not be all here, so no copy is made of it.
         let copy = got.snapshot(pe_core::Frame(0)).content(&[oid(1)], Pos::ORIGIN, None);
         assert!(got.is_part() && copy == Err(pe_world::content::ContentError::Part), "round {round}: {copy:?}");
         for n in (1..=3).map(oid).filter(|n| here.contains(n)) {

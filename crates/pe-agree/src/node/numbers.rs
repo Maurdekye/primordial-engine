@@ -20,7 +20,7 @@ use std::ops::RangeInclusive;
 
 use bytes::Bytes;
 use pe_seams::acting::ActAt;
-use pe_seams::{ChainId, FaultKind, Frame, HostTime, Lane, MemberKey, Outgoing, PeerId, SignedEntry};
+use pe_seams::{ChainId, EntryRef, FaultKind, Frame, Hash, HostTime, Lane, MemberKey, Outgoing, PeerId, SignedEntry};
 
 use super::{ChainKey, Fault, Node, entry_bytes};
 use crate::codec::{self, Counts, MAX_FETCH, MAX_RANGES, Named, Pair, Wire};
@@ -36,6 +36,23 @@ const WAITING: usize = 32;
 /// wait, twice as long each time, up to [`ASK_AT_MOST`].
 const ASK_AFTER: i64 = 150_000_000;
 const ASK_AT_MOST: i64 = 5_000_000_000;
+
+/// `range` without the numbers of `named`, which ascend.
+fn without(range: &RangeInclusive<u64>, named: &[(u64, (ChainId, u64))]) -> Vec<(u64, u64)> {
+    let (mut from, last) = (*range.start(), *range.end());
+    let mut out = Vec::new();
+    let first = named.partition_point(|(n, _)| *n < from);
+    for (n, _) in named[first..].iter().take_while(|(n, _)| *n <= last) {
+        if *n > from {
+            out.push((from, n - 1));
+        }
+        from = n + 1;
+    }
+    if from <= last {
+        out.push((from, last));
+    }
+    out
+}
 
 /// What this member sent to one other.
 #[derive(Debug, Default)]
@@ -185,6 +202,45 @@ pub(super) struct Numbers {
     got: BTreeMap<MemberKey, Got>,
     /// To whom this member's own entries that name where they act were sent, by chain and place in it.
     whom: BTreeMap<ChainId, BTreeMap<u64, BTreeSet<MemberKey>>>,
+    /// The stamps of those of which nobody said yet to whom they go, once whoever says it said up to where it has
+    /// ([`Node::said_whom_below`]).
+    unsaid: Option<BTreeSet<Frame>>,
+    /// When something of each author's for this member last came, by whomever, and whether that was soon after the one before it.
+    came: BTreeMap<MemberKey, (i64, bool)>,
+    /// Who asked somebody else to pass this member's messages on to them, and when last.
+    around: BTreeMap<MemberKey, i64>,
+    /// (Tests) How many named entries were looked for so far.
+    #[cfg(test)]
+    looked_for: usize,
+}
+
+/// Whoever sends something for this member twice within this time sends about every step.
+const OFTEN: i64 = 120_000_000;
+/// For how long that counts after the last one.
+const OFTEN_FOR: i64 = 1_000_000_000;
+/// For how long an ask to pass messages on counts. It comes once a second while it holds.
+const ASKED_FOR: i64 = 3_000_000_000;
+
+impl Numbers {
+    fn has_come(&mut self, author: MemberKey, now: i64) {
+        let last = self.came.get(&author).map(|(t, _)| *t);
+        self.came.insert(author, (now, last.is_some_and(|t| now.saturating_sub(t) <= OFTEN)));
+    }
+
+    pub(super) fn sends_often(&self, author: &MemberKey, now: i64) -> bool {
+        self.came.get(author).is_some_and(|(t, often)| *often && now.saturating_sub(*t) <= OFTEN_FOR)
+    }
+
+    pub(super) fn asks_around(&mut self, who: MemberKey, at: Option<i64>) {
+        match at {
+            Some(at) => drop(self.around.insert(who, at)),
+            None => drop(self.around.remove(&who)),
+        }
+    }
+
+    pub(super) fn is_asked_around(&self, who: &MemberKey, now: i64) -> bool {
+        self.around.get(who).is_some_and(|t| now.saturating_sub(*t) <= ASKED_FOR)
+    }
 }
 
 impl Node {
@@ -201,6 +257,25 @@ impl Node {
         }
         let to_them = |all: &BTreeMap<u64, BTreeSet<MemberKey>>| all.get(&e.entry.seq).is_some_and(|w| w.contains(to));
         self.numbers.whom.get(&e.entry.chain).is_some_and(to_them)
+    }
+
+    /// `e`, this member's own and just signed, waits for somebody to say to whom it goes.
+    pub(super) fn note_unsaid(&mut self, e: &SignedEntry) {
+        if self.cfg.parts_only
+            && e.entry.seq != 1
+            && !e.entry.places.is_empty()
+            && let Some(unsaid) = &mut self.numbers.unsaid
+        {
+            unsaid.insert(e.entry.stamp);
+        }
+    }
+
+    /// Whoever says to whom this member's own entries go has come to `f`. It is some frames behind the present, for they go by where things are
+    /// at their frame. A count that names a later frame would say that all is there while the last of them are still to be sent: whoever has
+    /// to have everything up to a frame, to put two sides together, would do it without them.
+    pub(super) fn said_whom_below(&mut self, f: Frame) {
+        let unsaid = self.numbers.unsaid.get_or_insert_default();
+        *unsaid = unsaid.split_off(&f);
     }
 
     /// This member's own entry at `at` goes to those of `to` who weren't sent it yet.
@@ -257,7 +332,7 @@ impl Node {
     /// Directly, or through whoever passes this member's messages on to them.
     fn send_to_one(&mut self, to: MemberKey, pair: Pair, entries: Vec<(u64, SignedEntry)>, named: Vec<Named>) {
         let w = Wire::Numbered { author: self.me, to, pair, entries, named };
-        if self.link_silent(&to) {
+        if self.sends_around(&to) {
             self.send_all(Lane::Action, &w, &[]);
         } else {
             self.out.push(Outgoing { to, lane: Lane::Action, bytes: Bytes::from(codec::encode(&w)) });
@@ -282,6 +357,8 @@ impl Node {
             let given = self.given_to(m);
             sent.push((m, given.pair.to, given.count()));
         }
+        let unsaid = self.numbers.unsaid.as_ref().and_then(|u| u.first().copied());
+        let next = unsaid.map_or(next, |f| f.min(next));
         let mut c = Counts { author: self.me, back: author, next, sent, sig: pe_seams::Signature([0; 64]) };
         c.sig = self.signer.sign(&codec::counts_signing_bytes(self.cfg.line, &c));
         c
@@ -294,7 +371,10 @@ impl Node {
 
     pub(super) fn take_counts(&mut self, from: PeerId, c: Counts) -> Result<(), Fault> {
         self.numbers_here(from)?;
-        if c.author == self.me || !self.cfg.members.contains(&c.author) || !self.speaks_for(from, &c.author) {
+        // Of somebody who left it still goes on to whoever this member passes their messages on to.
+        let is_member = self.knows_of(&c.author);
+        let goes_on = from == c.author && self.relay_subs.contains_key(&from);
+        if c.author == self.me || !(is_member || goes_on) || !self.speaks_for(from, &c.author) {
             return Ok(());
         }
         if !self.verifier.verify(&c.author, &codec::counts_signing_bytes(self.cfg.line, &c), &c.sig) {
@@ -307,6 +387,9 @@ impl Node {
             for to in subs.iter().filter(|m| **m != from) {
                 self.out.push(Outgoing { to: *to, lane: Lane::Protocol, bytes: bytes.clone() });
             }
+        }
+        if !is_member {
+            return Ok(());
         }
         // An author who has yet to hear of this game counts for the one before.
         let mine = self.own_back();
@@ -335,7 +418,10 @@ impl Node {
             }
             return Ok(Vec::new());
         }
-        let known = author != self.me && self.cfg.members.contains(&author) && self.speaks_for(from, &author);
+        let known = author != self.me && self.knows_of(&author) && self.speaks_for(from, &author);
+        if known && !entries.is_empty() {
+            self.numbers.has_come(author, self.now.0);
+        }
         if known && pair.to >= self.own_back() {
             let got = self.numbers.got.entry(author).or_default();
             if got.is_of(pair) {
@@ -353,12 +439,31 @@ impl Node {
         Ok(entries.into_iter().map(|(_, e)| e).collect())
     }
 
+    /// Of the numbers that a message brought, those whose entries are here now count. Only these: with thousands waiting to be taken
+    /// in, a look at all that `author` named cost a slow player more for each message than the entries in it. The others count at the next tick
+    /// ([`Self::ask_missing`]).
+    pub(super) fn count_these(&mut self, author: &MemberKey, these: &[u64]) {
+        let Some(got) = self.numbers.got.get(author) else { return };
+        let named = these.iter().filter_map(|n| Some((*n, *got.named.get(n)?)));
+        let here: Vec<u64> = named
+            .filter(|(_, (chain, seq))| self.has_at(&ChainKey { author: *author, chain: *chain }, *seq))
+            .map(|(n, _)| n)
+            .collect();
+        #[cfg(test)]
+        (self.numbers.looked_for += these.len());
+        if let Some(got) = self.numbers.got.get_mut(author) {
+            here.into_iter().for_each(|n| got.take(n));
+        }
+    }
+
     /// The numbers whose entries are here now count, checked as they are. It gives the others of those that `author` named.
     pub(super) fn count_here(&mut self, author: &MemberKey) -> Vec<(u64, (ChainId, u64))> {
         let Some(got) = self.numbers.got.get(author) else { return Vec::new() };
         let named = got.named.iter().map(|(n, at)| (*n, *at));
         let (here, away): (Vec<_>, Vec<_>) =
             named.partition(|(_, (chain, seq))| self.has_at(&ChainKey { author: *author, chain: *chain }, *seq));
+        #[cfg(test)]
+        (self.numbers.looked_for += here.len() + away.len());
         if let Some(got) = self.numbers.got.get_mut(author) {
             here.iter().for_each(|(n, _)| got.take(*n));
         }
@@ -370,8 +475,10 @@ impl Node {
         if self.stating.is_none() {
             return;
         }
-        let (now, members) = (self.now.0, &self.cfg.members);
-        self.numbers.got.retain(|m, _| members.contains(m));
+        let now = self.now.0;
+        let mut got = std::mem::take(&mut self.numbers.got);
+        got.retain(|m, _| self.knows_of(m));
+        self.numbers.got = got;
         for author in self.numbers.got.keys().copied().collect::<Vec<_>>() {
             let away = self.count_here(&author);
             let Some(got) = self.numbers.got.get_mut(&author) else { continue };
@@ -379,10 +486,15 @@ impl Node {
             if due.is_empty() {
                 continue;
             }
-            // What was named is asked for by its place, from there on.
+            // What was named is asked for by its place, from there on. Not what came and waits to be taken in: whoever is slow would
+            // get ever more copies of it.
             let is_due = |n: &u64| due.iter().any(|r| r.contains(n));
+            let unchecked = self.unchecked_of(&author);
             let mut chains: BTreeMap<ChainId, (u64, u64)> = BTreeMap::new();
             for (_, (chain, seq)) in away.iter().filter(|(n, _)| is_due(n)) {
+                if unchecked.contains(&(*chain, *seq)) || self.waits_at(&ChainKey { author, chain: *chain }, *seq) {
+                    continue;
+                }
                 let r = chains.entry(*chain).or_insert((*seq, *seq));
                 *r = (r.0.min(*seq), r.1.max(*seq));
             }
@@ -395,14 +507,39 @@ impl Node {
                 let count = u32::try_from(last - from_seq + 1).unwrap_or(u32::MAX).min(MAX_FETCH as u32);
                 self.ask_one(to, &Wire::FetchRange { author, chain, from_seq, count });
             }
-            let ranges: Vec<(u64, u64)> = (due.iter())
-                .filter(|r| (**r).clone().any(|n| !away.iter().any(|(a, _)| *a == n)))
-                .map(|r| (*r.start(), *r.end()))
-                .collect();
+            // The others by their numbers.
+            let mut ranges: Vec<(u64, u64)> = due.iter().flat_map(|r| without(r, &away)).collect();
+            ranges.truncate(MAX_RANGES);
             if !ranges.is_empty() {
                 self.ask_one(to, &Wire::FetchNumbers { author, by: self.me, pair, ranges });
             }
         }
+    }
+
+    /// Whether the entry at `seq` came and waits for a tick that has time for it, or for its author's budget.
+    fn waits_at(&self, key: &ChainKey, seq: u64) -> bool {
+        let at = (key.chain, seq, EntryRef(Hash([0; 32])));
+        self.queued_seqs.get(key).is_some_and(|m| m.contains_key(&seq))
+            || (self.deferred.get(&key.author))
+                .and_then(|q| q.entries.range(at..).next())
+                .is_some_and(|((chain, s, _), _)| (*chain, *s) == (key.chain, seq))
+    }
+
+    /// Those of `these` that came and wait, checked or not ([`pe_seams::told::Carries::waiting`]). Of each author's the unchecked ones are looked through once.
+    pub(super) fn waiting(&self, these: &[ActAt]) -> BTreeSet<ActAt> {
+        let authors: BTreeSet<MemberKey> = these.iter().map(|a| a.author).collect();
+        let unchecked: BTreeMap<_, _> = authors.iter().map(|a| (*a, self.unchecked_of(a))).collect();
+        let waits = |a: &&ActAt| {
+            self.waits_at(&ChainKey { author: a.author, chain: a.chain }, a.seq)
+                || unchecked[&a.author].contains(&(a.chain, a.seq))
+        };
+        these.iter().filter(waits).copied().collect()
+    }
+
+    /// The places of those of `author`'s that came and aren't checked yet.
+    fn unchecked_of(&self, author: &MemberKey) -> BTreeSet<(ChainId, u64)> {
+        let all = self.unchecked.values().flat_map(|q| &q.0).map(|(e, _)| &e.entry);
+        all.filter(|e| e.author == *author).map(|e| (e.chain, e.seq)).collect()
     }
 
     fn ask_one(&mut self, to: MemberKey, w: &Wire) {
@@ -492,6 +629,11 @@ impl Node {
 
     /// (Tests) How many messages wait to go out.
     #[cfg(test)]
+    pub(crate) fn looked_for(&self) -> usize {
+        self.numbers.looked_for
+    }
+
+    #[cfg(test)]
     pub(crate) fn queued(&self) -> usize {
         self.out.len()
     }
@@ -575,6 +717,16 @@ mod tests {
             assert_eq!(missing, want);
             assert_eq!(g.whole().is_some(), want.is_empty());
         }
+    }
+
+    #[test]
+    fn what_was_named_is_left_out_of_a_range() {
+        let chain = ChainId(pe_seams::Hash([7; 32]));
+        let named: Vec<_> = [2, 5, 6, 9, 12].map(|n| (n, (chain, n))).to_vec();
+        assert_eq!(without(&(4..=10), &named), [(4, 4), (7, 8), (10, 10)]);
+        assert_eq!(without(&(5..=6), &named), []);
+        assert_eq!(without(&(1..=2), &named), [(1, 1)]);
+        assert_eq!(without(&(13..=20), &named), [(13, 20)]);
     }
 
     /// Asked for only once it has been missing for a while, then ever more rarely, and at once anew when something came. A new

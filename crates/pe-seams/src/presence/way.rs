@@ -2,15 +2,18 @@
 //! signed near it, however long the session has lasted.
 //!
 //! While a player walks, most of the cells they are in stay the same: on a larger level for minutes or hours. So for each level
-//! there is one [`Run`] for as long as its centre stays, and they are kept by pieces of space of [`PIECE`] cells a side.
+//! there is one [`Run`] for as long as its centre stays. **All runs about the same centre are kept together** ([`Spot`]): whoever walks to and fro
+//! in one room for an hour has thousands of runs there, but only as many centres as there is room for. The centres are found by pieces of
+//! space of [`PIECE`] cells a side.
 
-use std::collections::{BTreeMap, HashMap};
-use std::ops::{Deref, RangeInclusive};
+use std::collections::BTreeMap;
+use std::ops::{Deref, Range as Span, RangeInclusive};
 
 use pe_core::coords::{CellKey, MAX_LEVEL};
 
 use super::{Had, Stay};
 use crate::ids::Frame;
+use crate::quick::QuickMap;
 
 /// As a power of two, how many cells of its level a piece has along a side.
 const PIECE: u32 = 3;
@@ -36,14 +39,22 @@ enum Slot {
     Link(CellKey),
 }
 
-/// Where a run is found.
+/// What all runs of one [`Spot`] are about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Piece {
+pub(super) enum About {
     /// Everywhere.
     All,
-    /// Their cell on this level lies in this piece of space.
-    Space(i32, [i128; 3]),
+    /// This cell in the middle, and so many on every side of it.
+    Centre(CellKey, i128),
     Link(CellKey),
+}
+
+/// Every time they were in the same place.
+#[derive(Clone, Debug)]
+pub(super) struct Spot {
+    pub(super) about: About,
+    /// In order, none of them at the same time as another. With each, how many frames all those before it had together.
+    runs: Vec<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +63,8 @@ struct Run {
     /// The stay it begins with, and the first one after it, or [`OPEN`].
     first: u32,
     after: u32,
+    /// In [`Way::spots`].
+    spot: u32,
 }
 
 /// All stays of one player, by frame.
@@ -60,8 +73,11 @@ pub(super) struct Way {
     stays: Vec<Stay>,
     /// By their first stay.
     runs: Vec<Run>,
-    /// Which runs there are in each, in order.
-    pieces: HashMap<Piece, Vec<u32>>,
+    /// One that was emptied again stays: they mostly come back.
+    spots: Vec<Spot>,
+    found: QuickMap<About, u32>,
+    /// By level, which centres lie in each piece of space.
+    pieces: QuickMap<(i32, [i128; 3]), Vec<u32>>,
     open: BTreeMap<Slot, u32>,
     /// Which stay began a run (true) or ended one: what comes late is worked out again, and then it is undone from the back.
     done: Vec<(u32, u32, bool)>,
@@ -127,14 +143,9 @@ impl Way {
         while let Some((_, run, begun)) = self.done.pop_if(|(stay, ..)| *stay as usize >= n) {
             let slot = self.slot(run);
             if begun {
-                let piece = self.piece_of(slot, run);
-                let runs = self.pieces.get_mut(&piece).expect("it was put in one");
-                runs.pop();
-                if runs.is_empty() {
-                    self.pieces.remove(&piece);
-                }
                 self.open.remove(&slot);
-                self.runs.pop();
+                let run = self.runs.pop().expect("it was put in");
+                self.spots[run.spot as usize].runs.pop();
             } else {
                 self.runs[run as usize].after = OPEN;
                 self.open.insert(slot, run);
@@ -145,10 +156,24 @@ impl Way {
 
     fn begin(&mut self, what: What, stay: u32) {
         let run = self.runs.len() as u32;
-        self.runs.push(Run { what, first: stay, after: OPEN });
+        self.runs.push(Run { what, first: stay, after: OPEN, spot: 0 });
         let slot = self.slot(run);
-        let piece = self.piece_of(slot, run);
-        self.pieces.entry(piece).or_default().push(run);
+        let about = self.about(slot, stay);
+        let new = self.spots.len() as u32;
+        let spot = *self.found.entry(about).or_insert(new);
+        if spot == new {
+            self.spots.push(Spot { about, runs: Vec::new() });
+            if let About::Centre(c, _) = about {
+                self.pieces.entry((c.level, c.c.map(|x| x >> PIECE))).or_default().push(new);
+            }
+        }
+        // The one before has ended by now.
+        let before = self.spots[spot as usize].runs.last().map_or(0, |&(last, before)| {
+            let r = &self.runs[last as usize];
+            before + (self.stays[r.after as usize].from.0 - self.stays[r.first as usize].from.0)
+        });
+        self.spots[spot as usize].runs.push((run, before));
+        self.runs[run as usize].spot = spot;
         self.open.insert(slot, run);
         self.done.push((stay, run, true));
     }
@@ -172,27 +197,22 @@ impl Way {
         }
     }
 
-    fn piece_of(&self, slot: Slot, run: u32) -> Piece {
+    /// What a run is about that begins with `stay`.
+    fn about(&self, slot: Slot, stay: u32) -> About {
         match slot {
-            Slot::All => Piece::All,
-            Slot::Link(c) => Piece::Link(c),
-            Slot::Level(level) => {
-                let (centre, _) = self.centre(&self.runs[run as usize], level).expect("a run of a level has one");
-                Piece::Space(level, centre.c.map(|x| x >> PIECE))
-            }
-        }
-    }
-
-    /// The cell they were in on `level` through that run, and how many they had on a side.
-    fn centre(&self, r: &Run, level: i32) -> Option<(CellKey, i128)> {
-        match &self.stays[r.first as usize].range {
-            Some(Had::Zone(z)) => Some((z.centres.at(level)?, z.cells.into())),
-            _ => None,
+            Slot::All => About::All,
+            Slot::Link(c) => About::Link(c),
+            Slot::Level(level) => match &self.stays[stay as usize].range {
+                Some(Had::Zone(z)) => {
+                    About::Centre(z.centres.at(level).expect("a run of a level has one"), z.cells.into())
+                }
+                _ => unreachable!("a run of a level begins with a zone"),
+            },
         }
     }
 
     /// The last frame from `from` to `to` in which they were present in a cell at most `wider` from `cell`, or `linked` to that one
-    /// itself.
+    /// itself. It costs the centres they ever had near it, however often they were there.
     pub(super) fn latest(
         &self,
         cell: &CellKey,
@@ -200,46 +220,124 @@ impl Way {
         linked: bool,
         (from, to): (Frame, Frame),
     ) -> Option<Frame> {
-        let is_near = |r: &Run| match r.what {
-            What::Level(level) => {
-                i32::from(level) == cell.level
-                    && self
-                        .centre(r, cell.level)
-                        .is_some_and(|(at, n)| (0..3).all(|a| (at.c[a] - cell.c[a]).abs() <= n + wider))
-            }
-            What::All => true,
-            What::Link(_) => self.stays[r.first as usize].links.as_ref().is_some_and(|l| l.since(cell).is_some()),
-        };
-        let of = |piece: Piece| self.latest_of(&piece, is_near, (from, to));
-        let far = self.widest + wider;
-        let along = |a: usize| -> RangeInclusive<i128> { (cell.c[a] - far) >> PIECE..=(cell.c[a] + far) >> PIECE };
-        let pieces = along(0).flat_map(|x| along(1).flat_map(move |y| along(2).map(move |z| [x, y, z])));
-        let near = pieces.filter_map(|at| of(Piece::Space(cell.level, at))).max();
-        let link = if linked { of(Piece::Link(*cell)) } else { None };
-        near.max(of(Piece::All)).max(link)
+        let near = self.near(cell, wider).filter_map(|spot| self.latest_of(spot, (from, to))).max();
+        let of = |about: About| self.spot(&about).and_then(|spot| self.latest_of(spot, (from, to)));
+        let link = if linked { of(About::Link(*cell)) } else { None };
+        near.max(of(About::All)).max(link)
     }
 
-    /// The same of one piece. Its runs of one level follow one another, so from the back the first that counts is the last.
-    fn latest_of(&self, piece: &Piece, counts: impl Fn(&Run) -> bool, (from, to): (Frame, Frame)) -> Option<Frame> {
-        let runs = self.pieces.get(piece)?;
-        let first = |run: &u32| self.stays[self.runs[*run as usize].first as usize].from;
-        let runs = &runs[..runs.partition_point(|r| first(r) <= to)];
-        for run in runs.iter().rev() {
-            let r = &self.runs[*run as usize];
+    fn spot(&self, about: &About) -> Option<&Spot> {
+        self.found.get(about).map(|i| &self.spots[*i as usize])
+    }
+
+    /// The centres on `cell`'s level from which they had a cell at most `wider` from it.
+    fn near<'a>(&'a self, cell: &CellKey, wider: i128) -> impl Iterator<Item = &'a Spot> + use<'a> {
+        let (cell, far) = (*cell, self.widest + wider);
+        let along = move |a: usize| -> RangeInclusive<i128> { (cell.c[a] - far) >> PIECE..=(cell.c[a] + far) >> PIECE };
+        let pieces = along(0).flat_map(move |x| along(1).flat_map(move |y| along(2).map(move |z| [x, y, z])));
+        let spots = pieces.filter_map(move |at| self.pieces.get(&(cell.level, at))).flatten();
+        spots.map(|i| &self.spots[*i as usize]).filter(move |s| match s.about {
+            About::Centre(at, n) => (0..3).all(|a| (at.c[a] - cell.c[a]).abs() <= n + wider),
+            _ => false,
+        })
+    }
+
+    /// Of those that this one's runs were at, the last frame from `from` to `to`.
+    fn latest_of(&self, spot: &Spot, (from, to): (Frame, Frame)) -> Option<Frame> {
+        for r in self.back_from(spot, to) {
             // Of two stays from the same frame on the later one counts, so a run may have no frame at all.
-            let last = match r.after {
-                OPEN => Some(to),
-                after => self.stays[after as usize].from.0.checked_sub(1).map(|f| Frame(f).min(to)),
-            };
-            let Some(last) = last.filter(|last| *last >= first(run)) else { continue };
-            if last < from {
-                // Whatever began before it had ended by then, too.
-                return None;
-            }
-            if counts(r) {
-                return Some(last);
-            }
+            let last = self.last_of(r, to);
+            let Some(last) = last.filter(|last| *last >= self.stays[r.first as usize].from) else { continue };
+            // Whatever began before it had ended by then, too.
+            return (last >= from).then_some(last);
         }
         None
+    }
+
+    /// The runs that began by `to`, the last one first.
+    fn back_from(&self, spot: &Spot, to: Frame) -> impl Iterator<Item = &Run> {
+        let began = |r: &(u32, u64)| self.stays[self.runs[r.0 as usize].first as usize].from <= to;
+        spot.runs[..spot.runs.partition_point(began)].iter().rev().map(|r| &self.runs[r.0 as usize])
+    }
+
+    /// The last frame of a run that began by `to`, up to there. `None` before the first frame there is.
+    fn last_of(&self, r: &Run, to: Frame) -> Option<Frame> {
+        match r.after {
+            OPEN => Some(to),
+            after => self.stays[after as usize].from.0.checked_sub(1).map(|f| Frame(f).min(to)),
+        }
+    }
+
+    /// The stays of a run.
+    fn stays_of(&self, r: &Run) -> Span<usize> {
+        r.first as usize..if r.after == OPEN { self.stays.len() } else { r.after as usize }
+    }
+
+    /// The last frame of the stay `i`, up to `to`. It may lie before its first one: then it has none.
+    pub(super) fn last_frame(&self, i: usize, to: Frame) -> Frame {
+        self.stays.get(i + 1).map_or(to, |next| Frame(next.from.0.saturating_sub(1)).min(to))
+    }
+
+    /// Every centre they ever had on any level, with a number of its own that stays the same while nothing is worked out again.
+    pub(super) fn centres(&self) -> impl Iterator<Item = (usize, &Spot, CellKey, i128)> {
+        self.spots.iter().enumerate().filter_map(|(i, s)| match s.about {
+            About::Centre(c, n) => Some((i, s, c, n)),
+            _ => None,
+        })
+    }
+
+    /// The last frame up to `to` at which they were at `spot`.
+    pub(super) fn last_at(&self, spot: &Spot, to: Frame) -> Option<Frame> {
+        self.latest_of(spot, (Frame(0), to))
+    }
+
+    /// The times they were at `spot`, each as its stays, the last one first: those that began before `to`.
+    pub(super) fn times(&self, spot: &Spot, to: Frame) -> impl Iterator<Item = Span<usize>> {
+        self.back_from(spot, to).map(|r| self.stays_of(r))
+    }
+
+    /// The stays that began by `to` in which they were everywhere, the last one first.
+    pub(super) fn everywhere(&self, to: Frame) -> impl Iterator<Item = usize> {
+        let runs = self.spot(&About::All).into_iter().flat_map(move |s| self.times(s, to));
+        runs.flat_map(move |r| r.rev().filter(move |i| self.stays[*i].from <= to))
+    }
+
+    /// Whether `is` holds of any time from `from` to `to` in which they had a cell at most `wider` from `cell`: with its centre, how many
+    /// cells there are on every side of that, and its stays, of which some may lie outside.
+    pub(super) fn any_near(
+        &self,
+        cell: &CellKey,
+        wider: i128,
+        (from, to): (Frame, Frame),
+        mut is: impl FnMut(CellKey, i128, Span<usize>) -> bool,
+    ) -> bool {
+        self.near(cell, wider).any(|spot| {
+            let About::Centre(c, n) = spot.about else { return false };
+            let ends = |r: &&Run| self.last_of(r, to).is_some_and(|last| last >= from);
+            self.back_from(spot, to).take_while(ends).any(|r| is(c, n, self.stays_of(r)))
+        })
+    }
+
+    /// Whether they had `cell`, or had it at most `wider` from theirs, at every frame from `from` to `to`. `None` if they were ever linked to it: then that has to
+    /// be gone through. It costs the centres they had near it, not how often they went from one to another.
+    pub(super) fn all_along(&self, cell: &CellKey, wider: i128, (from, to): (Frame, Frame)) -> Option<bool> {
+        if from > to || to.0 == u64::MAX || cell.level > MAX_LEVEL || self.found.contains_key(&About::Link(*cell)) {
+            return None;
+        }
+        // On one level they are at one place at a time, so the frames add up.
+        let there = |spot: &Spot| self.frames(spot, to.0 + 1) - self.frames(spot, from.0);
+        let near: u64 = self.near(cell, wider).chain(self.spot(&About::All)).map(there).sum();
+        Some(near == to.0 + 1 - from.0)
+    }
+
+    /// At how many frames before `to` they were at `spot`.
+    fn frames(&self, spot: &Spot, to: u64) -> u64 {
+        let first = |r: &(u32, u64)| self.stays[self.runs[r.0 as usize].first as usize].from.0;
+        let n = spot.runs.partition_point(|r| first(r) < to);
+        spot.runs[..n].last().map_or(0, |r| {
+            let after = self.runs[r.0 as usize].after;
+            let end = if after == OPEN { to } else { self.stays[after as usize].from.0.min(to) };
+            r.1 + (end - first(r))
+        })
     }
 }

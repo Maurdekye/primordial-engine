@@ -270,6 +270,7 @@ fn the_latest_value_goes_by_the_order_of_the_frame() {
 /// has to learn that it acts there. Also if it would be refused as things are now. One that takes nothing goes to everybody, and so does
 /// one whose author lacks a thing of it. Red with only the cells of what is there already; and with those of a refused edit left out.
 #[test]
+#[ignore = "the old way: somebody may lack a part of the domain (tag regions-parts/all)"]
 fn an_edit_names_where_it_puts_things_too() {
     let keys = TestKeys::new(11, 4);
     let (w, _) = world(&keys);

@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use pe_seams::cubes::is_cube;
-use pe_seams::holding::Holds;
+use pe_seams::holding::{HeldRun, Holds};
 use pe_seams::presence::{Zone, read_cell, write_cell};
-use pe_seams::returning::Reached;
+use pe_seams::returning::{Kept, Reached};
 use pe_seams::{
     CellIs, CellKey, ChainHead, ChainId, CubeNode, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Near,
     Nibbles, Node, ObjectId, PhysicsImage, Placed, Pos, Record, SignedEntry, TreePath,
@@ -266,6 +266,8 @@ pub enum Msg {
         cells: Vec<CellAsk>,
         /// What the asker has of that frame only as a guess: it comes along as it is.
         guessed: Vec<ObjectId>,
+        /// About how many bytes may come, 0 for any number.
+        most: u32,
     },
     /// Its answer, in pieces: `says` has a word for each cell in the order asked and comes with the first, as does what the giver
     /// signs for those it has.
@@ -338,6 +340,13 @@ pub enum Msg {
         at: Key,
         root: Hash,
         went: Option<Vec<Reached>>,
+    },
+    /// (Regions, step 4) The sender gave up working out a joining, and its side's version stays in these cells ([`crate::course`]). `at` names the frame
+    /// as of which it went in there, and `root` is zero. Many cells take several.
+    Stays {
+        at: Key,
+        root: Hash,
+        kept: Kept,
     },
     /// (Regions, step 4) The sender has these real states of cells that were used without them, each with its hash and the domain's step it is of, and
     /// offers them, or says that it has got them by now from the one it is sent to ([`crate::apart`]). `root` is zero.
@@ -475,6 +484,7 @@ impl Msg {
             | Msg::ApartRequest { at, root, .. }
             | Msg::ApartReply { at, root, .. }
             | Msg::Copies { at, root, .. }
+            | Msg::Stays { at, root, .. }
             | Msg::Went { at, root, .. } => (*at, *root),
         }
     }
@@ -516,6 +526,7 @@ impl Msg {
             Msg::ApartReply { .. } => 33,
             Msg::Went { .. } => 34,
             Msg::Copies { .. } => 37,
+            Msg::Stays { .. } => 38,
         });
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
@@ -703,12 +714,13 @@ impl Msg {
                     w.extend_from_slice(&hash.0);
                 }
             }
-            Msg::CellsRequest { re, only_hashes, old, zone, cells, guessed, .. } => {
+            Msg::CellsRequest { re, only_hashes, old, zone, cells, guessed, most, .. } => {
                 if cells.len() > MAX_CELLS || guessed.len() > MAX_ITEMS {
                     return Err(EncodeError::TooMany);
                 }
                 w.extend_from_slice(&re.to_le_bytes());
                 w.push(u8::from(*only_hashes) | u8::from(*old) << 1);
+                w.extend_from_slice(&most.to_le_bytes());
                 let mut near = Vec::new();
                 zone.encode(&mut near);
                 put_bytes(&mut w, &near);
@@ -734,7 +746,10 @@ impl Msg {
                 w.push(u8::from(old.is_some()));
                 old.iter().for_each(|f| w.extend_from_slice(&f.0.to_le_bytes()));
                 match ask {
-                    ApartAsk::Noted => w.push(0),
+                    ApartAsk::Noted { upto } => {
+                        w.push(0);
+                        w.extend_from_slice(&upto.0.to_le_bytes());
+                    }
                     ApartAsk::Worked => w.push(2),
                     ApartAsk::Copy { cell, hash } => {
                         w.push(3);
@@ -768,6 +783,15 @@ impl Msg {
                         cells.iter().for_each(|c| write_cell(&mut w, c));
                     }
                 }
+            }
+            Msg::Stays { kept, .. } => {
+                w.extend_from_slice(&kept.parted.0.0.to_le_bytes());
+                w.extend_from_slice(&kept.parted.1.0);
+                w.push(u8::from(kept.first));
+                put_count(&mut w, kept.against.len())?;
+                kept.against.iter().for_each(|m| w.extend_from_slice(&m.0));
+                put_count(&mut w, kept.cells.len())?;
+                kept.cells.iter().for_each(|c| write_cell(&mut w, c));
             }
             Msg::Copies { got, copies, .. } => {
                 w.push(u8::from(*got));
@@ -816,6 +840,8 @@ impl Msg {
                         Says::NotWhole => w.push(2),
                         Says::NotKept => w.push(3),
                         Says::NotYet => w.push(4),
+                        Says::TooMuch => w.push(7),
+                        Says::NoRoom => w.push(8),
                         Says::Guess(h) => {
                             w.push(6);
                             w.extend_from_slice(&h.0);
@@ -1018,7 +1044,7 @@ impl Msg {
                 Msg::Stored { at, root, cells }
             }
             24 | 30 => {
-                let (re, flags, near) = (r.u32()? as u32, r.flags(3)?, r.bytes(MAX_ZONE)?);
+                let (re, flags, most, near) = (r.u32()? as u32, r.flags(3)?, r.u32()? as u32, r.bytes(MAX_ZONE)?);
                 let (only_hashes, old) = (flags & 1 != 0, flags & 2 != 0);
                 let mut near = &near[..];
                 let zone = Zone::decode(&mut near).filter(|_| near.is_empty()).ok_or(DecodeError::Tag)?;
@@ -1034,17 +1060,20 @@ impl Msg {
                 }
                 let n = r.count(16)?;
                 let guessed = (0..n).map(|_| r.u128().map(ObjectId::from_u128)).collect::<Result<_, _>>()?;
-                Msg::CellsRequest { at, root, re, only_hashes, old, far: tag == 30, zone, cells, guessed }
+                Msg::CellsRequest { at, root, re, only_hashes, old, far: tag == 30, zone, cells, guessed, most }
             }
             32 => {
                 let (re, of) = (r.u32()? as u32, MemberKey(r.hash()?.0));
                 let old = if r.flags(1)? == 1 { Some(Frame(r.u64()?)) } else { None };
                 let ask = match r.u8()? {
-                    0 => ApartAsk::Noted,
+                    0 => ApartAsk::Noted { upto: Frame(r.u64()?) },
                     2 => ApartAsk::Worked,
                     3 => ApartAsk::Copy { cell: r.cube()?, hash: r.hash()? },
                     1 => {
                         let (to, n) = (Frame(r.u64()?), r.count(50)?); // a cell, and whether with all in it
+                        if to < at.frame {
+                            return Err(DecodeError::Tag); // nobody asks for a time that ends before it begins
+                        }
                         if n > MAX_CUBES {
                             return Err(DecodeError::TooMany);
                         }
@@ -1074,6 +1103,13 @@ impl Msg {
                     return Err(DecodeError::Tag);
                 }
                 Msg::Went { at, root, went: said.then_some(all) }
+            }
+            38 => {
+                let (parted, first) = ((Frame(r.u64()?), MemberKey(r.hash()?.0)), r.flags(1)? == 1);
+                let against = (0..r.count(32)?).map(|_| Ok(MemberKey(r.hash()?.0)));
+                let against = against.collect::<Result<_, DecodeError>>()?;
+                let cells = (0..r.count(4)?).map(|_| r.cell()).collect::<Result<_, DecodeError>>()?;
+                Msg::Stays { at, root, kept: Kept { of: at.frame, parted, first, against, cells } }
             }
             37 => {
                 let (got, n) = (r.flags(1)? == 1, r.count(73)?);
@@ -1107,6 +1143,8 @@ impl Msg {
                         4 => Says::NotYet,
                         5 => Says::Older(Frame(r.u64()?)),
                         6 => Says::Guess(r.hash()?),
+                        7 => Says::TooMuch,
+                        8 => Says::NoRoom,
                         _ => return Err(DecodeError::Tag),
                     });
                 }
@@ -1217,9 +1255,13 @@ fn put_said(w: &mut Vec<u8>, said: &Said) -> Result<(), EncodeError> {
         put_head(w, h);
     }
     put_count(w, holds.but.len())?;
-    for (chain, from, to) in &holds.but {
+    for b in &holds.but {
+        w.extend_from_slice(&b.chain.0.0);
+        [b.from, b.to, b.stamp.0].iter().for_each(|v| w.extend_from_slice(&v.to_le_bytes()));
+    }
+    put_count(w, holds.passed.len())?;
+    for (chain, to) in &holds.passed {
         w.extend_from_slice(&chain.0.0);
-        w.extend_from_slice(&from.to_le_bytes());
         w.extend_from_slice(&to.to_le_bytes());
     }
     put_bytes(w, sig);
@@ -1722,12 +1764,18 @@ impl<'a> Reader<'a> {
         for _ in 0..n {
             heads.push(self.head()?);
         }
-        let n = self.count(32 + 8 + 8)?;
+        let n = self.count(32 + 8 + 8 + 8)?;
         let mut but = Vec::with_capacity(n);
         for _ in 0..n {
-            but.push((ChainId(self.hash()?), self.u64()?, self.u64()?));
+            let (chain, from, to) = (ChainId(self.hash()?), self.u64()?, self.u64()?);
+            but.push(HeldRun { chain, from, to, stamp: Frame(self.u64()?) });
         }
-        let holds = Holds { until: (flags & 1 != 0).then_some(frame), stopped: flags & 2 != 0, heads, but };
+        let n = self.count(32 + 8)?;
+        let mut passed = Vec::with_capacity(n);
+        for _ in 0..n {
+            passed.push((ChainId(self.hash()?), self.u64()?));
+        }
+        let holds = Holds { until: (flags & 1 != 0).then_some(frame), stopped: flags & 2 != 0, heads, but, passed };
         Ok(Said { holds, sig: self.bytes(MAX_SIG)?.to_vec() })
     }
 
@@ -2216,6 +2264,7 @@ mod tests {
                     CellAsk { cell: CellKey { level: 2, c: [0, 0, -1] }, within: true, have: Some(Hash([4; 32])) },
                 ],
                 guessed: vec![ObjectId::from_u128(77)],
+                most: 262_144,
             },
             Msg::CellsReply {
                 at: at(),
@@ -2230,6 +2279,8 @@ mod tests {
                     Says::NotYet,
                     Says::Older(Frame(77)),
                     Says::Guess(Hash([4; 32])),
+                    Says::TooMuch,
+                    Says::NoRoom,
                 ],
                 proof: Some(CellsProof {
                     set: Hash([6; 32]),
@@ -2262,6 +2313,7 @@ mod tests {
                 },
                 cells: vec![CellAsk { cell: CellKey { level: -5, c: [3, -1, 0] }, within: false, have: None }],
                 guessed: vec![],
+                most: 0,
             },
             Msg::StoreAsk { at: at(), root: Hash::ZERO, re: 1, since: None, on: None, call: true },
             Msg::StoreAsk {
@@ -2311,6 +2363,17 @@ mod tests {
                     bytes: Hash([3; 32]),
                 }],
             },
+            Msg::Stays {
+                at: at(),
+                root: Hash::ZERO,
+                kept: Kept {
+                    of: at().frame,
+                    parted: (Frame(1 << 33), MemberKey([5; 32])),
+                    first: true,
+                    against: [MemberKey([6; 32]), MemberKey([7; 32])].into(),
+                    cells: [CellKey { level: 1, c: [-3, 0, 2] }, CellKey { level: -4, c: [9; 3] }].into(),
+                },
+            },
             Msg::Went { at: at(), root: Hash::ZERO, went: None },
             Msg::Went { at: at(), root: Hash::ZERO, went: Some(vec![]) },
             Msg::Went {
@@ -2332,7 +2395,7 @@ mod tests {
                 re: 3,
                 of: MemberKey([8; 32]),
                 old: None,
-                ask: ApartAsk::Noted,
+                ask: ApartAsk::Noted { upto: Frame(77) },
             },
             Msg::ApartRequest {
                 at: at(),
@@ -2376,7 +2439,8 @@ mod tests {
                             seq: 5,
                             entry: EntryRef(Hash([3; 32])),
                         }],
-                        but: vec![(ChainId(Hash([1; 32])), 2, 4)],
+                        but: vec![HeldRun { chain: ChainId(Hash([1; 32])), from: 2, to: 4, stamp: Frame(3) }],
+                        passed: vec![(ChainId(Hash([1; 32])), 9)],
                     },
                     sig: vec![6; 64],
                 })),
@@ -2420,6 +2484,26 @@ mod tests {
         ];
         for m in at_cap {
             assert_eq!(Msg::decode(&m.encode().unwrap()), Ok(m));
+        }
+    }
+
+    /// Whoever asks for a history that ends before it begins isn't heard: what looks it up would panic. Red without the check: then it is read
+    /// as it is.
+    #[test]
+    fn nobody_asks_for_a_time_that_ends_before_it_begins() {
+        let asks = |to: u64| Msg::ApartRequest {
+            at: at(),
+            root: Hash::ZERO,
+            re: 4,
+            of: MemberKey([8; 32]),
+            old: None,
+            ask: ApartAsk::Past { to: Frame(to), cubes: vec![(CellKey { level: 1, c: [-3, 0, 2] }, true)] },
+        };
+        let from = at().frame.0;
+        for (to, heard) in [(0, false), (from - 1, false), (from, true), (u64::MAX, true)] {
+            let m = asks(to);
+            let said = if heard { Ok(m.clone()) } else { Err(DecodeError::Tag) };
+            assert_eq!(Msg::decode(&m.encode().unwrap()), said, "up to {to}");
         }
     }
 

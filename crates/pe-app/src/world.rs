@@ -67,8 +67,8 @@ pub const SWAP_WITHIN: u64 = 15;
 
 /// A replica over this machine's world with late entries re-run on a thread of their own and swapped in (v0.1.3 part
 /// 1; pe-replica P3-P6), as every session's is: without it a change below the floor is a fault, and members diverge
-/// or stop finalizing after a dark spell (P2-1's red, `sim::tests`). Each job runs on its own thread at a priority
-/// below normal ([`lower_priority`]), so a long re-run (a late entry's, or the re-sim budget's routed rollback) costs
+/// or stop finalizing after a dark spell (P2-1's red, `sim::tests`). Each job runs on its own thread
+/// ([`step_back`]), so a long re-run (a late entry's, or the re-sim budget's routed rollback) costs
 /// the simulation thread only its feed and the swap, not the frames it re-steps. v0.1.3 and v0.1.4 stepped the job on
 /// the simulation thread, 8 frames a tick (`with_reruns`, a wiring miss; the re-run threading fix).
 ///
@@ -80,22 +80,22 @@ pub fn with_reruns(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> 
     if cfg!(test) { on_sim_thread(replica) } else { threaded(replica) }
 }
 
-/// [`with_reruns`] as a build runs it: each job on a thread of its own, below normal priority.
+/// [`with_reruns`] as a build runs it: each job on a thread of its own.
 pub(crate) fn threaded(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld> {
     // (M2 F6 E) A donor's near-ask re-step runs on a thread of its own too (@engine-architect's ruling on the donor's
     // hitch): the driver answers the ask when it completes (`Sim::drive_hold`). One place turns on every off-thread
     // job.
-    pe_world::set_search_thread_start(lower_priority);
+    pe_world::set_search_thread_start(step_back);
     let replica = replica
-        .with_threaded_reruns(Some(lower_priority))
+        .with_threaded_reruns(Some(step_back))
         .with_returns()
-        .with_hold_thread(Some(lower_priority))
+        .with_hold_thread(Some(step_back))
         .with_swaps(SWAP_WITHIN)
         .with_places();
     // The root each machine signs every 2 s covers the whole world, so it is taken on a thread too.
     let (thread, check) = sig_switches();
     let replica = if check { replica.with_sig_check(true).with_handed_check(true) } else { replica };
-    if thread { replica.with_sig_thread(Some(lower_priority)) } else { replica }
+    if thread { replica.with_sig_thread(Some(step_back)) } else { replica }
 }
 
 /// [`threaded`] for a row in simulated time, whose members tick as fast as the machine goes: the signed roots are taken in
@@ -128,21 +128,17 @@ pub(crate) fn on_sim_thread(replica: ReplicaImpl<FaultWorld>) -> ReplicaImpl<Fau
     replica.with_reruns().with_returns().with_swaps(SWAP_WITHIN).with_places().with_sig_thread_inline()
 }
 
-/// Run on a re-run job's thread as it starts: below normal priority, so the simulation, render and network threads
-/// come first. Best effort: a refusal leaves the thread at normal priority. Windows and Linux only; elsewhere (macOS)
-/// it does nothing, and the job runs at normal priority (@engine-architect's Low).
-pub fn lower_priority() {
-    #[cfg(windows)]
-    {
-        unsafe extern "system" {
-            fn GetCurrentThread() -> *mut core::ffi::c_void;
-            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
-        }
-        /// `THREAD_PRIORITY_BELOW_NORMAL`.
-        const BELOW_NORMAL: i32 = -1;
-        // SAFETY: the pseudo-handle of the calling thread, which needs no closing; the call only sets its priority.
-        unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
-    }
+/// Run on the thread of a job beside the game as it starts, a late entry's re-run or a part of a world made for somebody else. On Linux it steps
+/// back a little behind the simulation, render and network threads: they get more of a full machine, and it still gets its share.
+///
+/// **On Windows it stays at normal priority.** There a thread below the others gets nothing at all while they keep every processor busy, but for a
+/// short turn every few seconds. On a full machine a newcomer's first re-run had used 0.06 s of processor time after two minutes, so they stated
+/// nothing and nothing settled for anybody (@physics-2, 2026-12-30, on a machine full of builds). And the game itself stood still for 2.5 s at a time
+/// without using the processor, most likely for a lock that such a thread held. At the same priority Windows gives each its turn. So this holds for
+/// every such thread, also where nobody waits for what it makes: they all use the running world's shared states, or its memory.
+///
+/// Elsewhere (macOS) it does nothing either. Best effort: a refusal leaves the thread as it is.
+pub fn step_back() {
     #[cfg(target_os = "linux")]
     {
         // On Linux a nice value is the calling thread's alone when set with `who` 0 [V: setpriority(2), "Bugs": the
@@ -323,8 +319,21 @@ pub(crate) fn ball_pit_reruns(
     runner: Box<dyn ScriptRunner>,
     reruns: fn(ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld>,
 ) -> Result<ReplicaImpl<FaultWorld>, String> {
-    let bare = ball_pit_bare(world, members, me, rate, clock, runner, |w| FaultWorld::new(w, None))?;
-    Ok(probed(reruns(bare)))
+    ball_pit_wrapped((world, |w| FaultWorld::new(w, None)), members, me, rate, clock, runner, reruns)
+}
+
+/// [`ball_pit_reruns`] with its world wrapped by this, which may spoil it.
+#[cfg(test)]
+pub(crate) fn ball_pit_wrapped(
+    (world, wrap): (World, impl FnOnce(PeWorld) -> FaultWorld),
+    members: &[MemberKey],
+    me: MemberKey,
+    rate: SimRate,
+    clock: Arc<dyn FrameClock>,
+    runner: Box<dyn ScriptRunner>,
+    reruns: fn(ReplicaImpl<FaultWorld>) -> ReplicaImpl<FaultWorld>,
+) -> Result<ReplicaImpl<FaultWorld>, String> {
+    Ok(probed(reruns(ball_pit_bare(world, members, me, rate, clock, runner, wrap)?)))
 }
 
 /// [`ball_pit_replica_over`] before its re-runs are wired.
@@ -368,5 +377,24 @@ mod tests {
         assert_eq!([None, Some("1"), Some("")].map(times_only), [Some(true); 3]);
         assert_eq!([Some("all"), Some(" all ")].map(times_only), [Some(false); 2]);
         assert_eq!(times_only(Some("0")), None);
+    }
+
+    /// A job beside the game has the same priority on Windows as the game's own threads: below them it gets no turn on a full machine, and what waits for it
+    /// waits for good (a newcomer's first re-run, and with it all settling). Red with `SetThreadPriority(.., -1)` in [`step_back`], as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_job_beside_the_game_gets_its_turn_on_a_full_machine() {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn GetThreadPriority(thread: *mut core::ffi::c_void) -> i32;
+        }
+        // SAFETY: the pseudo-handle of the calling thread, which needs no closing; the call only reads its priority.
+        let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let game = std::thread::spawn(mine).join().expect("read");
+        let job = std::thread::spawn(move || {
+            step_back();
+            mine()
+        });
+        assert!(job.join().expect("read") >= game);
     }
 }

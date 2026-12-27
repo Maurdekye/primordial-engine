@@ -2,7 +2,7 @@
 //!
 //! **Where only a part of the domain is loaded** ([`crate::here`]), what isn't here isn't gone: the file keeps it as it was saved
 //! last. Only the mark of a removal, or its trace, takes an object out of the file ([`World::find`]), and a link to an object that
-//! isn't here stays. Marks last for 90 s, so each state is looked at for them ([`Tracker::look`]), whether it can be saved or not.
+//! isn't here stays. Marks end, most of them after 90 s, so each state is looked at for them ([`Tracker::look`]), whether it can be saved or not.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -42,6 +42,9 @@ pub struct Tracker {
     blobs: HashSet<[u8; 32]>,
     /// Those an object names that weren't here yet at the last save.
     missing: Missing,
+    /// What others' places name that were written here without it ([`Tracker::far_saved`]), and the cells written so.
+    missing_far: Missing,
+    without: BTreeSet<CellKey>,
     /// How many bytes a base would take now, about: blobs that nothing uses any more count until the next opening.
     size: u64,
     next: u64,
@@ -66,7 +69,7 @@ pub struct Tracker {
     /// Of what came since then: the things here for the place of others alone ([`crate::World::alone`]).
     came_alone: BTreeSet<ObjectId>,
     /// What the file has of [`crate::World::freed`].
-    freed: Arc<Freed>,
+    freed: Freed,
     /// (Of a file with tables of contents) What is to be said of the domain as a whole, but for what the world says, and what
     /// the file says of it.
     wide: Option<Wide>,
@@ -76,7 +79,15 @@ pub struct Tracker {
     /// What this session said wasn't sure, and what the file had said before: that stays until somebody settles it.
     unsure: Unsure,
     unsure_before: Unsure,
+    /// Things that went from a place here to one that isn't, which the file doesn't say yet, since that place was a guess ([`Self::left_now`]).
+    left: Left,
+    /// There may be more in the file than [`Self::numbers`] has: the session began with a part of it ([`Self::keep_part`]), or stored what
+    /// others did far away ([`Self::far_saved`]).
+    more_in_file: bool,
 }
+
+/// Things that went from a cell, each with that cell and the first step at which it may have been without it.
+type Left = BTreeMap<ObjectId, (CellKey, u64)>;
 
 /// Blobs an object names that aren't here yet, and whether each is a file's manifest, which names more once it comes.
 type Missing = BTreeMap<[u8; 32], (BlobRef, bool)>;
@@ -109,11 +120,15 @@ pub struct Next {
     pub skipped: usize,
     /// The parts of files that some object names and that aren't here yet. A later save adds them.
     missing: Missing,
+    /// The same of far places ([`Tracker::far`]), which count for no save of what is here.
+    missing_far: Missing,
     /// How many of them the file has: in a new base they would be gone.
     pub lost: usize,
     /// The objects in `change.put`, and what each links to.
     ids: Vec<(u64, ObjectId, Vec<ObjectId>)>,
     scripts: BTreeMap<AssetId, ([u8; 32], Vec<ComponentId>)>,
+    /// What went where nothing is known of it, and isn't marked in `change` ([`Tracker::left_now`]).
+    left: Left,
     /// The domain's steps now, if they aren't what the file says ([`crate::content::Content::steps`]).
     steps: Option<u64>,
     /// What the domain as a whole has, if all that is new in it is the session: it goes along with whatever else is saved.
@@ -127,6 +142,11 @@ impl Next {
     /// How many blobs, parts of files among them, aren't here yet and are saved once they are.
     pub fn missing(&self) -> usize {
         self.missing.len()
+    }
+
+    /// Those, each with whether it is a file's manifest, which names more once it comes.
+    pub fn lacks(&self) -> impl Iterator<Item = (BlobRef, bool)> + '_ {
+        self.missing.values().copied()
     }
 
     /// The objects it holds: their numbers and ids.
@@ -161,6 +181,8 @@ impl Tracker {
             held: BTreeMap::new(),
             blobs: state.blobs.keys().copied().collect(),
             missing: Missing::new(),
+            missing_far: Missing::new(),
+            without: BTreeSet::new(),
             size: state.blobs.values().map(|b| b.len() as u64 + 8).sum(),
             next: state.next,
             linked: HashMap::new(),
@@ -173,12 +195,14 @@ impl Tracker {
             proven: BTreeSet::new(),
             came: HashMap::new(),
             came_alone: BTreeSet::new(),
-            freed: Arc::new(state.freed.clone()),
+            freed: state.freed.clone(),
             wide: None,
             wide_saved: state.wide.clone(),
             notes: Vec::new(),
             unsure: Unsure::default(),
             unsure_before: state.unsure.clone(),
+            left: Left::new(),
+            more_in_file: false,
         };
         let real: HashMap<u64, ObjectId> = numbers.iter().copied().zip(ids.iter().copied()).collect();
         let descs: HashMap<ComponentId, &pe_sim::ComponentDesc> =
@@ -348,6 +372,7 @@ impl Tracker {
     /// [`Tracker::keep_wide`] for a session that has only a part of the domain loaded: `wide` and `stood` are the file's, and
     /// `steps` the last step in it. Each cell that comes or goes is noted from then on ([`Tracker::note`]).
     pub fn keep_part(&mut self, wide: Wide, stood: &Stood, steps: u64) {
+        self.more_in_file = true;
         self.notes = stood.ended(steps);
         // What the states of earlier sessions contain, everybody has by now.
         let (rest, wide) = (wide.rest.or(Some(steps)), wide.ended(steps));
@@ -370,6 +395,13 @@ impl Tracker {
             w.pasts.len() - 1
         });
         k as u32 + 1
+    }
+
+    /// Time runs in all of these as the session begins, whatever is said of single cells in them since.
+    pub fn begins(&mut self, cells: impl IntoIterator<Item = Note>) {
+        let said = std::mem::take(&mut self.notes);
+        cells.into_iter().for_each(|n| self.note(n));
+        self.notes.extend(said);
     }
 
     /// Says until when time ran in some cells, for the next save.
@@ -417,6 +449,12 @@ impl Tracker {
         let here = |n: &&u64| self.object(**n).is_some_and(|x| world.store().exists(x));
         let found = self.unsure_before.absent.keys().filter(|n| !next.whole && here(n));
         next.change.absent = found.map(|n| (*n, None)).collect();
+        // What went from a place here is on its way, once it is sure that the place is without it.
+        let went = std::mem::take(&mut next.left);
+        let (sure, open): (Left, Left) = went.into_iter().partition(|(_, (c, _))| !open.cells.contains_key(c));
+        next.left = open;
+        let marks = sure.iter().filter_map(|(x, (_, step))| Some((*self.numbers.get(x)?, Some(*step))));
+        next.change.absent.extend(marks);
         (next.change.unsure, next.change.unsure_cells) = (things, cells);
     }
 
@@ -460,6 +498,21 @@ impl Tracker {
         !world.here().is_all() && world.find(x) == Found::NotHere && !self.proven.contains(&x)
     }
 
+    /// The things that went from a cell which is here to one that isn't: `away` are those that did since the last save, among other objects that
+    /// aren't here. The file keeps each where it was, until a state of another cell has it. Without a word of it ([`Unsure::absent`]) nobody could
+    /// put it there once this machine had let go of the first cell, or its session was over.
+    fn left_now(&self, world: &World, away: &[ObjectId]) -> Left {
+        let mut left = self.left.clone();
+        if let Some(then) = self.then.as_ref().filter(|_| !away.is_empty()) {
+            let places = then.world.places();
+            let things = away.iter().filter(|x| places.thing(**x).is_some() && !then.world.is_alone(**x));
+            let step = then.world.steps().saturating_add(1);
+            left.extend(things.filter_map(|x| Some((*x, (places.cell(*x)?, step)))));
+        }
+        left.retain(|x, (c, _)| world.here().has(c) && self.away(world, *x));
+        left
+    }
+
     /// Whether `x`, which isn't in `world` any more, was here for the place of others alone. The file has all its parts, which aren't
     /// here, so it stays there, and goes with them when somebody comes to where it lies ([`crate::World::free_late`]).
     fn was_alone(&self, world: &World, x: ObjectId) -> bool {
@@ -500,13 +553,13 @@ impl Tracker {
     /// deleted so.
     fn freed_since(&self, world: &World, whole: bool) -> BTreeMap<ObjectId, Option<(u64, Whose)>> {
         let now = &world.freed;
-        if self.wide.is_none() || !whole && Arc::ptr_eq(now, &self.freed) {
+        if self.wide.is_none() || !whole && now.is_same(&self.freed) {
             return BTreeMap::new();
         }
         let had = |x: &ObjectId| self.freed.get(x).filter(|_| !whole);
         let mut out: BTreeMap<_, _> =
-            now.iter().filter(|(x, r)| had(x) != Some(*r)).map(|(x, r)| (*x, Some(*r))).collect();
-        out.extend(self.freed.keys().filter(|x| !whole && !now.contains_key(x)).map(|x| (*x, None)));
+            now.iter().filter(|(x, r)| had(x) != Some(*r)).map(|(x, r)| (x, Some(r))).collect();
+        out.extend(self.freed.iter().filter(|(x, _)| !whole && !now.contains_key(x)).map(|(x, _)| (x, None)));
         out
     }
 
@@ -517,6 +570,33 @@ impl Tracker {
         let unsaved = snap.unsaved(then);
         let in_one = |x: &CellKey| cells.iter().any(|(c, within)| x == c || *within && Stood::lies_in(x, c));
         !unsaved.changed.iter().chain(&unsaved.crossed).any(in_one)
+    }
+
+    /// Whether `snap` has everything that the file has, but for what is gone: then it can be written anew from it, though only a part of the
+    /// domain was said to be here. Never once the file has more than is known here. Goes over all there is.
+    pub fn has_all(&self, snap: &WorldSnapshot) -> bool {
+        !self.more_in_file
+            && self
+                .numbers
+                .keys()
+                .all(|x| self.proven.contains(x) || matches!(snap.world.find(*x), Found::Here | Found::Gone { .. }))
+    }
+
+    /// The last save was of all there is, for a file that needed it, and this is what of it is here and right.
+    pub fn has_only(&mut self, snap: &Arc<WorldSnapshot>) {
+        if self.then.is_some() {
+            self.then = Some(snap.clone());
+        }
+    }
+
+    /// Somebody else has a newer state of these cells than this machine: from here on what the last save had of them isn't here.
+    pub fn take_out(&mut self, cells: &BTreeSet<CellKey>) -> Result<(), pe_seams::ImportError> {
+        if let Some(then) = &mut self.then
+            && cells.iter().any(|c| then.world.here().has(c))
+        {
+            *then = then.without(cells)?;
+        }
+        Ok(())
     }
 
     /// Whether the file has piles.
@@ -543,7 +623,9 @@ impl Tracker {
                 gone.retain(|k| !self.piles.get(k).is_some_and(|p| p.members.iter().any(elsewhere)));
             }
             gone.extend(next.change.gone.iter().filter_map(|n| self.pile_of.get(n)));
-            for r in now.rows {
+            // The physics may have more than what is to be saved ([`WorldSnapshot::without`]).
+            let part = !world.here().is_all();
+            for r in now.rows.into_iter().filter(|r| !part || !r.members.iter().any(|x| self.away(world, *x))) {
                 let on = r.on.iter().map(|x| match self.exclude.iter().position(|e| e == x) {
                     Some(k) => u8::try_from(k).ok().map(On::Scenery),
                     None => number(*x).map(On::Thing),
@@ -680,23 +762,29 @@ impl Tracker {
             missed: BTreeSet::new(),
             skipped: 0,
             missing: if whole { Missing::new() } else { self.missing.clone() },
+            // A base looks at all there is.
+            missing_far: if whole { Missing::new() } else { self.missing_far.clone() },
             session,
             lost: 0,
             ids: Vec::new(),
             steps: (self.steps != world.steps()).then(|| world.steps()),
             scripts,
+            left: Left::new(),
             again,
             snap: snap.clone(),
             whole,
         };
         let mut new: HashMap<ObjectId, u64> = HashMap::new();
         let mut gone = BTreeSet::new();
+        let mut away: Vec<ObjectId> = Vec::new();
         let mut missed: BTreeSet<ObjectId> = BTreeSet::new();
         let mut blobs = BTreeSet::new();
         // What came since the last save, though the objects that name it are as they were.
-        for (r, file) in self.missing.values().filter(|_| !whole) {
+        let here = self.missing.values().map(|m| (m, false));
+        for ((r, file), far) in here.chain(self.missing_far.values().map(|m| (m, true))).filter(|_| !whole) {
             let Some(bytes) = snap.blobs.get(r) else { continue };
-            next.missing.remove(&r.hash);
+            let missing = if far { &mut next.missing_far } else { &mut next.missing };
+            missing.remove(&r.hash);
             if self.blobs.contains(&r.hash) || !blobs.insert(r.hash) {
                 continue;
             }
@@ -709,7 +797,7 @@ impl Tracker {
                         blobs.insert(c.hash);
                         next.change.blobs.push(b.to_vec());
                     }
-                    None => drop(next.missing.insert(c.hash, (c, false))),
+                    None => drop(missing.insert(c.hash, (c, false))),
                 }
             }
         }
@@ -739,6 +827,7 @@ impl Tracker {
             };
             if !is_content(x) {
                 if !store.exists(x) && (self.away(world, x) || self.was_alone(world, x)) {
+                    away.push(x);
                     continue;
                 }
                 // With everything under it that the file has: only the top one's place need have changed.
@@ -867,6 +956,7 @@ impl Tracker {
         next.missed = missed;
         if !whole {
             next.change.gone = gone.into_iter().collect();
+            next.left = self.left_now(world, &away);
         }
         self.add_unsure(&mut next);
         if whole || !next.change.is_empty() {
@@ -902,6 +992,7 @@ impl Tracker {
         }
         self.next = next.next;
         self.missing = next.missing;
+        self.missing_far = next.missing_far;
         self.again = next.again;
         self.freed = next.snap.world.freed.clone();
         let store = &next.snap.store;
@@ -925,9 +1016,13 @@ impl Tracker {
             // The base said both again.
             self.unsure = Unsure::default();
         }
-        for n in next.change.absent.keys() {
-            self.unsure_before.absent.remove(n);
+        for (n, since) in &next.change.absent {
+            match since {
+                Some(s) => _ = self.unsure_before.absent.insert(*n, *s),
+                None => _ = self.unsure_before.absent.remove(n),
+            }
         }
+        self.left = next.left;
         self.unsure.apply(next.change.unsure, next.change.unsure_cells, BTreeMap::new());
     }
 }

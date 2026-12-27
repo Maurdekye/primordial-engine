@@ -183,6 +183,13 @@ impl Joining {
         self.unsigned.retain(|k, let_in| newest(*k).is_none_or(|f| f < *let_in));
     }
 
+    /// (Regions; case 26) `newest`: the newest frame each has stated of what is around them. In a domain with a range nobody signs whole frames, and nobody compares any, but
+    /// whoever starts there has all of the domain by then: whoever has stated a frame since they were let in has joined.
+    pub fn stated(&mut self, newest: impl Fn(MemberKey) -> Option<pe_seams::Frame>) {
+        self.keys.retain(|k, (_, let_in)| newest(*k).is_none_or(|f| f < *let_in));
+        self.unsigned.retain(|k, let_in| newest(*k).is_none_or(|f| f < *let_in));
+    }
+
     /// (Regions, step 2) Those who haven't signed anything since they were let in, however long that is: part of the world may still
     /// be on its way to them ([`crate::entering`]).
     pub fn unsigned(&self) -> BTreeSet<MemberKey> {
@@ -329,6 +336,24 @@ mod tests {
         j.signed(|_| Some(pe_seams::Frame(30)));
         assert!(j.unsigned().is_empty());
         assert_eq!(j.keys(t), BTreeSet::from([B]), "still shown as joining until it is compared here");
+    }
+
+    /// (@provenance-eng, @harness-eng: case 26) In a domain with a range somebody had been in for 90 s, and the others were still told that they were loading, and couldn't stay
+    /// if they left. Red with whole frames alone asked.
+    #[test]
+    fn whoever_stated_a_frame_since_they_were_let_in_has_joined() {
+        const C: MemberKey = MemberKey([0x5e; 32]);
+        let t = Instant::now();
+        let joined = |m| AgreeEvent::Joined { member: m, at: pe_seams::Frame(30), undone: false, by: C, full: false };
+        let mut j = Joining::default();
+        j.events(&[joined(A), joined(B)], Some(A), t);
+        // Nothing yet, or only of their game before.
+        for before in [None, Some(pe_seams::Frame(29))] {
+            j.stated(|_| before);
+            assert_eq!((j.unsigned(), j.keys(t)), (BTreeSet::from([B]), BTreeSet::from([B])));
+        }
+        j.stated(|k| (k == B).then_some(pe_seams::Frame(30)));
+        assert!(j.unsigned().is_empty() && j.keys(t).is_empty());
     }
 
     #[test]

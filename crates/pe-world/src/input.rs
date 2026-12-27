@@ -97,9 +97,14 @@ pub enum Input {
     /// The author's machine is too slow, and lets go of its own part of the world to go on with that of the others (3.5b): its
     /// part ends with its statement number `until`. Everybody else says what they know of that end ([`Self::Gone`]). It stays a
     /// member, and acts on.
-    Parts { until: u64 },
+    ///
+    /// `gives_up`: the others wait for them alone, who have settled nothing since they came. Then they had it until this very word, if everybody has all that they did up to it ([`pe_seams::statement::Ends::of_all`]), and
+    /// nobody steps back to before they came. Not for whoever is too slow: they are behind and haven't stepped the time up to it themselves (@chunks-reviewer).
+    Parts { until: u64, gives_up: bool },
     /// The author goes on from this frame. Refused (`Invalid`) until that end is known.
     GoesOn,
+    /// What an object refers to and nobody in the session has, or what is here after all (3.5c).
+    Looked(crate::sought::Looked),
     /// The author's body comes in, or their away body is here again ([`crate::arrive`], 8.2a).
     Arrive(Arrive),
     /// An admin's yes to joining two histories, or which of them stays ([`crate::agreed`], 3.5d).
@@ -107,6 +112,9 @@ pub enum Input {
     /// These things go, wherever they are, but for those that the author's edit before it in the same frame brought back as they
     /// were ([`crate::called`], 7.8c). Only an admin's.
     Calls(crate::called::Calls),
+    /// Whether anything settles for the author ([`crate::stands`], 3.5f): once all who are there say that nothing does, they begin anew from one frame. Refused (`Invalid`) before the
+    /// author's first `Present`, between the last word that was missing and that frame, and with somebody named who doesn't hang.
+    Stands(crate::stands::Stands),
 }
 
 const TAG_HAND: u8 = 0;
@@ -132,9 +140,13 @@ const TAG_LINKED: u8 = 19;
 const TAG_CLEAR: u8 = 20;
 const TAG_PARTS: u8 = 22;
 const TAG_GOES_ON: u8 = 23;
+const TAG_LOOKED: u8 = 18;
 const TAG_ARRIVE: u8 = 24;
 const TAG_AGREES: u8 = 25;
 pub(crate) const TAG_CALLS: u8 = 26;
+const TAG_STANDS: u8 = 27;
+/// `Parts` of somebody who gives up.
+const TAG_GIVES_UP: u8 = 28;
 
 /// The fewest bytes one encoded pose takes: a `Pos` (three one-byte varints and three `f64`), a rotation, a grip and
 /// a flag.
@@ -293,10 +305,22 @@ impl R<'_> {
             TAG_GONE => Input::Gone(crate::presence::Gone::decode(&mut self.b)?),
             TAG_STARTED => Input::Started(crate::presence::Started::decode(&mut self.b)?),
             TAG_LINKED => Input::Linked { cells: crate::presence::read_links(&mut self.b)? },
-            TAG_PARTS => Input::Parts { until: u64::from_le_bytes(self.arr()?) },
+            tag @ (TAG_PARTS | TAG_GIVES_UP) => {
+                Input::Parts { until: u64::from_le_bytes(self.arr()?), gives_up: tag == TAG_GIVES_UP }
+            }
             TAG_GOES_ON => Input::GoesOn,
             TAG_AGREES => Input::Agrees(crate::agreed::Agrees::decode(&mut self.b)?),
             TAG_CALLS => Input::Calls(crate::called::decode(&mut self.b)?),
+            TAG_STANDS => Input::Stands(crate::stands::Stands::decode(&mut self.b)?),
+            TAG_LOOKED => {
+                let since = if self.flag()? { Some(Frame(u64::from_le_bytes(self.arr()?))) } else { None };
+                let reader = self.id()?;
+                let cell = pe_seams::presence::read_cell(&mut self.b)?;
+                let ids = (0..self.u8()?).map(|_| self.id()).collect::<Option<_>>()?;
+                Input::Looked(
+                    Some(crate::sought::Looked { reader, cell, since, ids }).filter(crate::sought::Looked::valid)?,
+                )
+            }
             TAG_ARRIVE => {
                 let body = if self.flag()? { Some(self.id()?) } else { None };
                 let place = if self.flag()? { Some(self.pos()?) } else { None };
@@ -326,8 +350,10 @@ impl Input {
             Input::Grab { object, hand } => [Some(*object), *hand].into_iter().flatten().collect(),
             Input::Move { body, .. } | Input::Away { body } | Input::SetName { body, .. } => vec![*body],
             Input::Invite { .. } | Input::Uninvite { .. } | Input::Clear { .. } => Vec::new(),
-            Input::Present { .. } | Input::Gone(_) | Input::Started(_) => Vec::new(),
+            Input::Present { .. } | Input::Gone(_) | Input::Started(_) | Input::Stands(_) => Vec::new(),
             Input::Linked { .. } | Input::Parts { .. } | Input::GoesOn => Vec::new(),
+            // It changes nothing at its own frame, and by then the reader may be gone.
+            Input::Looked(_) => Vec::new(),
             Input::Arrive(Arrive::Wakes { body, .. }) => vec![*body],
             Input::Arrive(Arrive::Anew { .. }) | Input::Agrees(_) | Input::Calls(_) => Vec::new(),
         }
@@ -474,8 +500,8 @@ impl Input {
                 w.u8(TAG_LINKED);
                 crate::presence::write_links(&mut w.0, cells);
             }
-            Input::Parts { until } => {
-                w.u8(TAG_PARTS);
+            Input::Parts { until, gives_up } => {
+                w.u8(if *gives_up { TAG_GIVES_UP } else { TAG_PARTS });
                 w.raw(&until.to_le_bytes());
             }
             Input::GoesOn => w.u8(TAG_GOES_ON),
@@ -486,6 +512,19 @@ impl Input {
             Input::Calls(c) => {
                 w.u8(TAG_CALLS);
                 crate::called::encode(c, &mut w.0);
+            }
+            Input::Stands(s) => {
+                w.u8(TAG_STANDS);
+                s.encode(&mut w.0);
+            }
+            Input::Looked(l) => {
+                w.u8(TAG_LOOKED);
+                w.u8(u8::from(l.since.is_some()));
+                l.since.iter().for_each(|f| w.raw(&f.0.to_le_bytes()));
+                w.id(l.reader);
+                pe_seams::presence::write_cell(&mut w.0, &l.cell);
+                w.u8(l.ids.len().min(255) as u8);
+                l.ids.iter().for_each(|id| w.id(*id));
             }
             Input::Arrive(a) => {
                 w.u8(TAG_ARRIVE);
@@ -536,6 +575,7 @@ pub fn input_phase(entry: &SignedEntry) -> u8 {
                 | TAG_PRESENT
                 | TAG_LINKED
                 | TAG_PARTS
+                | TAG_GIVES_UP
                 | TAG_GOES_ON)
         )
     );
@@ -813,10 +853,18 @@ impl World {
             Input::Gone(g) => self.gone_input(frame, e.author, g),
             Input::Started(s) => self.started_input(frame, e.author, s),
             Input::Linked { cells } => self.link_input(frame, e.author, &cells),
-            Input::Parts { until } => self.parts_input(frame, e.author, until),
+            Input::Parts { until, gives_up } => {
+                let r = self.parts_input(frame, e.author, until);
+                if gives_up && r.is_ok() {
+                    self.present.let_go_by(e.author, frame, entry.id());
+                }
+                r
+            }
             Input::GoesOn => self.go_on_input(frame, e.author),
             Input::Agrees(a) => self.agrees_input(frame, e.author, entry.id(), a),
             Input::Calls(c) => self.calls_input(frame, e.author, &c, &mut fp),
+            Input::Stands(s) => self.stands_input(frame, e.author, s),
+            Input::Looked(l) => self.looked_input(frame, e.author, &l),
             Input::Arrive(a) => self.arrive_input(frame, (e.author, e.line, entry.id()), a, &mut notes, &mut fp),
         };
         match r {
@@ -1044,7 +1092,7 @@ impl World {
     pub(crate) fn renew_claims_of(&mut self, author: MemberKey, hand: ObjectId, now: Frame) {
         // In a part: what this hand holds here. What it holds elsewhere lasts longer there.
         let held = self.claims.iter().filter(|(_, c)| c.hand == hand && c.member == author).map(|(&x, _)| x);
-        let held: Vec<ObjectId> = held.filter(|&x| self.acts_within(author, x).is_ok()).collect();
+        let held: Vec<ObjectId> = held.filter(|&x| self.holds_on_within(author, x).is_ok()).collect();
         if held.is_empty() {
             return;
         }
@@ -1136,7 +1184,10 @@ impl World {
         let until = self.claim_until(now);
         let does = self.grab_check(now, author, object, hand, ReachFrom::Hand)?;
         // A renewal too, or somebody could go away and keep it from everybody there ([`World::renew_claims_of`]).
-        self.acts_within(author, object)?;
+        match does {
+            Grabbed::Renews => self.holds_on_within(author, object)?,
+            Grabbed::Takes => self.acts_within(author, object)?,
+        }
         match does {
             Grabbed::Renews => {
                 let c = Arc::make_mut(&mut self.claims).get_mut(&object).expect("grab_check found the author's claim");
@@ -1316,8 +1367,15 @@ impl World {
         let reach = f64::from(self.input_settings.reach_mm) / 1000.0;
         // Worked out once, and only if something can be taken. This is asked on other threads than the one that steps.
         let mut places = None;
-        let mut within =
-            |id| !self.in_parts() || self.lies_within(author, id, places.get_or_insert_with(|| self.places_aside()));
+        let mut within = |id, does| {
+            !self.in_parts() || {
+                let places = places.get_or_insert_with(|| self.places_aside());
+                match does {
+                    Grabbed::Renews => self.held_lies_within(author, id, places),
+                    Grabbed::Takes => self.lies_within(author, id, places),
+                }
+            }
+        };
         let mut best: Option<(Pick, ObjectId)> = None;
         for id in bodies {
             if !self.grabbable(id) {
@@ -1330,7 +1388,8 @@ impl World {
             if best.as_ref().is_some_and(|(b, bid)| b.cmp(&key).then(bid.cmp(&id)).is_le()) {
                 continue;
             }
-            if self.grab_check(now, author, id, Some(hand), ReachFrom::Target(target)).is_ok() && within(id) {
+            let does = self.grab_check(now, author, id, Some(hand), ReachFrom::Target(target));
+            if does.is_ok_and(|does| within(id, does)) {
                 best = Some((key, id));
             }
         }

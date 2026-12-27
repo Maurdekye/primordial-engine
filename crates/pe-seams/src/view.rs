@@ -21,9 +21,11 @@
 //! world-model.md 3 and may gain fields with pe-world; [`Effect`]'s freshness fields, which WS-render and WS-diverge
 //! settle with the display layer's tests.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
+use pe_core::coords::CellKey;
 
 use crate::entry::{Class, DomainId};
 use crate::ids::{EntryRef, Frame, Hash, MemberKey, ObjectId, Pos};
@@ -984,6 +986,25 @@ pub struct FrameView {
     /// Every player body's head at `frame` (S5 v1.12; the friend test's locomotion), one per body in member order;
     /// empty in a world without bodies. pe-render draws the heads not marked `own`.
     pub heads: Vec<HeadView>,
+    /// (Regions) For whoever draws and sounds, where the view has only what is near its player; `None` where it has everything.
+    pub places: Option<ViewPlaces>,
+}
+
+/// What a view says of the places around the local player ([`FrameView::places`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewPlaces {
+    /// Where the player stands.
+    pub me: Pos,
+    /// Whether the domain has a range: what isn't in the view may be here and far away for good. Else the rest is only on its way.
+    pub ranged: bool,
+    /// How many cells next to the player's are in range on every side: the world's setting.
+    pub around: u32,
+    /// The cell of the thing that each light and sound of the view is a part of: they go out towards the farthest cells that are
+    /// here. Shared with the last view unless one of them changed. Empty where nothing is to be dimmed.
+    pub cells: Arc<BTreeMap<ObjectId, CellKey>>,
+    /// The objects that the views of the last moment put in or left out because their place came or went, and not because
+    /// somebody made or removed them. One that `objects` has came, one that it lacks has left.
+    pub with_place: Arc<BTreeSet<ObjectId>>,
 }
 
 impl FrameView {

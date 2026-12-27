@@ -15,13 +15,20 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use pe_core::coords::CellKey;
+use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL, cell_size};
 use pe_seams::{ObjectId, Pos};
 
-/// Within this of the player nothing waits, m, and nothing that reaches farther does.
+/// Within this of an ordinary player nothing waits, m, and nothing that reaches farther does. A player of another size has cells of
+/// another ([`level_for`]).
 pub const NEAR: f64 = 16.0;
 /// Of 16 m: what waits is looked for by these.
 const LEVEL: i32 = -6;
+
+/// The level of the cells by which what waits is looked for around a player of this size, 1 for an ordinary one.
+pub fn level_for(scale: f64) -> i32 {
+    let up = if scale.is_finite() && scale > 0.0 { scale.log2().round() as i32 } else { 0 };
+    LEVEL.saturating_add(up).clamp(MIN_LEVEL, MAX_LEVEL)
+}
 
 /// How many parts a step lets into the view if nothing goes, and how many out of it if nothing comes; of both, so much
 /// that the shares add up to one. What goes costs a picture more: it is written again as it begins to fade, and as it ends.
@@ -65,9 +72,16 @@ pub struct Place {
 }
 
 impl Place {
+    /// For an ordinary player.
     pub fn of(things: impl IntoIterator<Item = Thing>) -> Place {
+        Place::at(LEVEL, things)
+    }
+
+    /// For one with cells of this level ([`level_for`]).
+    pub fn at(level: i32, things: impl IntoIterator<Item = Thing>) -> Place {
+        let near = cell_size(level).unwrap_or(NEAR);
         let mut all: Vec<(Option<CellKey>, Thing)> =
-            things.into_iter().map(|t| (t.pos.cell(LEVEL).filter(|_| t.reach <= NEAR), t)).collect();
+            things.into_iter().map(|t| (t.pos.cell(level).filter(|_| t.reach <= near), t)).collect();
         all.sort_unstable_by_key(|(cell, t)| (cell.is_none(), *cell, t.id));
         let mut out = Place { large: all.iter().filter(|(cell, _)| cell.is_some()).count(), ..Place::default() };
         for (n, (cell, mut thing)) in all.into_iter().enumerate() {
@@ -156,6 +170,8 @@ impl Waiting {
 pub struct Arriving {
     /// Of a step; `None`: nothing ever waits.
     limit: Option<Portion>,
+    /// Of the cells they are looked for by; `None`: an ordinary player's.
+    level: Option<i32>,
     places: Vec<Waiting>,
     /// Not to wait any longer.
     due: Vec<ObjectId>,
@@ -170,6 +186,13 @@ fn apart(a: &CellKey, b: &CellKey) -> u128 {
 impl Arriving {
     pub fn new(limit: Option<Portion>) -> Arriving {
         Arriving { limit, ..Arriving::default() }
+    }
+
+    /// From here on for a player with cells of `level`. Whatever waits by others waits no longer.
+    pub fn go_by(&mut self, level: i32) {
+        if self.level.replace(level).unwrap_or(LEVEL) != level && !self.is_empty() {
+            self.due = self.all();
+        }
     }
 
     /// `place`'s things are in the world since it came, and weren't before.
@@ -227,6 +250,24 @@ impl Arriving {
         self.places.iter().any(|p| p.waiting(part).is_some())
     }
 
+    /// Of an object that waits: whether the view has it, and whether it goes. One that is back before its turn to go came is seen
+    /// and comes.
+    pub fn how_it_waits(&self, part: ObjectId) -> Option<(bool, bool)> {
+        self.places.iter().find_map(|p| Some((p.turns[p.waiting(part)?] == Turn::Seen, p.goes)))
+    }
+
+    /// All that waits, for whom nothing has to: in id order, as [`Arriving::take`] gives a portion.
+    pub fn all(&mut self) -> Vec<ObjectId> {
+        let mut out = std::mem::take(&mut self.due);
+        for p in self.places.drain(..) {
+            let left = (0..p.place.large).filter(|&n| p.turns[n] != Turn::Over);
+            left.for_each(|n| out.extend_from_slice(p.place.parts(n)));
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// `part` moves, was touched, is held or was deleted: its whole thing waits no longer.
     pub fn now(&mut self, part: ObjectId) {
         for p in &mut self.places {
@@ -253,7 +294,7 @@ impl Arriving {
     /// It costs what it names, and the cells of 16 m in which something waits.
     pub fn take(&mut self, eye: Pos) -> Vec<ObjectId> {
         let mut out = std::mem::take(&mut self.due);
-        if let (Some(limit), Some(at)) = (self.limit, eye.cell(LEVEL)) {
+        if let (Some(limit), Some(at)) = (self.limit, eye.cell(self.level.unwrap_or(LEVEL))) {
             let mut cells = Vec::new();
             for (p, waiting) in self.places.iter().enumerate() {
                 let left = waiting.left_in.iter().enumerate().filter(|(_, left)| **left > 0);
