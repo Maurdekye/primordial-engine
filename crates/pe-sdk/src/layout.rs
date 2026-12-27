@@ -45,7 +45,8 @@ pub struct BatchHeader {
     pub columns: [u32; MAX_BOUND],
     /// 1 if a pure link that drives something the system reads has objects waiting for their turn (logic.md 3.7).
     pub late: u32,
-    pub _pad: u32,
+    /// Offset of the rows' [`Mark`]s; 0 if the host wants none.
+    pub marks: u32,
 }
 
 pub const HEADER_BYTES: usize = core::mem::size_of::<BatchHeader>();
@@ -57,7 +58,7 @@ impl BatchHeader {
         b[0..8].copy_from_slice(&self.frame.to_le_bytes());
         b[8..16].copy_from_slice(&self.seed.to_le_bytes());
         let words = [self.rate_hz, self.n, self.ids, self.cmd, self.cmd_cap, self.cmd_len];
-        for (k, w) in words.iter().chain(&self.columns).chain(&[self.late, self._pad]).enumerate() {
+        for (k, w) in words.iter().chain(&self.columns).chain(&[self.late, self.marks]).enumerate() {
             b[16 + 4 * k..20 + 4 * k].copy_from_slice(&w.to_le_bytes());
         }
         b
@@ -80,8 +81,33 @@ impl BatchHeader {
             cmd_len: w(5),
             columns,
             late: w(6 + MAX_BOUND),
-            _pad: w(7 + MAX_BOUND),
+            marks: w(7 + MAX_BOUND),
         }
+    }
+}
+
+/// What the guest notes about each row of a step system's batch, so that the host knows what each one cost and gave
+/// (logic.md 4.5), and which was running when a call failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// The fuel left as the row's body began, and as it ended. The metering pass writes both. Of a row that isn't done
+    /// the second is what the host put there ([`Mark::NOT_YET`]).
+    pub fuel: [i64; 2],
+    /// `cmd_len` as it ended.
+    pub cmd_end: u32,
+}
+
+pub const MARK_BYTES: usize = 24;
+/// Where `cmd_end` sits in a mark.
+pub const MARK_CMD_AT: usize = 16;
+
+impl Mark {
+    /// What the host writes over both before a call: no fuel that is left is this low.
+    pub const NOT_YET: i64 = i64::MIN;
+
+    pub fn from_bytes(b: &[u8; MARK_BYTES]) -> Mark {
+        let at = |k: usize| i64::from_le_bytes(b[8 * k..8 * k + 8].try_into().unwrap());
+        Mark { fuel: [at(0), at(1)], cmd_end: at(2) as u32 }
     }
 }
 
@@ -376,4 +402,7 @@ pub mod status {
     pub const BAD_BATCH: i32 = -2;
     /// The command buffer is full.
     pub const COMMANDS_FULL: i32 = -3;
+    /// A row's commands didn't fit behind those of the rows before it: it has done nothing yet, and runs again as the
+    /// first of a new call (logic.md 3.3).
+    pub const AGAIN: i32 = -4;
 }

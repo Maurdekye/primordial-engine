@@ -176,6 +176,7 @@ impl ScriptRunner for Fake {
                         self.templates[name],
                         pos(at[0], at[1], at[2]),
                         [0.0, 0.0, 0.0, 1.0],
+                        |store, n| acts.shapes_fit(store, n, || None),
                         &mut next,
                     );
                     touch.reads_other = true;

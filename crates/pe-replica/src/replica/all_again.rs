@@ -256,6 +256,10 @@ impl<W: WorldModel<Saved = World> + Clone> AllAgain<W> {
             all.stepped += a.counts.stepped;
             all.back += a.counts.back;
             all.joined += a.counts.joined;
+            all.gone_over += a.counts.gone_over;
+            all.boxes += a.counts.boxes;
+            all.looked_up += a.counts.looked_up;
+            all.later += a.counts.later;
         }
         all
     }

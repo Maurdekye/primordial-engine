@@ -270,8 +270,9 @@ struct Options {
     /// `genesis::MAX_INPUT_DELAY_FRAMES`, 0 by default. A joiner takes the record's.
     input_delay: u8,
     /// `--range <cells>` (regions, for tests): how far things are there in a preset world this machine opens; 0 for all of
-    /// it. A home has it in its settings. Whoever joins such a world needs `PE_REGIONS=1`.
-    range: u32,
+    /// it, and without it as in any new domain. A home has it in its settings. Whoever joins such a world needs regions on, as they
+    /// are by themselves.
+    range: Option<u32>,
     /// `--preset home|ball-pit|plane|tower|gym|mercaz`, for headless runs and the gym only ([`preset_refusal`]): the world an
     /// `--open` session starts (genesis.rs `HOME`, `PRESET`, `PLANE`, `TOWER`, `GYM`). When not given: My Domain in VR or in
     /// a window (C1, @coordinator-opus), the ball pit with 500
@@ -322,7 +323,7 @@ fn options() -> Options {
         drawn_time: None,
         display_delay: Duration::ZERO,
         input_delay: 0,
-        range: 0,
+        range: None,
         preset: None,
         safe_mode: false,
         inject_fault_at: None,
@@ -388,7 +389,7 @@ fn options() -> Options {
                     _ => usage(),
                 })
             }
-            "--range" => o.range = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
+            "--range" => o.range = Some(args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage())),
             "--safe-mode" => o.safe_mode = true,
             "--arm-fault" => o.arm_fault = true,
             "--arm-kick" => o.arm_kick = true,
@@ -930,20 +931,19 @@ fn main() {
             pe_app::world::arm_cost_probe(probe);
         }
     }
-    // (Regions) `PE_REGIONS=1`: this game states its parts of a domain with a range (pe_app::genesis::set_states_parts). With `--range` it's on
-    // by itself. `PE_REGIONS=2`: members then also send each other only what concerns the other, and whoever comes back does so by place
-    // (set_parts_only). Everybody in a domain needs the same, or is refused as another build.
-    let regions = std::env::var("PE_REGIONS").ok();
-    match regions.as_deref().map(str::trim) {
-        Some("2") => {
+    // (Regions) On by itself: this game states its parts of a domain with a range, members send each other only what concerns the
+    // other, and whoever comes back does so by place (pe_app::genesis::set_parts_only). For tests, `PE_REGIONS=0` leaves all of it off,
+    // and `PE_REGIONS=1` the second and third. Everybody in a domain needs the same, or is refused as another build.
+    match regions_on(std::env::var("PE_REGIONS").ok().as_deref(), options.range) {
+        Regions::On => {
             pe_app::genesis::set_parts_only();
-            pe_app::out!("regions: parts are stated, and actions go only to whom they concern (PE_REGIONS=2)");
+            pe_app::out!("regions: on");
         }
-        at if at == Some("1") || options.range > 0 => {
+        Regions::Parts => {
             pe_app::genesis::set_states_parts(true);
-            pe_app::out!("regions: parts of a domain with a range are stated (PE_REGIONS=1 or --range)");
+            pe_app::out!("regions: parts of a domain with a range are stated, no more (PE_REGIONS=1 or --range)");
         }
-        _ => {}
+        Regions::Off => pe_app::out!("regions: off (PE_REGIONS=0)"),
     }
     // `PE_PHYSICS_WORKERS=<n>`: physics worker threads for every replica (pe_app::genesis::set_physics_workers; the
     // re-solve ladder's E2 trial), set before any replica is made. 1 by default; it changes no result.
@@ -1563,6 +1563,7 @@ fn main() {
         // longest bound (a panic in it), end the process here.
         None => {
             let done = console.wait_quit(REQUEST_QUIT_LIMIT);
+            pe_app::left_apart::waits();
             if !done {
                 pe_app::err!("pe-app: the console's quit did not finish; ending now");
             }
@@ -1671,6 +1672,24 @@ fn report_window(window: Result<DesktopReport, ContextError>) {
     }
 }
 
+/// (Regions) How much of regions this game uses.
+#[derive(Debug, PartialEq, Eq)]
+enum Regions {
+    Off,
+    /// It states its parts of a domain with a range, without which nobody can join there.
+    Parts,
+    On,
+}
+
+/// All of it unless `PE_REGIONS` says less. Whoever opens a world with `--range` states parts in any case.
+fn regions_on(told: Option<&str>, range: Option<u32>) -> Regions {
+    match told.map(str::trim) {
+        Some("0") if range.is_none_or(|n| n == 0) => Regions::Off,
+        Some("0" | "1") => Regions::Parts,
+        _ => Regions::On,
+    }
+}
+
 /// Why `--preset` is refused, if it is: only headless runs (tests and tools) choose a world with it. A player opens the
 /// others from the menu (the user, 2026-12-22: "no more separate launch options for launching into those worlds"). The
 /// home is what a player's run opens anyway, so naming it is no error. The gym, the physics-based player's test world, is
@@ -1730,7 +1749,22 @@ fn fail(msg: &str) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{harness_name, preset_refusal};
+    use super::{Regions, harness_name, preset_refusal, regions_on};
+
+    /// Players set nothing, and have regions.
+    #[test]
+    fn regions_are_on_unless_a_test_says_otherwise() {
+        for told in [None, Some(""), Some("2"), Some(" 2 ")] {
+            assert_eq!(regions_on(told, None), Regions::On, "{told:?}");
+        }
+        assert_eq!(regions_on(Some("1"), None), Regions::Parts);
+        assert_eq!((regions_on(Some("0"), None), regions_on(Some("0"), Some(0))), (Regions::Off, Regions::Off));
+        assert_eq!(
+            regions_on(Some("0"), Some(2)),
+            Regions::Parts,
+            "whoever opens a world with a range states its parts"
+        );
+    }
 
     /// A player's run never starts in another world than the home; a headless one still chooses.
     #[test]

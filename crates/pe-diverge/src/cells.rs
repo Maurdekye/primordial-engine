@@ -40,15 +40,20 @@ pub const MAX_ANSWER: usize = 64 << 20;
 pub const FLIGHTS: usize = 4;
 /// How long nothing may come of a request, past the time that what is before it takes.
 pub const SILENT: Duration = Duration::from_secs(3);
+/// The same of a whole domain ([`Cells::ask_all`]): whoever gives it has to put it together first.
+pub const SILENT_ALL: Duration = Duration::from_secs(15);
 /// When a member who couldn't give a cell is asked for it again, and one who can in a moment.
 pub const AGAIN: Duration = Duration::from_secs(2);
 pub const SOON: Duration = Duration::from_millis(100);
-/// Requests of one member that wait for this one's driver.
+/// Requests of one member that wait for this one's driver. An honest one has no more under way: with one more the oldest is over for them.
 const MOST_ASKED: usize = 16;
 /// What the line carries in a second and what is in a cell, before either is known.
 const SPEED_FIRST: usize = 256 << 10;
 const SPEED_LEAST: usize = 64 << 10;
 const CELL_GUESS: usize = 4 << 10;
+/// What a cell counts of which this member only wants to hear whether it is still as here: mostly the answer is one word. If it isn't, what comes is
+/// held to [`Cells::an_answer`] by whoever gives it.
+const A_WORD: usize = 64;
 
 /// What the giver of cells says of them all, and signs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +133,59 @@ pub(crate) fn pieces(bytes: &Bytes) -> impl Iterator<Item = (Part, Bytes)> + '_ 
     (0..of).map(one)
 }
 
+/// An answer that comes in [`pieces`]. The lane brings them in any order, so one that comes early waits here for those before it.
+#[derive(Clone, Debug, Default)]
+struct Pieces {
+    came: BytesMut,
+    next: u32,
+    /// How many there are, once any of them is here.
+    of: u32,
+    early: BTreeMap<u32, Bytes>,
+}
+
+impl Pieces {
+    /// Takes a piece. `false` for one that can't belong to this answer: one that is here already, of another number of pieces, or past [`MAX_ANSWER`].
+    fn put(&mut self, part: Part, bytes: &Bytes) -> bool {
+        let fits = part.i < part.of
+            && part.of as usize <= MAX_ANSWER / ANSWER_PIECE
+            && (!self.has_any() || part.of == self.of)
+            && !self.has(part.i)
+            && self.len() + bytes.len() <= MAX_ANSWER;
+        if !fits {
+            return false;
+        }
+        self.of = part.of;
+        self.early.insert(part.i, bytes.clone());
+        while let Some(piece) = self.early.remove(&self.next) {
+            self.came.extend_from_slice(&piece);
+            self.next += 1;
+        }
+        true
+    }
+
+    /// Whether that piece is here already.
+    fn has(&self, i: u32) -> bool {
+        i < self.next || self.early.contains_key(&i)
+    }
+
+    fn has_any(&self) -> bool {
+        self.of > 0
+    }
+
+    fn is_whole(&self) -> bool {
+        self.has_any() && self.next == self.of
+    }
+
+    /// How many bytes of it are here.
+    fn len(&self) -> usize {
+        self.came.len() + self.early.values().map(Bytes::len).sum::<usize>()
+    }
+
+    fn into_bytes(self) -> Bytes {
+        self.came.freeze()
+    }
+}
+
 /// A cell the driver wants, and whom to ask for it, the best first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Want {
@@ -135,7 +193,7 @@ pub struct Want {
     pub whom: Vec<MemberKey>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CellEvent {
     /// Giver's side: `asker` wants these as of `at`, with the things it has only as a guess there, or only the hashes. Answered
     /// with [`Cells::give`].
@@ -151,6 +209,8 @@ pub enum CellEvent {
         old: bool,
         /// It is to be stored, as of the newest frame there is ([`Cells::ask_far`]).
         far: bool,
+        /// About how many bytes may come, 0 for any number.
+        most: usize,
     },
     /// Asker's side: `from`'s answer, whole. `arrival` has all that are [`Says::Here`]; unchecked.
     Came {
@@ -172,9 +232,10 @@ pub enum CellEvent {
         proof: Option<CellsProof>,
         bytes: Bytes,
     },
-    /// `from`'s answer to [`Cells::ask_old`], whatever it says.
+    /// `from`'s answer to [`Cells::ask_old`], whatever it says. `only_age`: they were only asked how old theirs is. Several questions to one of them can be under way at once.
     Old {
         from: MemberKey,
+        only_age: bool,
         at: Frame,
         zone: Zone,
         cells: Vec<(CellAsk, Says)>,
@@ -193,6 +254,14 @@ pub enum CellEvent {
     /// Nobody of those to ask for it has it, as of the frame `at`. `silent`: one of them may have it all the same, since they didn't
     /// answer, or only "not yet".
     Nobody { cell: CellKey, at: Frame, silent: bool },
+    /// `from` was asked for what every part has, or for their whole domain, as of `at` (0: their newest), and says this instead. A [`CellEvent::Nobody`] says the same without them.
+    Refused { from: MemberKey, at: Frame, says: Says },
+    /// A piece of `from`'s answer doesn't belong to the rest of it, so all of it is thrown away. For the log.
+    Misfit { from: MemberKey, at: Frame, why: String },
+    /// `asker` has asked for so much since that their oldest question is let go of without an answer, after this many seconds. Said once for each of them, for the log.
+    LetGo { asker: MemberKey, waited_s: f64 },
+    /// Somebody has all of this cube, and it is more than one answer may bring: it is to be asked for in parts ([`Says::TooMuch`]).
+    TooMuch { cell: CellKey },
     /// `from` says that these cells, which they gave, are others now ([`Cells::tell_changed`]). Unchecked.
     Changed { from: MemberKey, cells: Vec<CellKey> },
 }
@@ -223,8 +292,16 @@ struct Flight {
     patience: Duration,
     says: Vec<Says>,
     proof: Option<CellsProof>,
-    came: BytesMut,
-    next: u32,
+    got: Pieces,
+}
+
+/// Who has been asked for a cell since it was last said that nobody has it.
+#[derive(Clone, Debug, Default)]
+struct Round {
+    /// Who couldn't give it: as of which frame, and whether they said "not yet".
+    said: BTreeMap<MemberKey, (Frame, bool)>,
+    /// Whoever was asked last hadn't been before.
+    was_new: bool,
 }
 
 /// What this member fetches and what is wanted of it.
@@ -234,13 +311,19 @@ pub struct Cells {
     /// What of a cube is wanted with it; `None` until anything is.
     zone: Option<Zone>,
     wants: Vec<Want>,
+    /// Of all that is wanted only these are asked for now ([`Cells::only`]).
+    only: Option<BTreeSet<CellKey>>,
     guessed: Vec<ObjectId>,
     flights: BTreeMap<u32, Flight>,
     last_re: u32,
     /// Until when a member isn't asked for a cell again, and as of which frame they were.
     not_of: BTreeMap<(CellKey, MemberKey), (HostTime, Frame)>,
-    /// Who said nothing when they were last asked for a cell, or "not yet".
-    silent: BTreeSet<(CellKey, MemberKey)>,
+    /// They have all said that they don't have a cell once each is in its round, however long that took.
+    tried: BTreeMap<CellKey, Round>,
+    /// Who said nothing when they were last asked for a cell, or "not yet": since when they have said nothing at all.
+    silent: BTreeMap<(CellKey, MemberKey), HostTime>,
+    /// When each last said "not yet" of a cell, if that was their last word on it.
+    not_yet: BTreeMap<(CellKey, MemberKey), HostTime>,
     /// The driver heard that nobody has these.
     nobody: BTreeSet<CellKey>,
     speed: Option<usize>,
@@ -248,7 +331,14 @@ pub struct Cells {
     /// Since when each cell is wanted, and how long one takes from then until it is here, in seconds.
     since: BTreeMap<CellKey, HostTime>,
     takes: Option<f64>,
-    asked: BTreeSet<(MemberKey, u32)>,
+    /// Who asked and waits for this member's answer, with the number of the question and since when, in the order they came.
+    asked: Vec<(MemberKey, u32, HostTime)>,
+    /// Those of whom a question was let go of without an answer.
+    let_go: BTreeSet<MemberKey>,
+    /// As of the last [`Self::tick`].
+    now: HostTime,
+    /// The next request to these names what is asked about again before what is missing.
+    asks_again: BTreeSet<MemberKey>,
     out: Vec<(MemberKey, Msg)>,
     events: Vec<CellEvent>,
 }
@@ -266,6 +356,7 @@ impl Cells {
         let was: BTreeMap<CellKey, bool> = self.wants.iter().map(|w| (w.ask.cell, w.ask.within)).collect();
         for w in wants.iter().filter(|w| was.get(&w.ask.cell).is_some_and(|within| *within && !w.ask.within)) {
             self.not_of.retain(|(c, _), _| *c != w.ask.cell);
+            self.tried.remove(&w.ask.cell);
             self.nobody.remove(&w.ask.cell);
         }
         self.since.retain(|c, _| still.contains(c));
@@ -274,13 +365,25 @@ impl Cells {
         });
         self.nobody.retain(|c| still.contains(c));
         self.not_of.retain(|(c, _), _| still.contains(c));
-        self.silent.retain(|(c, _)| still.contains(c));
+        self.tried.retain(|c, _| still.contains(c));
+        self.silent.retain(|(c, _), _| still.contains(c));
+        self.not_yet.retain(|(c, _), _| still.contains(c));
         // Whoever can't be asked any more hasn't got it: what everybody else said counts now, and is said once more.
         let whom: BTreeMap<CellKey, &[MemberKey]> = wants.iter().map(|w| (w.ask.cell, &w.whom[..])).collect();
-        for (cell, _) in self.silent.extract_if(.., |(c, k)| whom.get(c).is_some_and(|w| !w.contains(k))) {
+        for ((cell, _), _) in self.silent.extract_if(.., |(c, k), _| whom.get(c).is_some_and(|w| !w.contains(k))) {
             self.nobody.remove(&cell);
         }
         self.wants = wants;
+    }
+
+    /// Of what is wanted only these are asked for until this is said again; `None`: all of it. The rest stays wanted, with all that is known of who has it.
+    pub fn only(&mut self, cells: Option<BTreeSet<CellKey>>) {
+        self.only = cells;
+    }
+
+    /// As of when what is wanted is asked for.
+    pub fn asks_at(&self) -> Frame {
+        self.at
     }
 
     /// The cells under way, each with the frame it was asked of.
@@ -289,9 +392,16 @@ impl Cells {
         self.flights.values().filter(|f| !f.only_hashes && f.what == For::Here).flat_map(of).collect()
     }
 
-    /// Whether one of those that `of` holds for may have this cell: they said "not yet" when they were asked last, or nothing.
-    pub fn may_come(&self, cell: &CellKey, of: &dyn Fn(&MemberKey) -> bool) -> bool {
-        self.silent.iter().any(|(c, m)| c == cell && of(m))
+    /// Whether one of those that `of` holds for may have this cell: they said "not yet" when they were asked last, or nothing. `of` is told
+    /// since when they have said nothing at all: a "not yet" begins that anew.
+    pub fn may_come(&self, cell: &CellKey, of: &dyn Fn(&MemberKey, HostTime) -> bool) -> bool {
+        let all = (*cell, MemberKey([0; 32]))..=(*cell, MemberKey([0xff; 32]));
+        self.silent.range(all).any(|((_, m), since)| of(m, *since))
+    }
+
+    /// When `m` last said "not yet" of this cell, if they have said nothing else of it since and it is still wanted: it is on its way to them, or they put something together first.
+    pub fn said_not_yet(&self, m: &MemberKey, cell: &CellKey) -> Option<HostTime> {
+        self.not_yet.get(&(*cell, *m)).copied()
     }
 
     /// How long a cell takes from being wanted to being here, seconds, lately: the wait for a request to be free is in it, or
@@ -311,7 +421,7 @@ impl Cells {
     ) {
         for cells in cells.chunks(MAX_CELLS) {
             let cells = cells.iter().map(|c| CellAsk { have: None, ..*c }).collect();
-            self.request(line, from, (at, zone.clone()), cells, (true, For::Here), now);
+            self.request(line, from, (at, zone.clone()), cells, (true, For::Here, 0), now);
         }
     }
 
@@ -328,13 +438,13 @@ impl Cells {
         // What is a guess here is one of another frame.
         let guessed = std::mem::take(&mut self.guessed);
         for cells in cells.chunks(MAX_CELLS) {
-            self.request(line, from, (at, zone.clone()), cells.to_vec(), (false, For::Here), now);
+            self.request(line, from, (at, zone.clone()), cells.to_vec(), (false, For::Here, 0), now);
         }
         self.guessed = guessed;
     }
 
     /// Asks `from` for an older copy of cells that nobody has as they are now, or with `only_age` how old theirs is. `at` is a frame of
-    /// which they have a state, and what they give is what stands there. The answer is a [`CellEvent::Old`], or nothing.
+    /// which they have a state, and what they give is what stands there, or what they had there before a return, as of a frame of its own. The answer is a [`CellEvent::Old`], or nothing.
     pub fn ask_old(
         &mut self,
         line: LineId,
@@ -345,7 +455,7 @@ impl Cells {
         now: HostTime,
     ) {
         for cells in cells.chunks(MAX_CELLS) {
-            self.request(line, from, (at, zone.clone()), cells.to_vec(), (only_age, For::Old), now);
+            self.request(line, from, (at, zone.clone()), cells.to_vec(), (only_age, For::Old, 0), now);
         }
     }
 
@@ -357,7 +467,7 @@ impl Cells {
         for cells in cells.chunks(MAX_CELLS) {
             let asks = cells.iter().map(|c| CellAsk { cell: *c, within: false, have: None }).collect();
             let zone = Zone { centres: centres.clone(), cells: 0 };
-            self.request(line, from, (Frame(0), zone), asks, (false, For::Far), now);
+            self.request(line, from, (Frame(0), zone), asks, (false, For::Far, 0), now);
         }
     }
 
@@ -372,8 +482,36 @@ impl Cells {
         only_hashes: bool,
         now: HostTime,
     ) {
-        let ask = CellAsk { cell: EVERYTHING, within: false, have: None };
-        self.request(line, from, (at.unwrap_or(Frame(0)), zone.clone()), vec![ask], (only_hashes, For::Here), now);
+        let ask = CellAsk::COMMON;
+        self.request(line, from, (at.unwrap_or(Frame(0)), zone.clone()), vec![ask], (only_hashes, For::Here, 0), now);
+    }
+
+    /// Asks `from` for their whole domain as of `at`, a frame of which they gave what every part has: the answer is a [`CellEvent::Came`], or a [`CellEvent::Nobody`]
+    /// if they can't or nothing comes.
+    pub fn ask_all(&mut self, line: LineId, from: MemberKey, (at, zone): (Frame, &Zone), now: HostTime) {
+        self.request(line, from, (at, zone.clone()), vec![CellAsk::ALL], (false, For::Here, 0), now);
+        if let Some(f) = self.flights.get_mut(&self.last_re) {
+            f.patience = f.patience.max(SILENT_ALL);
+        }
+    }
+
+    /// How much of a whole domain has come, and of how much, bytes. `None` if there is none on its way, or nothing of it has come.
+    pub fn all_loads(&self) -> Option<(usize, usize)> {
+        let f = self.flights.values().find(|f| matches!(f.cells[..], [CellAsk::ALL]) && f.got.has_any())?;
+        Some((f.got.len(), f.got.of as usize * ANSWER_PIECE))
+    }
+
+    /// This member only joins itself, and `asker` wants to know what every part of the world has: it can't tell, and says so at once. If it said
+    /// nothing, two who join at the same moment would wait for each other's word (found in a trace by @provenance-eng: 31 s). To anything else it says
+    /// nothing, as to any stranger.
+    pub(crate) fn has_no_world(&mut self, line: LineId, (asker, re, at): (MemberKey, u32, Frame), cells: &[CellAsk]) {
+        if !matches!(cells, [c] if c.cell == EVERYTHING) {
+            return;
+        }
+        for (part, bytes) in pieces(&Bytes::new()) {
+            let (at, says) = (Key::new(line, at), vec![Says::NotWhole]);
+            self.out.push((asker, Msg::CellsReply { at, root: Hash::ZERO, re, part, says, proof: None, bytes }));
+        }
     }
 
     /// What this member has of what `asker` wanted with request `re`: one word for each cell, in the order asked, and all that are
@@ -386,9 +524,8 @@ impl Cells {
         proof: Option<CellsProof>,
         arrival: Bytes,
     ) {
-        if !self.asked.remove(&(asker, re)) {
-            return;
-        }
+        let Some(i) = self.asked.iter().position(|a| (a.0, a.1) == (asker, re)) else { return };
+        self.asked.remove(i);
         // Too much for one: the asker goes elsewhere rather than wait for what never comes whole.
         let (says, arrival) = match arrival.len() > MAX_ANSWER {
             true => (says.into_iter().map(|_| Says::NotWhole).collect(), Bytes::new()),
@@ -411,18 +548,60 @@ impl Cells {
         }
     }
 
+    /// Whether `asker` still waits for the answer to their question `re`. The driver lets go of the others: they aren't given.
+    pub fn is_asked(&self, asker: &MemberKey, re: u32) -> bool {
+        self.asked.iter().any(|a| (a.0, a.1) == (*asker, re))
+    }
+
+    /// The driver doesn't answer this one: `asker` has asked for the same again since.
+    pub fn is_over(&mut self, asker: &MemberKey, re: u32) {
+        self.asked.retain(|a| (a.0, a.1) != (*asker, re));
+    }
+
     pub fn events(&mut self) -> Vec<CellEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// This member's world has been replaced by another one: whatever was asked for the one from before no longer counts, whatever frame it is as of. An answer that is here and hasn't been
+    /// looked at, or is still on its way, comes to nobody, and who has what is found out anew. What others want of this member stays, and what whoever starts asks for ([`Self::ask_common`],
+    /// [`Self::ask_all`]): that is for no world of this member's.
+    pub fn forget_asked(&mut self) {
+        let starts = |cell: &CellKey| *cell == EVERYTHING;
+        self.flights.retain(|_, f| f.cells.iter().any(|a| starts(&a.cell)));
+        self.events.retain(|e| match e {
+            CellEvent::Came { cells, .. }
+            | CellEvent::Hashes { cells, .. }
+            | CellEvent::Old { cells, .. }
+            | CellEvent::Far { cells, .. } => cells.iter().any(|(a, _)| starts(&a.cell)),
+            CellEvent::Nobody { cell, .. } | CellEvent::TooMuch { cell } => starts(cell),
+            CellEvent::Wanted { .. }
+            | CellEvent::Refused { .. }
+            | CellEvent::Misfit { .. }
+            | CellEvent::LetGo { .. }
+            | CellEvent::Changed { .. } => true,
+        });
+        (self.zone, self.only) = (None, None);
+        self.wants.clear();
+        self.guessed.clear();
+        self.since.clear();
+        self.nobody.clear();
+        self.not_of.clear();
+        self.tried.clear();
+        self.silent.clear();
+        self.not_yet.clear();
     }
 
     /// These are all there are: nothing is asked any more of anybody else, and what they wanted isn't answered.
     pub fn only_with(&mut self, members: &[MemberKey]) {
         self.flights.retain(|_, f| members.contains(&f.to));
-        self.asked.retain(|(k, _)| members.contains(k));
+        self.asked.retain(|a| members.contains(&a.0));
+        self.let_go.retain(|k| members.contains(k));
+        self.asks_again.retain(|k| members.contains(k));
     }
 
     /// Gives up on what doesn't come, asks for what is wanted, and hands over what is to be sent.
     pub(crate) fn tick(&mut self, line: LineId, now: HostTime) -> Vec<(MemberKey, Msg)> {
+        self.now = now;
         self.not_of.retain(|_, (until, _)| now < *until);
         let late: Vec<u32> =
             self.flights.iter().filter(|(_, f)| now > f.last.plus(f.patience)).map(|(re, _)| *re).collect();
@@ -432,8 +611,11 @@ impl Cells {
                 // Whoever asked counts the time.
                 continue;
             }
-            f.cells.iter().for_each(|c| self.cant((c.cell, f.at), f.to, AGAIN, now));
-            self.silent.extend(f.cells.iter().filter(|_| !f.only_hashes).map(|c| (c.cell, f.to)));
+            // Of hashes alone that says nothing of whether they have the cell: they are still to be asked for it.
+            for c in f.cells.iter().filter(|_| !f.only_hashes) {
+                self.cant((c.cell, f.at), f.to, (AGAIN, false), now);
+                self.silent.entry((c.cell, f.to)).or_insert(now);
+            }
             self.no_common(&f);
         }
         self.ask(line, now);
@@ -447,58 +629,105 @@ impl Cells {
         }
     }
 
-    /// `from` couldn't give `cell` as of `at`, and isn't asked for it again for `wait`.
-    fn cant(&mut self, (cell, at): (CellKey, Frame), from: MemberKey, wait: Duration, now: HostTime) {
+    /// `from` couldn't give `cell` as of `at`, and isn't asked for it again for `wait`. `soon`: they'll have it in a moment.
+    fn cant(&mut self, (cell, at): (CellKey, Frame), from: MemberKey, (wait, soon): (Duration, bool), now: HostTime) {
         self.not_of.insert((cell, from), (now.plus(wait), at));
+        self.tried.entry(cell).or_default().said.insert(from, (at, soon));
     }
 
-    /// Whom to ask for `w` now.
+    /// Whether each of those to ask for `w` has said that they don't have it since that was last said of all.
+    fn all_said(&self, w: &Want) -> bool {
+        let tried = self.tried.get(&w.ask.cell);
+        w.whom.iter().all(|k| tried.is_some_and(|t| t.said.contains_key(k)))
+    }
+
+    /// Whom to ask for `w` now. `None`: nobody has it, by what each of them said last. Whoever has said so isn't asked again before the others have
+    /// been: a round of many, or of some who say nothing, takes longer than [`AGAIN`], and would never end. Only whoever will have it in a moment is, by
+    /// turns with the others: several of them would keep everybody else from being asked otherwise (@chunks-reviewer).
     fn whom(&self, w: &Want) -> Option<MemberKey> {
-        w.whom.iter().copied().find(|k| !self.not_of.contains_key(&(w.ask.cell, *k)))
+        let tried = self.tried.get(&w.ask.cell);
+        let mut free = w.whom.iter().copied().filter(|k| !self.not_of.contains_key(&(w.ask.cell, *k)));
+        let Some(tried) = tried else { return free.next() };
+        let new = free.clone().find(|k| !tried.said.contains_key(k));
+        let soon = free.find(|k| tried.said.get(k).is_some_and(|(_, soon)| *soon));
+        if tried.was_new { soon.or(new) } else { new.or(soon) }
     }
 
+    /// How much `ask` is counted for.
+    fn counts(&self, ask: &CellAsk) -> usize {
+        if ask.have.is_some() { A_WORD } else { self.a_cell.unwrap_or(CELL_GUESS) }
+    }
+
+    /// Asks for what is wanted, the first first, as much as the line carries. There is always one under way that isn't here at all, however large
+    /// cells have turned out: those that are here and may be old are asked for again and again where others are, so the others would never have their turn.
     fn ask(&mut self, line: LineId, now: HostTime) {
         let Some(zone) = self.zone.clone() else { return };
-        let a_cell = self.a_cell.unwrap_or(CELL_GUESS);
+        // How much is in one isn't known before something has come.
+        let flights = if self.a_cell.is_none() { 1 } else { FLIGHTS };
         let under_way = self.under_way();
-        let mut room = self.speed.unwrap_or(SPEED_FIRST).max(SPEED_LEAST).saturating_sub(under_way.len() * a_cell);
+        let of_now: Vec<CellAsk> = self
+            .flights
+            .values()
+            .filter(|f| !f.only_hashes && f.what == For::Here)
+            .flat_map(|f| f.cells.clone())
+            .collect();
+        let before: usize = of_now.iter().map(|a| self.counts(a)).sum();
+        let mut room = self.speed.unwrap_or(SPEED_FIRST).max(SPEED_LEAST).saturating_sub(before);
+        let mut none_yet = of_now.iter().all(|a| a.have.is_some());
         let mut busy: BTreeMap<MemberKey, usize> = BTreeMap::new();
         self.flights.values().for_each(|f| *busy.entry(f.to).or_default() += 1);
         let mut asks: Vec<(MemberKey, Vec<CellAsk>)> = Vec::new();
         let mut nobody = Vec::new();
-        for w in self.wants.iter().filter(|w| !under_way.contains_key(&w.ask.cell)) {
-            let Some(k) = self.whom(w) else {
-                // Whoever will have it in a moment isn't nobody.
+        let may = |w: &&Want| self.only.as_ref().is_none_or(|only| only.contains(&w.ask.cell));
+        for w in self.wants.iter().filter(may).filter(|w| !under_way.contains_key(&w.ask.cell)) {
+            let (to, all_said) = (self.whom(w), self.all_said(w));
+            if to.is_none() || all_said {
                 nobody.push(w.ask.cell);
+            }
+            let Some(k) = to else { continue };
+            let counts = self.counts(&w.ask);
+            // Always one at least, however large it turns out. What is only asked about doesn't wait for room: there is never more of it than some requests
+            // hold, and while something large comes, on a long walk for good, it would never have its turn.
+            if room < counts && !none_yet && w.ask.have.is_none() {
                 continue;
-            };
-            // Always one at least, however large it turns out.
-            if room < a_cell && !(under_way.is_empty() && asks.is_empty()) {
-                break;
             }
             match asks.iter_mut().find(|(to, cells)| *to == k && cells.len() < MAX_CELLS) {
                 Some((_, cells)) => cells.push(w.ask),
-                None if busy.get(&k).is_some_and(|n| *n >= FLIGHTS) => continue,
+                None if busy.get(&k).is_some_and(|n| *n >= flights) => continue,
                 None => {
                     *busy.entry(k).or_default() += 1;
                     asks.push((k, vec![w.ask]));
                 }
             }
-            room = room.saturating_sub(a_cell);
+            none_yet &= w.ask.have.is_some();
+            room = room.saturating_sub(counts);
         }
         for cell in nobody {
+            let tried = self.tried.remove(&cell).unwrap_or_default();
             if self.nobody.insert(cell) {
                 let all = (cell, MemberKey([0; 32]))..=(cell, MemberKey([0xff; 32]));
                 let silent = self.silent.range(all.clone()).next().is_some();
-                let at = self.not_of.range(all).map(|(_, (_, at))| *at).min().unwrap_or(self.at);
+                let not_of = self.not_of.range(all).map(|(_, (_, at))| *at);
+                let at = not_of.chain(tried.said.into_values().map(|(at, _)| at)).min().unwrap_or(self.at);
                 self.events.push(CellEvent::Nobody { cell, at, silent });
             }
         }
-        for (to, cells) in asks {
-            cells.iter().for_each(|c| {
+        for (to, mut cells) in asks {
+            // An answer is limited, and whoever gives it goes by the order, but always gives the first of what isn't the same. By turns that is something
+            // that is missing here, and something that is another now: neither waits for all of the others.
+            if cells.iter().any(|a| a.have.is_some()) && cells.iter().any(|a| a.have.is_none()) {
+                let asks_again = self.asks_again.remove(&to);
+                if !asks_again {
+                    self.asks_again.insert(to);
+                }
+                cells.sort_by_key(|a| a.have.is_some() != asks_again);
+            }
+            for c in &cells {
                 self.nobody.remove(&c.cell);
-            });
-            self.request(line, to, (self.at, zone.clone()), cells, (false, For::Here), now);
+                let round = self.tried.entry(c.cell).or_default();
+                round.was_new = !round.said.contains_key(&to);
+            }
+            self.request(line, to, (self.at, zone.clone()), cells, (false, For::Here, self.an_answer()), now);
         }
     }
 
@@ -508,14 +737,14 @@ impl Cells {
         to: MemberKey,
         (at, zone): (Frame, Zone),
         cells: Vec<CellAsk>,
-        (only_hashes, what): (bool, For),
+        (only_hashes, what, most): (bool, For, usize),
         now: HostTime,
     ) {
         self.last_re = self.last_re.wrapping_add(1);
         let re = self.last_re;
         // What was asked of them before comes first on the line.
-        let before: usize = self.flights.values().filter(|f| f.to == to).map(|f| f.cells.len()).sum();
-        let bytes = (before + cells.len()) * self.a_cell.unwrap_or(CELL_GUESS);
+        let before = self.flights.values().filter(|f| f.to == to).flat_map(|f| &f.cells);
+        let bytes: usize = before.chain(&cells).map(|a| self.counts(a)).sum();
         let takes = bytes as f64 / self.speed.unwrap_or(SPEED_FIRST).max(SPEED_LEAST) as f64;
         let patience = SILENT + Duration::from_secs_f64(takes.min(60.0));
         let root = Hash::ZERO;
@@ -531,14 +760,18 @@ impl Cells {
             zone: near,
             cells: cells.clone(),
             guessed,
+            most: u32::try_from(most).unwrap_or(u32::MAX),
         };
-        let (says, came) = (Vec::new(), BytesMut::new());
-        let proof = None;
+        let (says, proof, got) = (Vec::new(), None, Pieces::default());
         let (asked, last) = (now, now);
-        let flight =
-            Flight { to, at, zone, cells, only_hashes, what, asked, last, patience, says, proof, came, next: 0 };
+        let flight = Flight { to, at, zone, cells, only_hashes, what, asked, last, patience, says, proof, got };
         self.flights.insert(re, flight);
         self.out.push((to, msg));
+    }
+
+    /// About how many bytes one answer may bring: what the line carries in two seconds.
+    fn an_answer(&self) -> usize {
+        2 * self.speed.unwrap_or(SPEED_FIRST / 2).max(SPEED_LEAST)
     }
 
     /// `asker` wants cells of this member.
@@ -548,13 +781,25 @@ impl Cells {
         (re, at, zone): (u32, Frame, Zone),
         (cells, guessed): (Vec<CellAsk>, Vec<ObjectId>),
         (only_hashes, old, far): (bool, bool, bool),
+        most: u32,
     ) {
-        // An honest one has no more under way, and what waits for the driver costs it nothing yet.
-        let waiting = self.asked.iter().filter(|(k, _)| *k == asker).count();
-        if waiting >= MOST_ASKED || !self.asked.insert((asker, re)) {
+        if self.is_asked(&asker, re) {
             return;
         }
-        self.events.push(CellEvent::Wanted { asker, re, at, zone, cells, guessed, only_hashes, old, far });
+        // (@physics-2) What the driver never answers, since the asker had given it up and asked again meanwhile, must not count for good: after sixteen of those they would never hear
+        // anything of this member again.
+        if self.asked.iter().filter(|a| a.0 == asker).count() >= MOST_ASKED
+            && let Some(i) = self.asked.iter().position(|a| a.0 == asker)
+        {
+            let (_, old, since) = self.asked.remove(i);
+            self.events.retain(|e| !matches!(e, CellEvent::Wanted { asker: k, re, .. } if (*k, *re) == (asker, old)));
+            if self.let_go.insert(asker) {
+                self.events.push(CellEvent::LetGo { asker, waited_s: self.now.secs_since(since) });
+            }
+        }
+        self.asked.push((asker, re, self.now));
+        let most = most as usize;
+        self.events.push(CellEvent::Wanted { asker, re, at, zone, cells, guessed, only_hashes, old, far, most });
     }
 
     /// `from` says that cells they gave are others now. What waits for the driver costs it nothing yet, and it is said again.
@@ -575,30 +820,45 @@ impl Cells {
         bytes: &Bytes,
         now: HostTime,
     ) -> bool {
-        // Of whoever could name no frame, the answer does.
-        let named = |f: &Flight| f.at == at || f.at == Frame(0) && f.next == 0;
+        // Of whoever could name no frame, the answer does. So does an older copy: it may be from before a return.
+        let any = |f: &Flight| f.at == Frame(0) || f.what == For::Old;
+        let named = |f: &Flight| f.at == at || any(f) && !f.got.has_any();
         let Some(f) = self.flights.get_mut(&re).filter(|f| f.to == from && named(f)) else { return false };
+        // The lane brings each once. One that comes twice says nothing against what is here.
+        if f.got.has(part.i) {
+            return false;
+        }
         f.at = at;
         let first = part.i == 0;
-        let right = part.i == f.next
-            && says.len() == if first { f.cells.len() } else { 0 }
-            && f.came.len() + bytes.len() <= MAX_ANSWER
-            && part.of as usize <= MAX_ANSWER / ANSWER_PIECE;
+        let words = says.len();
+        let right = words == if first { f.cells.len() } else { 0 } && f.got.put(part, bytes);
         if !right {
             let Some(f) = self.flights.remove(&re) else { return false };
+            let why = format!(
+                "piece {} of {}, {} bytes, with {words} words for {} cells; {} bytes of {} pieces were here",
+                part.i,
+                part.of,
+                bytes.len(),
+                f.cells.len(),
+                f.got.len(),
+                f.got.of
+            );
+            self.events.push(CellEvent::Misfit { from, at, why });
             if f.what != For::Here {
                 return false;
             }
-            f.cells.iter().for_each(|c| self.cant((c.cell, f.at), from, AGAIN, now));
+            f.cells.iter().for_each(|c| self.cant((c.cell, f.at), from, (AGAIN, false), now));
             self.no_common(&f);
             return false;
         }
         if first {
             (f.says, f.proof) = (says, proof);
         }
-        (f.last, f.next) = (now, f.next + 1);
-        f.came.extend_from_slice(bytes);
-        if f.next < part.of {
+        f.last = now;
+        let more = !f.got.is_whole();
+        // They send one after the other: what was asked of them later waits for this one, and may still come.
+        self.flights.range_mut(re..).filter(|(_, f)| f.to == from).for_each(|(_, f)| f.last = now);
+        if more {
             return true;
         }
         let Some(f) = self.flights.remove(&re) else { return false };
@@ -607,24 +867,33 @@ impl Cells {
     }
 
     fn whole(&mut self, f: Flight, now: HostTime) {
-        if !f.says.iter().any(|s| matches!(s, Says::Here(_))) {
+        // Of a place where they will be somebody is also given what the giver only guesses.
+        let guesses = f.what == For::Here && !f.only_hashes;
+        let comes = |s: &Says| matches!(s, Says::Here(_)) || guesses && matches!(s, Says::Guess(_));
+        if !f.says.iter().any(comes) {
+            if let ([c], [says], false) = (&f.cells[..], &f.says[..], f.only_hashes)
+                && c.cell == EVERYTHING
+            {
+                self.events.push(CellEvent::Refused { from: f.to, at: f.at, says: *says });
+            }
             self.no_common(&f);
         }
-        let Flight { to: from, at, zone, cells, says, proof, came, asked, only_hashes, what, .. } = f;
+        let Flight { to: from, at, zone, cells, says, proof, got, asked, only_hashes, what, .. } = f;
+        let came = got.into_bytes();
         if what != For::Here {
-            let (cells, arrival) = (cells.into_iter().zip(says).collect(), came.freeze());
+            let (cells, arrival) = (cells.into_iter().zip(says).collect(), came);
             self.events.push(match what {
-                For::Old => CellEvent::Old { from, at, zone, cells, proof, arrival },
+                For::Old => CellEvent::Old { from, only_age: only_hashes, at, zone, cells, proof, arrival },
                 _ => CellEvent::Far { from, at, zone, cells, proof, arrival },
             });
             return;
         }
         if only_hashes {
             let cells = cells.into_iter().zip(says).collect();
-            self.events.push(CellEvent::Hashes { from, at, zone, cells, proof, bytes: came.freeze() });
+            self.events.push(CellEvent::Hashes { from, at, zone, cells, proof, bytes: came });
             return;
         }
-        let here = says.iter().filter(|s| matches!(s, Says::Here(_))).count();
+        let here = says.iter().filter(|s| comes(s)).count();
         if let Some(each) = came.len().checked_div(here) {
             let took = now.0.saturating_sub(asked.0).max(1_000_000);
             let half = |was: Option<usize>, is: usize| Some(was.map_or(is, |w| w / 2 + is / 2));
@@ -636,30 +905,38 @@ impl Cells {
         }
         for (c, s) in cells.iter().zip(&says) {
             self.silent.remove(&(c.cell, from));
+            self.not_yet.remove(&(c.cell, from));
             match s {
-                Says::Here(_) | Says::Same => {}
-                Says::NotWhole | Says::NotKept | Says::Older(_) | Says::Guess(_) => {
-                    self.cant((c.cell, at), from, AGAIN, now)
+                // What had no room is asked for with the next request.
+                Says::Here(_) | Says::Guess(_) | Says::Same | Says::NoRoom => {}
+                Says::NotWhole | Says::NotKept | Says::Older(_) => self.cant((c.cell, at), from, (AGAIN, false), now),
+                // Not asked for as it is any more: the driver names its parts next. A cell alone has none, and always comes: whoever says that of one is wrong.
+                Says::TooMuch if !c.within => self.cant((c.cell, at), from, (AGAIN, false), now),
+                Says::TooMuch => {
+                    self.wants.retain(|w| w.ask.cell != c.cell);
+                    self.events.push(CellEvent::TooMuch { cell: c.cell });
                 }
                 Says::NotYet => {
-                    self.silent.insert((c.cell, from));
-                    self.cant((c.cell, at), from, SOON, now);
+                    self.silent.insert((c.cell, from), now);
+                    self.not_yet.insert((c.cell, from), now);
+                    self.cant((c.cell, at), from, (SOON, true), now);
                 }
             }
         }
         // It is the driver's now, whether it is right or not.
         let given: BTreeSet<CellKey> = (cells.iter().zip(&says))
-            .filter(|(_, s)| matches!(s, Says::Here(_) | Says::Same))
+            .filter(|(_, s)| matches!(s, Says::Here(_) | Says::Guess(_) | Says::Same))
             .map(|(c, _)| c.cell)
             .collect();
         self.wants.retain(|w| !given.contains(&w.ask.cell));
+        self.tried.retain(|c, _| !given.contains(c));
         for since in given.iter().filter_map(|c| self.since.remove(c)) {
             let took = now.secs_since(since);
             self.takes = Some(self.takes.map_or(took, |t| t * 0.9 + took * 0.1));
         }
         if !given.is_empty() {
             let cells = cells.into_iter().zip(says).collect();
-            self.events.push(CellEvent::Came { from, at, zone, cells, proof, arrival: came.freeze() });
+            self.events.push(CellEvent::Came { from, at, zone, cells, proof, arrival: came });
         }
     }
 }
@@ -716,6 +993,139 @@ mod tests {
         c.on_reply(from, (re, F), Part::ONLY, (says, None), &Bytes::from(vec![5; bytes]), now)
     }
 
+    /// The whole domain comes from one member, in pieces, and it is known how much of it is here. Its giver has to put it together first, so silence says nothing for a
+    /// while; and as long as pieces come it may take any time. If it stops, that is said once. Red with the time of a cell for it.
+    #[test]
+    fn a_whole_domain_may_take_its_time() {
+        let mut c = Cells::default();
+        c.ask_all(LINE, A, (F, &near()), s(0.0));
+        let out = c.tick(LINE, s(0.0));
+        let [(A, Msg::CellsRequest { at, re, cells, only_hashes: false, .. })] = &out[..] else { panic!("{out:?}") };
+        assert_eq!((at.frame, &cells[..]), (F, &[CellAsk::ALL][..]));
+        assert_eq!(c.all_loads(), None, "nothing is here yet");
+        c.tick(LINE, s(14.0));
+        let piece = |c: &mut Cells, i: u32, now: f64| {
+            let says = if i == 0 { vec![Says::Here(hash(1))] } else { Vec::new() };
+            c.on_reply(A, (*re, F), Part { i, of: 3 }, (says, None), &Bytes::from(vec![1; ANSWER_PIECE]), s(now))
+        };
+        assert!(piece(&mut c, 0, 14.5));
+        assert_eq!(c.all_loads(), Some((ANSWER_PIECE, 3 * ANSWER_PIECE)));
+        c.tick(LINE, s(29.0));
+        assert!(piece(&mut c, 1, 29.0));
+        c.tick(LINE, s(43.0));
+        assert!(c.events().is_empty());
+        let mut stops = c.clone();
+        assert!(piece(&mut c, 2, 43.5));
+        let events = c.events();
+        assert!(
+            matches!(&events[..], [CellEvent::Came { from: A, at: F, arrival, .. }] if arrival.len() == 3 * ANSWER_PIECE)
+        );
+        assert_eq!(c.all_loads(), None);
+        stops.tick(LINE, s(80.0));
+        assert!(matches!(stops.events()[..], [CellEvent::Nobody { cell: EVERYTHING, .. }]));
+        assert_eq!(stops.all_loads(), None);
+    }
+
+    /// (Case 4, `l4-753d`, @engine-architect) The world that it was asked for is gone. The answer that is here comes to nobody any more, nor does the one still on its way, and nobody is asked for what
+    /// was wanted then. Whoever said that they don't have a place is asked for it at once when it is wanted again, and if they still don't, that is said again. What others have asked and what whoever
+    /// starts waits for stays. Red with the answers that are here left there, with those on their way taken, and with what each said before remembered.
+    #[test]
+    fn what_was_asked_for_the_world_before_comes_to_nobody() {
+        let mut c = Cells { a_cell: Some(1), ..Cells::default() };
+        c.want(F, near(), vec![want(1, &[A]), want(2, &[B]), want(3, &[A])], Vec::new(), s(0.0));
+        let out = asked(&c.tick(LINE, s(0.0)));
+        let of = |out: &[(MemberKey, u32, Frame, Vec<i128>)], who: MemberKey| {
+            out.iter().find(|(to, ..)| *to == who).map(|(_, re, _, cells)| (*re, cells.clone())).expect("it is asked")
+        };
+        let ((of_a, cells), (of_b, _)) = (of(&out, A), of(&out, B));
+        assert_eq!(cells, [1, 3]);
+        assert!(answer(&mut c, A, of_a, vec![Says::Here(hash(1)), Says::NotWhole], 10, s(0.1)));
+        // Nobody has the third one, and that has been said.
+        assert_eq!(asked(&c.tick(LINE, s(0.2))), []);
+        c.on_request(B, (7, F, near()), (vec![CellAsk::COMMON], Vec::new()), (false, false, false), 0);
+        c.ask_all(LINE, A, (F, &near()), s(0.2));
+        let all = c.last_re;
+        assert_eq!(asked(&c.tick(LINE, s(0.2))), [(A, all, F, vec![0])], "that goes out");
+        c.forget_asked();
+        let events = c.events();
+        assert!(matches!(events[..], [CellEvent::Wanted { asker: B, re: 7, .. }]), "{events:?}");
+        assert!(!answer(&mut c, B, of_b, vec![Says::Here(hash(2))], 10, s(0.3)), "it was asked for before");
+        assert!(c.events().is_empty() && c.under_way().keys().eq([&EVERYTHING]));
+        assert!(answer(&mut c, A, all, vec![Says::Here(hash(9))], 10, s(0.3)), "whoever starts waits for it");
+        assert!(matches!(c.events()[..], [CellEvent::Came { from: A, .. }]));
+        assert_eq!(asked(&c.tick(LINE, s(0.4))), [], "nothing is wanted yet");
+        c.want(F, near(), vec![want(3, &[A])], Vec::new(), s(0.5));
+        let (re, cells) = of(&asked(&c.tick(LINE, s(0.5))), A);
+        assert_eq!(cells, [3], "at once");
+        assert!(answer(&mut c, A, re, vec![Says::NotWhole], 0, s(0.6)));
+        c.tick(LINE, s(0.7));
+        assert!(
+            matches!(&c.events()[..], [CellEvent::Nobody { cell: x, .. }] if *x == cell(3)),
+            "and it is said again"
+        );
+    }
+
+    /// The lane brings the pieces of an answer in any order. Whatever comes first, all of it is put together as it was given, also for whoever named no frame. Red with only the next piece taken: a newcomer got the whole domain seven times and
+    /// threw it away each time (case 26, two real games).
+    #[test]
+    fn the_pieces_of_an_answer_come_in_any_order() {
+        let whole: Vec<u8> = (0..3 * ANSWER_PIECE + 100).map(|i| (i / 1000) as u8).collect();
+        let all: Vec<(Part, Bytes)> = pieces(&Bytes::from(whole.clone())).collect();
+        assert_eq!(all.len(), 4);
+        let asks = |common: bool| {
+            let mut c = Cells::default();
+            match common {
+                true => c.ask_common(LINE, A, (None, &near()), false, s(0.0)),
+                false => c.ask_all(LINE, A, (F, &near()), s(0.0)),
+            }
+            c.tick(LINE, s(0.0));
+            c
+        };
+        let put = |c: &mut Cells, n: usize| {
+            let (part, bytes) = &all[n];
+            let says = if n == 0 { vec![Says::Here(hash(1))] } else { Vec::new() };
+            c.on_reply(A, (1, F), *part, (says, None), bytes, s(0.1))
+        };
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [0, 3, 1, 2], [2, 3, 0, 1]] {
+            for common in [false, true] {
+                let mut c = asks(common);
+                for (k, n) in order.into_iter().enumerate() {
+                    assert!(c.events().is_empty(), "{order:?}: it isn't whole yet");
+                    assert!(put(&mut c, n), "{order:?}, {n}");
+                    let here: usize = order[..=k].iter().map(|n| all[*n].1.len()).sum();
+                    let loads = (k < 3 && !common).then_some((here, 4 * ANSWER_PIECE));
+                    assert_eq!(c.all_loads(), loads, "{order:?}: what came early counts");
+                }
+                let events = c.events();
+                let [CellEvent::Came { from: A, at: F, cells, arrival, .. }] = &events[..] else {
+                    panic!("{order:?}: {} events", events.len())
+                };
+                assert!(cells[0].1 == Says::Here(hash(1)) && arrival[..] == whole[..], "{order:?}: other bytes");
+            }
+        }
+        // One that comes twice changes nothing.
+        let mut c = asks(false);
+        assert_eq!([2, 2, 0, 0, 1, 2, 3].map(|n| put(&mut c, n)), [true, false, true, false, true, false, true]);
+        let events = c.events();
+        assert!(matches!(&events[..], [CellEvent::Came { arrival, .. }] if arrival[..] == whole[..]));
+        // One of another answer ends it, and the log hears why.
+        let mut c = asks(false);
+        assert!(put(&mut c, 2));
+        assert!(!c.on_reply(A, (1, F), Part { i: 1, of: 3 }, (Vec::new(), None), &all[1].1, s(0.2)));
+        let events = c.events();
+        assert!(
+            matches!(&events[..], [CellEvent::Misfit { from: A, .. }, CellEvent::Nobody { cell: EVERYTHING, .. }]),
+            "{events:?}"
+        );
+        // With one that never comes it is given up after its time.
+        let mut c = asks(false);
+        assert_eq!([3, 0, 2].map(|n| put(&mut c, n)), [true; 3]);
+        c.tick(LINE, s(14.0));
+        assert!(c.events().is_empty());
+        c.tick(LINE, s(30.0));
+        assert!(matches!(c.events()[..], [CellEvent::Nobody { cell: EVERYTHING, .. }]));
+    }
+
     /// Where members send each other what concerns them, no two have the same actions. Two are compared by those that both were to have:
     /// with each other, and with this machine. Where one of them says nothing of the other they aren't. Red with the sets alone.
     #[test]
@@ -746,14 +1156,184 @@ mod tests {
         let out = c.tick(LINE, s(0.0));
         assert_eq!(asked(&out), [(A, 1, F, vec![3, 2]), (B, 2, F, vec![1])]);
         assert!(c.tick(LINE, s(0.1)).is_empty());
-        // Wanted of a newer frame meanwhile: what is under way isn't asked for again.
+        // Wanted of a newer frame meanwhile: what is under way isn't asked for again. The next request to the same one waits for the first answer.
         c.want(Frame(124), near(), vec![want(3, &[A, B]), want(4, &[A])], Vec::new(), s(0.2));
-        assert_eq!(asked(&c.tick(LINE, s(0.2))), [(A, 3, Frame(124), vec![4])]);
+        assert_eq!(asked(&c.tick(LINE, s(0.2))), []);
         assert!(answer(&mut c, A, 1, vec![Says::Here(hash(3)), Says::Here(hash(2))], 100, s(0.3)));
         let [CellEvent::Came { from: A, at: F, cells, arrival, .. }] = &c.events()[..] else { panic!("one answer") };
         assert_eq!((cells.len(), arrival.len()), (2, 100));
-        assert!(c.tick(LINE, s(0.4)).is_empty(), "it has come");
+        assert_eq!(asked(&c.tick(LINE, s(0.4))), [(A, 3, Frame(124), vec![4])], "what came isn't asked for again");
         assert!((c.takes() - 0.3).abs() < 0.01, "{}", c.takes());
+    }
+
+    /// Until it is known how much is in a cell, one request goes to each member. After that several wait behind each other on a slow line, and none of them
+    /// is given up while something comes of one before it: each is asked for once. But one that nothing comes of is given up, though something comes of
+    /// one after it. Red with each waiting for its own time, and with all of them waiting for any.
+    #[test]
+    fn what_waits_behind_something_large_isn_t_asked_for_twice() {
+        let mut c = Cells::default();
+        let all = |from: i128| (from..80).map(|n| want(n, &[A])).collect::<Vec<_>>();
+        c.want(F, near(), all(0), Vec::new(), s(0.0));
+        let first = asked(&c.tick(LINE, s(0.0)));
+        let [(A, re, F, named)] = &first[..] else { panic!("one: {first:?}") };
+        assert!(asked(&c.tick(LINE, s(0.1))).is_empty(), "nothing is known yet");
+        let n = named.len() as i128;
+        assert!(answer(&mut c, A, *re, (0..n).map(|n| Says::Here(hash(n))).collect(), 64 << 10, s(0.2)));
+        // One place after the other, as somebody walks.
+        let mut under_way = Vec::new();
+        for k in 0..3 {
+            c.want(F, near(), vec![want(100 + k, &[A])], Vec::new(), s(0.3));
+            under_way.extend(asked(&c.tick(LINE, s(0.3))));
+        }
+        let res: Vec<u32> = under_way.iter().map(|(_, re, ..)| *re).collect();
+        assert_eq!(res.len(), 3);
+        // The second one comes for twelve seconds, a piece each second. Nothing ever comes of the first.
+        let mut again = Vec::new();
+        for i in 0..12u32 {
+            let now = s(1.0 + f64::from(i));
+            let says = if i == 0 { vec![Says::Here(hash(101))] } else { Vec::new() };
+            let piece = Bytes::from(vec![5; ANSWER_PIECE]);
+            assert!(c.on_reply(A, (res[1], F), Part { i, of: 12 }, (says, None), &piece, now), "{i}");
+            c.want(F, near(), vec![want(100, &[A]), want(102, &[A])], Vec::new(), now);
+            again.extend(asked(&c.tick(LINE, now)).into_iter().flat_map(|(.., cells)| cells));
+        }
+        assert!(again.contains(&100) && !again.contains(&102), "asked for again: {again:?}");
+        assert!(answer(&mut c, A, res[2], vec![Says::Here(hash(102))], 100, s(12.5)), "it was only waiting");
+    }
+
+    /// (@engine-architect) Where others are, what is here is asked about again with each frame that is stated. That takes no place's turn that isn't here
+    /// at all, however large those have turned out: one of them is always under way, and comes first in its answer. Red with every cell counted for
+    /// the same: a newcomer asked for what they had, again and again, and never got the rest.
+    #[test]
+    fn what_is_missing_doesn_t_wait_for_what_may_be_old() {
+        let mut c = Cells::default();
+        c.want(F, near(), vec![want(0, &[A])], Vec::new(), s(0.0));
+        c.tick(LINE, s(0.0));
+        assert!(
+            answer(&mut c, A, 1, vec![Says::Here(hash(0))], 200 << 10, s(4.0)),
+            "more than the line carries in a second"
+        );
+        c.events();
+        let again = |n: i128| {
+            let w = want(n, &[A]);
+            Want { ask: CellAsk { have: Some(hash(n)), ..w.ask }, ..w }
+        };
+        let wants = || (1..26).map(again).chain([want(100, &[A]), want(101, &[A])]).collect::<Vec<_>>();
+        c.want(F, near(), wants(), Vec::new(), s(4.1));
+        let [(A, re, F, named)] = &asked(&c.tick(LINE, s(4.1)))[..] else { panic!("one request") };
+        assert_eq!((named[0], named.len()), (100, 26), "{named:?}");
+        // The second one waits for the first, and what is asked for again doesn't hold it up.
+        let says = std::iter::once(Says::Here(hash(100))).chain((1..26).map(|_| Says::Same)).collect();
+        assert!(answer(&mut c, A, *re, says, 200 << 10, s(8.0)));
+        let wants = (1..26).map(again).chain([want(101, &[A])]).collect();
+        c.want(F, near(), wants, Vec::new(), s(8.1));
+        let next = asked(&c.tick(LINE, s(8.1)));
+        assert!(next[0].3.contains(&101), "{next:?}");
+        assert_eq!((next[0].3[0], next[0].3.len()), (1, 26), "what may be old has its turn as well");
+    }
+
+    /// (@chunks-reviewer) What is nearest goes first, missing or not, and one large place takes up all the room. What may be old is asked about all the same. Red
+    /// with it held to the room that is left.
+    #[test]
+    fn what_may_be_old_doesn_t_wait_for_something_large() {
+        let mut c = Cells::default();
+        c.want(F, near(), vec![want(0, &[A])], Vec::new(), s(0.0));
+        c.tick(LINE, s(0.0));
+        assert!(answer(&mut c, A, 1, vec![Says::Here(hash(0))], 200 << 10, s(4.0)));
+        let again = |n: i128| {
+            let w = want(n, &[A]);
+            Want { ask: CellAsk { have: Some(hash(n)), ..w.ask }, ..w }
+        };
+        c.want(
+            F,
+            near(),
+            [want(100, &[A]), want(101, &[A])].into_iter().chain((1..26).map(again)).collect(),
+            Vec::new(),
+            s(4.1),
+        );
+        let asks = asked(&c.tick(LINE, s(4.1)));
+        let named: Vec<i128> = asks.into_iter().flat_map(|(.., named)| named).collect();
+        assert_eq!(named, std::iter::once(100).chain(1..26).collect::<Vec<_>>());
+        // And while that is on its way.
+        c.want(F, near(), vec![want(101, &[A]), again(30)], Vec::new(), s(4.2));
+        let asks = asked(&c.tick(LINE, s(4.2)));
+        assert_eq!(asks.into_iter().flat_map(|(.., named)| named).collect::<Vec<_>>(), [30]);
+    }
+
+    /// (@engine-architect) The turns are each giver's own. Red with one for all of them: of two who are both asked for both, one would always hear first
+    /// of what is missing, and the other never.
+    #[test]
+    fn with_each_of_two_what_is_missing_goes_first_every_other_time() {
+        let mut c = Cells::default();
+        let of = |k: MemberKey, from: i128| {
+            let again = move |n: i128| {
+                let w = want(n, &[k]);
+                Want { ask: CellAsk { have: Some(hash(n)), ..w.ask }, ..w }
+            };
+            (from..from + 25).map(again).chain([want(from + 99, &[k])])
+        };
+        let mut first = Vec::new();
+        for i in 0..4 {
+            let now = f64::from(i);
+            c.want(F, near(), of(A, 0).chain(of(B, 1000)).collect(), Vec::new(), s(now));
+            let asks = asked(&c.tick(LINE, s(now)));
+            assert_eq!(asks.iter().map(|(to, _, _, named)| (*to, named.len())).collect::<Vec<_>>(), [(A, 26), (B, 26)]);
+            first.push([&asks[0], &asks[1]].map(|(.., named)| named[0] % 1000 == 99));
+            for (to, re, _, named) in asks {
+                assert!(answer(&mut c, to, re, vec![Says::NoRoom; named.len()], 0, s(now + 0.1)));
+            }
+        }
+        assert_eq!(first, [[true; 2], [false; 2], [true; 2], [false; 2]]);
+    }
+
+    /// More than one answer may bring is to be asked for in parts, and what had no room comes next time. Neither is said to be nobody's.
+    #[test]
+    fn what_is_too_much_for_one_answer_is_said_to_be_that() {
+        let mut c = Cells::default();
+        let within = |n| {
+            let w = want(n, &[A, B]);
+            Want { ask: CellAsk { within: true, ..w.ask }, ..w }
+        };
+        c.want(F, near(), vec![within(0), want(1, &[A]), want(2, &[A])], Vec::new(), s(0.0));
+        let out = c.tick(LINE, s(0.0));
+        assert!(matches!(&out[..], [(A, Msg::CellsRequest { most: 262_144, .. })]), "{out:?}");
+        assert!(answer(&mut c, A, 1, vec![Says::TooMuch, Says::Here(hash(1)), Says::NoRoom], 100, s(0.1)));
+        let events = c.events();
+        assert!(
+            matches!(&events[..], [CellEvent::TooMuch { cell: big }, CellEvent::Came { .. }] if *big == cell(0)),
+            "{events:?}"
+        );
+        let next = |c: &mut Cells, at| -> Vec<i128> {
+            asked(&c.tick(LINE, s(at))).into_iter().flat_map(|(.., cells)| cells).collect()
+        };
+        assert_eq!(next(&mut c, 0.1), [2], "at once");
+        // The driver names the cell alone, and its parts.
+        c.want(F, near(), vec![want(2, &[A]), want(0, &[A]), want(20, &[A])], Vec::new(), s(0.2));
+        assert_eq!(next(&mut c, 0.2), [0, 20]);
+        assert!(c.events().is_empty());
+        // Whoever says it of a cell alone hasn't given it: the next one is asked. Red with it named to the driver, who asks the same one at once.
+        let mut c = Cells::default();
+        c.want(F, near(), vec![want(0, &[A, B])], Vec::new(), s(0.0));
+        assert_eq!(asked(&c.tick(LINE, s(0.0))), [(A, 1, F, vec![0])]);
+        assert!(answer(&mut c, A, 1, vec![Says::TooMuch], 0, s(0.1)));
+        assert_eq!(asked(&c.tick(LINE, s(0.1))), [(B, 2, F, vec![0])]);
+        assert!(c.events().is_empty());
+    }
+
+    /// Before a joiner's world has started, agreement names nobody as present, tick after tick. What the joiner asked for to start
+    /// with is still taken. Once it's known who is there, what somebody else was asked for is forgotten. Red with nobody known taken
+    /// for nobody there: every answer was a stale one, and no one ever came into a domain of cells.
+    #[test]
+    fn what_a_joiner_asked_for_is_taken_before_anybody_is_known() {
+        let mut d = crate::Diverge::new(MemberKey([9; 32]), crate::Config::default());
+        d.set_members(&[]);
+        for re in [1, 2] {
+            d.cells().ask_common(LINE, A, (None, &near()), false, s(0.0));
+            assert_eq!(d.cells().tick(LINE, s(0.0)).len(), 1);
+            d.set_members(if re == 1 { &[] } else { &[B] });
+            assert_eq!(answer(d.cells(), A, re, vec![Says::Here(hash(0))], 10, s(0.1)), re == 1);
+            assert_eq!(d.cells().events().len(), usize::from(re == 1));
+        }
     }
 
     /// Whoever hasn't got a cell whole isn't asked for it again for two seconds, and the next one is. Red with the same one asked
@@ -810,14 +1390,25 @@ mod tests {
         c.tick(LINE, s(0.0));
         c.tick(LINE, s(3.5));
         assert_eq!(nobody(&mut c), [true]);
+        let since = |c: &Cells, t: f64| c.may_come(&cell(1), &|m, since| *m == A && since == s(t));
+        assert!(since(&c, 3.5));
         assert_eq!(asked(&c.tick(LINE, s(5.6))), [(A, 2, F, vec![1])]);
         assert!(answer(&mut c, A, 2, vec![Says::NotWhole], 0, s(5.7)));
         c.tick(LINE, s(5.8));
         assert_eq!(nobody(&mut c), [false], "now it is a no");
+        assert_eq!(c.said_not_yet(&A, &cell(1)), None, "silence and a no are no \"not yet\"");
+        assert!(!c.may_come(&cell(1), &|_, _| true));
         c.tick(LINE, s(7.8));
         assert!(answer(&mut c, A, 3, vec![Says::NotYet], 0, s(7.9)));
         c.tick(LINE, s(7.95));
         assert_eq!(nobody(&mut c), [true]);
+        // Asked twice more without a word: they have said nothing since that "not yet".
+        assert_eq!(asked(&c.tick(LINE, s(8.1))), [(A, 4, F, vec![1])]);
+        c.tick(LINE, s(12.0));
+        assert_eq!(asked(&c.tick(LINE, s(14.1))), [(A, 5, F, vec![1])]);
+        c.tick(LINE, s(18.0));
+        assert!(since(&c, 7.9));
+        assert_eq!(c.said_not_yet(&A, &cell(1)), Some(s(7.9)));
         // One says nothing and the other one no. Once the first has left it is a no.
         let mut c = Cells::default();
         c.want(F, near(), vec![want(1, &[A, B])], Vec::new(), s(0.0));
@@ -829,6 +1420,69 @@ mod tests {
         c.want(F, near(), vec![want(1, &[B])], Vec::new(), s(3.8));
         c.tick(LINE, s(3.8));
         assert_eq!(nobody(&mut c), [false]);
+    }
+
+    /// Everybody is asked once before anybody is asked again, so it's known in time that nobody has a cell: also of two who say nothing, for whom
+    /// three seconds are waited each, and of many whose answers take a while together. Whoever says "not yet" is asked again in between. Red with
+    /// whoever is free asked first: the round never ended (@chunks-reviewer).
+    #[test]
+    fn a_round_ends_however_many_there_are() {
+        let ends = |c: &mut Cells| c.events().iter().any(|e| matches!(e, CellEvent::Nobody { .. }));
+        let mut c = Cells::default();
+        c.want(F, near(), vec![want(1, &[A, B])], Vec::new(), s(0.0));
+        let mut asks = Vec::new();
+        let ended = (0..200).map(|i| f64::from(i) * 0.1).find(|t| {
+            asks.extend(asked(&c.tick(LINE, s(*t))).into_iter().map(|a| a.0));
+            ends(&mut c)
+        });
+        assert_eq!(asks, [A, B]);
+        assert!(ended.is_some_and(|t| (6.0..7.5).contains(&t)), "{ended:?}");
+        assert!(c.may_come(&cell(1), &|m, since| *m == A && since < s(4.0)), "since they were given up first");
+
+        let many: Vec<MemberKey> = (1..=20).map(|n| MemberKey([n; 32])).collect();
+        for soon in [false, true] {
+            let mut c = Cells::default();
+            c.want(F, near(), vec![want(1, &many)], Vec::new(), s(0.0));
+            let (mut asks, mut t) = (Vec::new(), 0.0);
+            while !ends(&mut c) {
+                assert!(t < 10.0, "{asks:?}");
+                for (to, re, ..) in asked(&c.tick(LINE, s(t))) {
+                    let says = if soon && to == many[0] { Says::NotYet } else { Says::NotWhole };
+                    assert!(answer(&mut c, to, re, vec![says], 0, s(t + 0.15)));
+                    asks.push(to);
+                }
+                t += 0.151;
+            }
+            let of_first = asks.iter().filter(|k| **k == many[0]).count();
+            assert_eq!(asks.iter().collect::<BTreeSet<_>>().len(), 20);
+            assert!(if soon { of_first > 5 } else { asks.len() == 20 }, "{asks:?}");
+        }
+
+        // Two who will have it in a moment are asked by turns with whoever has it.
+        let (mut c, c3) = (Cells::default(), MemberKey([3; 32]));
+        c.want(F, near(), vec![want(1, &[A, B, c3])], Vec::new(), s(0.0));
+        let mut asks = Vec::new();
+        for i in 0..6 {
+            let t = 0.151 * f64::from(i);
+            for (to, re, ..) in asked(&c.tick(LINE, s(t))) {
+                let says = if to == c3 { Says::Here(hash(1)) } else { Says::NotYet };
+                assert!(answer(&mut c, to, re, vec![says], 10, s(t + 0.15)));
+                asks.push(to);
+            }
+        }
+        assert_eq!(asks, [A, B, A, c3], "by turns, and then it is here");
+
+        // Whoever didn't answer when they were asked for hashes alone hasn't said that they don't have it.
+        let mut c = Cells::default();
+        let ask = CellAsk { cell: cell(1), within: false, have: None };
+        c.ask_hashes(LINE, A, (F, &near()), &[ask], s(0.0));
+        c.tick(LINE, s(0.0));
+        c.tick(LINE, s(3.5));
+        c.want(F, near(), vec![want(1, &[B, A])], Vec::new(), s(3.6));
+        assert_eq!(asked(&c.tick(LINE, s(3.6))), [(B, 2, F, vec![1])]);
+        assert!(answer(&mut c, B, 2, vec![Says::NotWhole], 0, s(3.7)));
+        assert_eq!(asked(&c.tick(LINE, s(3.8))), [(A, 3, F, vec![1])]);
+        assert_eq!(c.events(), []);
     }
 
     /// A request that brings nothing for three seconds is given up, and what comes of it later is thrown away. One that keeps
@@ -850,7 +1504,7 @@ mod tests {
         assert!(matches!(&c.events()[..], [CellEvent::Came { from: B, arrival, .. }] if arrival.len() == 45));
     }
 
-    /// An answer to something else, in the wrong order, without a word for each cell, or from somebody who wasn't asked, brings
+    /// An answer to something else, with a word where none belongs, without a word for each cell, or from somebody who wasn't asked, brings
     /// nothing in.
     #[test]
     fn an_answer_that_doesn_t_fit_is_thrown_away() {
@@ -860,7 +1514,7 @@ mod tests {
             c.want(F, near(), vec![want(1, &[A])], Vec::new(), s(0.0));
             c.tick(LINE, s(0.0));
             let took = c.on_reply(from, (re, F), part, (says, None), &Bytes::from_static(b"cells"), s(0.1));
-            (took, c.events().len())
+            (took, c.events().iter().filter(|e| !matches!(e, CellEvent::Misfit { .. })).count())
         };
         assert_eq!(given(A, 1, Part::ONLY, says()), (true, 1));
         assert_eq!(given(B, 1, Part::ONLY, says()), (false, 0));
@@ -911,17 +1565,28 @@ mod tests {
         let (mut giver, mut asker) = (Cells::default(), Cells::default());
         asker.want(F, near(), vec![want(1, &[A]), want(2, &[A])], vec![ObjectId::from_u128(5)], s(0.0));
         for (_, m) in asker.tick(LINE, s(0.0)) {
-            let Msg::CellsRequest { at, re, only_hashes, old, far, zone, cells, guessed, .. } =
+            let Msg::CellsRequest { at, re, only_hashes, old, far, zone, cells, guessed, most, .. } =
                 Msg::decode(&m.encode().unwrap()).unwrap()
             else {
                 panic!("a request")
             };
-            giver.on_request(B, (re, at.frame, zone.clone()), (cells.clone(), guessed), (only_hashes, old, far));
-            giver.on_request(B, (re, at.frame, zone), (cells, Vec::new()), (only_hashes, old, far));
+            giver.on_request(B, (re, at.frame, zone.clone()), (cells.clone(), guessed), (only_hashes, old, far), most);
+            giver.on_request(B, (re, at.frame, zone), (cells, Vec::new()), (only_hashes, old, far), most);
         }
         let events = giver.events();
         let [
-            CellEvent::Wanted { asker: B, re, at: F, zone, cells, guessed, only_hashes: false, old: false, far: false },
+            CellEvent::Wanted {
+                asker: B,
+                re,
+                at: F,
+                zone,
+                cells,
+                guessed,
+                only_hashes: false,
+                old: false,
+                far: false,
+                most: 262_144,
+            },
         ] = &events[..]
         else {
             panic!("{events:?}")
@@ -954,12 +1619,72 @@ mod tests {
         assert_eq!((arrival, cells[1].1, &p.sig), (&bytes, Says::Same, &signs(&of)));
 
         for re in 100..200 {
-            giver.on_request(B, (re, F, near()), (Vec::new(), Vec::new()), (false, false, false));
+            giver.on_request(B, (re, F, near()), (Vec::new(), Vec::new()), (false, false, false), 0);
         }
-        assert_eq!(giver.events().len(), 16);
+        let re = |e: &CellEvent| if let CellEvent::Wanted { re, .. } = e { *re } else { panic!("{e:?}") };
+        let events = giver.events();
+        let (said, wants): (Vec<_>, Vec<_>) = events.iter().partition(|e| matches!(e, CellEvent::LetGo { .. }));
+        assert!(matches!(said[..], [CellEvent::LetGo { asker: B, .. }]), "once: {said:?}");
+        assert_eq!(wants.into_iter().map(re).collect::<Vec<_>>(), (184..200).collect::<Vec<_>>());
         giver.only_with(&[A]);
-        giver.give(LINE, (B, 100, F), Vec::new(), None, Bytes::new());
+        giver.give(LINE, (B, 199, F), Vec::new(), None, Bytes::new());
         assert!(giver.tick(LINE, s(0.3)).is_empty());
+    }
+
+    /// (@physics-2) Some questions are never answered: the asker had given them up and asked for the same again, and only the newer one is. Whoever has asked so for longer than that still gets answers,
+    /// however many were left, and no more than sixteen of one member ever wait. Red with those counted for good: after the sixteenth nothing of theirs is even heard.
+    #[test]
+    fn whoever_was_not_answered_sixteen_times_is_still_answered() {
+        let mut giver = Cells::default();
+        // How many questions are heard, and after how long one was let go of, if that is said.
+        let heard = |giver: &mut Cells| {
+            let events = giver.events();
+            let waited =
+                |e: &CellEvent| if let CellEvent::LetGo { waited_s, .. } = e { Some(waited_s.round()) } else { None };
+            let wants = events.iter().filter(|e| matches!(e, CellEvent::Wanted { .. })).count();
+            (wants, events.iter().find_map(waited))
+        };
+        for re in 1..=100 {
+            giver.on_request(B, (re, F, near()), (Vec::new(), Vec::new()), (false, false, false), 0);
+            // Of every two one is left, and with the thirty-second question B's first one goes: sixteen are left by then.
+            let waited = (re == 32).then_some(30.0);
+            assert_eq!(heard(&mut giver), (1, waited), "question {re} is heard");
+            // Every other one is left.
+            if re % 2 == 0 {
+                giver.give(LINE, (B, re, F), Vec::new(), None, Bytes::new());
+                let out = giver.tick(LINE, s(f64::from(re)));
+                assert!(matches!(out[..], [(B, Msg::CellsReply { re: of, .. })] if of == re), "{re}: {out:?}");
+                assert!(!giver.is_asked(&B, re));
+            }
+            // Nobody else's go for theirs.
+            giver.on_request(A, (re, F, near()), (Vec::new(), Vec::new()), (false, false, false), 0);
+            assert_eq!(heard(&mut giver).0, 1, "A's {re}");
+            assert!([A, B].iter().all(|k| (1..=re).filter(|n| giver.is_asked(k, *n)).count() <= 16));
+        }
+        assert!(giver.is_asked(&B, 99) && !giver.is_asked(&B, 1) && giver.is_asked(&A, 85) && !giver.is_asked(&A, 84));
+        giver.give(LINE, (B, 1, F), Vec::new(), None, Bytes::new());
+        assert!(giver.tick(LINE, s(200.0)).is_empty(), "nobody waits for that any more");
+    }
+
+    /// (@chunks-reviewer) Somebody waits for the whole domain, which takes long to put together, and asks for the same place again and again meanwhile. Each of those takes the last one's place, so
+    /// they still get the domain. Red with the ones before counted as well.
+    #[test]
+    fn what_is_asked_again_pushes_nothing_out() {
+        let mut giver = Cells::default();
+        let ask = |giver: &mut Cells, re: u32, cell: CellAsk| {
+            giver.on_request(B, (re, F, near()), (vec![cell], Vec::new()), (false, false, false), 0);
+        };
+        ask(&mut giver, 1, CellAsk::ALL);
+        for re in 2..=40 {
+            ask(&mut giver, re, CellAsk { cell: cell(1), within: false, have: None });
+            if re > 2 {
+                giver.is_over(&B, re - 1);
+            }
+        }
+        assert!(giver.events().iter().all(|e| matches!(e, CellEvent::Wanted { .. })));
+        assert!(giver.is_asked(&B, 1) && giver.is_asked(&B, 40) && !giver.is_asked(&B, 39));
+        giver.give(LINE, (B, 1, F), vec![Says::Here(hash(1))], None, Bytes::from_static(b"all of it"));
+        assert!(matches!(giver.tick(LINE, s(1.0))[..], [(B, Msg::CellsReply { re: 1, .. })]));
     }
 
     /// That cells are others now goes in as many messages as it takes, and no more than sixteen of one member wait.
@@ -1018,22 +1743,50 @@ mod tests {
         assert!(is(0, A, true) && is(1, B, false), "{out:?}");
         assert!(answer(&mut c, A, 1, vec![Says::Older(Frame(70))], 0, s(0.1)));
         assert!(answer(&mut c, B, 2, vec![Says::NotWhole], 0, s(0.1)));
-        let old = |from, says| CellEvent::Old {
+        let old = |from, only_age, says| CellEvent::Old {
             from,
+            only_age,
             at: F,
             zone: near(),
             cells: vec![(ask, says)],
             proof: None,
             arrival: Bytes::new(),
         };
-        assert_eq!(c.events(), [old(A, Says::Older(Frame(70))), old(B, Says::NotWhole)]);
+        assert_eq!(c.events(), [old(A, true, Says::Older(Frame(70))), old(B, false, Says::NotWhole)]);
         // Neither has been asked for the cell as it is now.
         c.want(F, near(), vec![want(1, &[B, A])], vec![], s(0.2));
         assert_eq!(asked(&c.tick(LINE, s(0.2))), [(B, 3, F, vec![1])]);
         c.ask_old(LINE, A, (F, &near()), &[ask], true, s(0.3));
         c.tick(LINE, s(0.3));
         c.tick(LINE, s(60.0));
-        assert!(!c.may_come(&cell(1), &|m| *m == A), "nobody thinks that they have it");
+        assert!(!c.may_come(&cell(1), &|m, _| *m == A), "nobody thinks that they have it");
+    }
+
+    /// (Case 44) What somebody had in a place before a return is from an earlier frame than the one that is asked about, and it comes whole all the same, as of that one. A cell as it is now has to be of the
+    /// frame asked for. Red if both have to be.
+    #[test]
+    fn an_older_copy_may_be_of_an_earlier_frame() {
+        let ask = CellAsk { cell: cell(1), within: false, have: None };
+        let of = |i: u32| Part { i, of: 2 };
+        let (earlier, piece) = (Frame(F.0 - 1), Bytes::from(vec![1; ANSWER_PIECE]));
+        for old in [true, false] {
+            let mut c = Cells::default();
+            if old {
+                c.ask_old(LINE, A, (F, &near()), &[ask], false, s(0.0));
+            } else {
+                c.want(F, near(), vec![want(1, &[A])], vec![], s(0.0));
+            }
+            assert_eq!(c.tick(LINE, s(0.0)).len(), 1);
+            assert_eq!(c.on_reply(A, (1, earlier), of(0), (vec![Says::Here(hash(1))], None), &piece, s(0.1)), old);
+            assert!(
+                !c.on_reply(A, (1, Frame(1)), of(1), (vec![], None), &piece, s(0.1)),
+                "both pieces are of one frame"
+            );
+            assert_eq!(c.on_reply(A, (1, earlier), of(1), (vec![], None), &piece, s(0.2)), old);
+            let came = c.events();
+            let is = |e: &CellEvent| matches!(e, CellEvent::Old { at, arrival, .. } if *at == earlier && arrival.len() == 2 * ANSWER_PIECE);
+            assert!(came.iter().all(is) && came.len() == usize::from(old), "{came:?}");
+        }
     }
 
     /// Cells to store are asked for under a tag of their own, of whichever frame the giver has, and what comes of it says nothing of who has

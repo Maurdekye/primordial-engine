@@ -51,6 +51,11 @@ impl Arriving {
         (self.chosen, self.heading) = (place, heading);
     }
 
+    /// Where they chose to come in; `None` for the arrival spot.
+    pub fn chosen(&self) -> Option<Pos> {
+        self.chosen
+    }
+
     /// While `on` no body comes in: the player is still elsewhere, and nobody is to see them stand here.
     pub fn wait(&mut self, on: bool) {
         self.waits = on;

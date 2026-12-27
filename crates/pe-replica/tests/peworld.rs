@@ -5756,6 +5756,9 @@ fn a_change_the_kept_view_missed_is_found_by_looking_round() {
         assert_eq!(wrong(&r.view()), 2);
         assert!((0..round).any(|_| on(&mut r).counters.missed == 1), "gone: {gone}");
         assert_eq!((wrong(&r.view()), r.view().counters.kept_off, r.whole_views()), (1, false, 1));
+        let said = r.view_wrong().expect("it says which").to_string();
+        assert!(said.starts_with(&format!("{:032x}: ", 1_150)), "{said}");
+        assert!(said.contains(if gone { "lacked it" } else { "; radius was " }), "{said}");
         let v = on(&mut r);
         assert_eq!((wrong(&v), v.counters.missed, r.whole_views()), (0, 1, 2), "nobody had to find the other");
         // Found wrong again after that, nothing is kept any more, and what is shown stays right.

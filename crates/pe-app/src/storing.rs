@@ -5,6 +5,9 @@
 //! - **Whoever stores** ([`Rounds`]) asks everybody who is somewhere else every [`EVERY`], and sooner whoever moves on: they may have been
 //!   the last one there. A cell is fetched if the file has it otherwise, from one of those who named it, and written. Only then "it is
 //!   stored" goes to them.
+//! - **Whoever stores and leaves the game** asks everybody once more first ([`Rounds::may_leave`]): the session may end with them.
+//! - **Files of a place that aren't here,** such as pictures, are asked for at once, first of whoever gave the place ([`Rounds::take_files`]). As
+//!   long as one is missing the place doesn't count as stored; once all are here it is written again, and not before.
 //! - **How old a state is, whoever stores says by their own log:** which returns it contains, and whether the place was begun without its
 //!   real state. So nothing is written before all entries up to that state are here. A guess waits only [`LOG`]: somebody's silence may
 //!   hold the log back for long, and a guess that is said to contain too few returns only gives way too early.
@@ -19,8 +22,8 @@ use pe_seams::cubes::EVERYTHING;
 use pe_seams::presence::walking::{Came, ForTheDisk};
 use pe_seams::presence::{Presences, Range};
 use pe_seams::{CellIs, CellKey, Ends, Frame, Hash, HostTime, LineId, MemberKey, Replica};
-use pe_world::WorldSnapshot;
 use pe_world::savelog::{Age, Past, Told};
+use pe_world::{BlobRef, WorldSnapshot};
 
 #[cfg(doc)]
 use crate::home::places::AsTold;
@@ -58,8 +61,10 @@ impl Kept {
                 out.push(e);
                 continue;
             };
-            // Whoever has stated nothing yet says nothing, and is asked again.
-            let newest = replica.parts_held().last().map(|(f, _)| *f).filter(|_| is_admin(&asker));
+            // Whoever has stated nothing yet says nothing, and is asked again. The same while the newest stated frame is too old to be
+            // stated: its part doesn't know any more what was here (`Part::for_looking_back`).
+            let old = |f: &Frame| replica.passed().is_some_and(|p| p.forgot(*f));
+            let newest = replica.parts_held().last().map(|(f, _)| *f).filter(|f| is_admin(&asker) && !old(f));
             let Some((at, part)) = newest.and_then(|f| Some((f, replica.part_at(f)?.1))) else { continue };
             storing.tell(line, asker, (at, part), now);
         }
@@ -83,6 +88,11 @@ impl Kept {
         let Some((_, part)) = newest.and_then(|f| replica.part_at(f)) else { return Some(Vec::new()) };
         let who = s.linked.iter().filter(|m| !s.apart.contains(m) && is_admin(m));
         Some(who.filter_map(|m| storing.unstored(m, &*part)).collect())
+    }
+
+    /// Whether this player waits with leaving, or did.
+    pub fn leaves(&self) -> bool {
+        self.leaves.is_some()
     }
 
     /// Whether this player may leave the game: one of `who` has all that only this player has, or nobody stores it, or it takes too long.
@@ -119,6 +129,9 @@ impl Kept {
 pub const EVERY: Duration = Duration::from_secs(30);
 /// How soon again at the soonest, once they move on or didn't answer.
 const SOON: Duration = Duration::from_secs(5);
+/// How soon somebody is asked again who can't give a cell just yet: while places come in at theirs they may have a state to give for a moment only,
+/// always as long after their last statement. This is no part of the time between two of those, so each try is at another moment.
+const NOT_YET: Duration = Duration::from_millis(1300);
 /// How long an answer with cells is waited for.
 const COMES: Duration = Duration::from_secs(60);
 /// How long a guess waits for the log.
@@ -134,6 +147,15 @@ pub struct Now<'a> {
     /// All entries from before this frame are here.
     pub horizon: Frame,
     pub world: &'a WorldSnapshot,
+    /// Whether others have a cell of this world newer.
+    pub old: &'a dyn Fn(&CellKey) -> bool,
+}
+
+impl Now<'_> {
+    /// Whether the cell is right in this machine's own world, which is saved by itself. One that is here but old is as far as any other.
+    fn is_here(&self, cell: &CellKey) -> bool {
+        is_loaded(self.world, cell) && !(self.old)(cell)
+    }
 }
 
 /// A list of all cells that somebody has.
@@ -203,6 +225,12 @@ struct Waits {
     job: ForTheDisk,
 }
 
+/// What a cell was written without, and when it is asked for again.
+struct Without {
+    files: Vec<(BlobRef, bool)>,
+    again: HostTime,
+}
+
 /// Cells on their way to the disk.
 struct Write {
     from: MemberKey,
@@ -233,6 +261,11 @@ pub struct Rounds {
     waits: Vec<Waits>,
     writes: BTreeMap<u64, Write>,
     last: u64,
+    /// Files to be fetched, by whom to ask first, since [`Rounds::take_files`].
+    files: Vec<(MemberKey, Vec<(BlobRef, bool)>)>,
+    /// Cells that were written without some of their files. Until all of those are here, or somebody has the cell otherwise, it isn't fetched
+    /// again: a file that nobody has would have it written over and over.
+    without: BTreeMap<CellKey, Without>,
     next: Option<HostTime>,
     /// The save that was looked at last for what is here too.
     saved: Option<Frame>,
@@ -240,10 +273,23 @@ pub struct Rounds {
     /// Cells that were named, and those that are in the file since, for [`Rounds::say_known`].
     named: BTreeSet<CellKey>,
     dealt: BTreeSet<CellKey>,
+    /// Cells that others named, since [`Rounds::take_old`].
+    old: BTreeSet<CellKey>,
     /// Somebody's list is complete, though nothing may be in it.
     told: bool,
     said: BTreeSet<String>,
     lines: Vec<String>,
+    leaves: Option<Leaves>,
+}
+
+/// This player, who stores, is about to leave the game.
+#[derive(Clone, Copy, Debug)]
+struct Leaves {
+    since: HostTime,
+    /// Only a state from here on has what was done just before.
+    from: Frame,
+    /// Everybody who is elsewhere was looked for since.
+    looked: bool,
 }
 
 impl Rounds {
@@ -254,6 +300,57 @@ impl Rounds {
     /// Lines for the console, each once in a session.
     pub fn take_lines(&mut self) -> Vec<String> {
         std::mem::take(&mut self.lines)
+    }
+
+    /// Cells that others named and that aren't saved from here, since the last call.
+    pub fn take_old(&mut self) -> BTreeSet<CellKey> {
+        std::mem::take(&mut self.old)
+    }
+
+    /// Files that others' places name and that aren't here, each with whether it is a manifest, by who gave the place, since the last call.
+    pub fn take_files(&mut self) -> Vec<(MemberKey, Vec<(BlobRef, bool)>)> {
+        std::mem::take(&mut self.files)
+    }
+
+    /// Cells whose files have all come by now are written again at once: somebody may be waiting for that to leave. What is still missing is
+    /// asked for now and then, of whoever has the place.
+    fn with_files(&mut self, n: &Now<'_>) {
+        let store = n.world.blob_store();
+        let now = n.step.now;
+        let todo = &mut self.todo;
+        self.without.retain(|c, w| {
+            // One that was named anew meanwhile takes its own way.
+            let Some(t) = todo.get_mut(c).filter(|t| t.stage == Stage::Fetch) else { return false };
+            if w.files.iter().all(|f| crate::blobs::is_here(f, store)) {
+                t.not_before = now;
+                return false;
+            }
+            if now >= w.again {
+                w.again = now.plus(EVERY);
+                self.files.push((t.from[0], w.files.clone()));
+            }
+            true
+        });
+    }
+
+    pub fn leaves(&self) -> bool {
+        self.leaves.is_some()
+    }
+
+    /// Whether this player may leave the game, the world being at `frame`: everybody who is elsewhere has said once more what has changed,
+    /// and it is written, or it takes too long. Without an admin the session ends for the others too, and nobody else has it.
+    pub fn may_leave(&mut self, frame: Frame, now: HostTime) -> bool {
+        let l = *self.leaves.get_or_insert(Leaves { since: now, from: frame, looked: false });
+        if now >= l.since.plus(LEAVES) {
+            return true;
+        }
+        let told = |r: &Round| r.since >= Some(l.from) && r.on.is_none();
+        for r in self.of.values_mut().filter(|r| !told(r)) {
+            // The answer may be of a state from just before.
+            r.next = r.next.min(r.asked.plus(Duration::from_secs(1)));
+        }
+        let through = self.todo.is_empty() && self.waits.is_empty() && self.writes.is_empty();
+        l.looked && through && self.of.values().all(told)
     }
 
     /// One tick: takes in what was `heard` and what came, each with whether it was signed, and asks for what is next.
@@ -289,10 +386,14 @@ impl Rounds {
         file.set_past(returns(&ends, replica.frame(), s.steps_before));
         self.write(n, &ends, file);
         self.only_with(s);
+        self.with_files(n);
         self.look_here(n, d.storing(), file);
         self.compare(now, file);
         self.fetch(s, d);
         self.ask(s, d.storing(), file);
+        if let Some(l) = &mut self.leaves {
+            l.looked = true;
+        }
     }
 
     /// What the file has of others' places by now, for whoever goes there ([`AsTold`]).
@@ -343,11 +444,12 @@ impl Rounds {
             r.all = r.telling.take().or(r.all.take());
         }
         for is in says.cells {
-            if is_here(n.world, &is.cell) {
+            if n.is_here(&is.cell) {
                 r.here.insert(is.cell, (is, says.at));
             } else {
                 r.here.remove(&is.cell);
                 self.named.insert(is.cell);
+                self.old.insert(is.cell);
                 add(&mut self.todo, from, is, says.at, now);
             }
         }
@@ -355,12 +457,14 @@ impl Rounds {
 
     /// What was here too when it was named.
     fn look_here(&mut self, n: &Now<'_>, storing: &mut Storing, file: &FileSide) {
-        let saved = file.saved().filter(|w| self.saved != Some(w.frame()));
-        if let Some(saved) = saved {
+        let saved = file.saved().filter(|(w, _)| self.saved != Some(w.frame()));
+        if let Some((saved, but)) = saved {
             self.saved = Some(saved.frame());
             for (m, r) in &mut self.of {
                 let hashes = saved.hash_of_each(&r.here.keys().copied().collect());
-                let same = |c: &CellKey, is: &CellIs| is_here(&saved, c) && hashes.get(c) == Some(&is.hash);
+                let same = |c: &CellKey, is: &CellIs| {
+                    is_loaded(&saved, c) && !but.contains(c) && hashes.get(c) == Some(&is.hash)
+                };
                 let same: Vec<_> =
                     r.here.extract_if(.., |c, (is, _)| same(c, is)).map(|(c, (is, _))| (c, is.hash)).collect();
                 if !same.is_empty() {
@@ -369,8 +473,9 @@ impl Rounds {
             }
         }
         for (from, r) in &mut self.of {
-            for (_, (is, at)) in r.here.extract_if(.., |c, _| !is_here(n.world, c)) {
+            for (_, (is, at)) in r.here.extract_if(.., |c, _| !n.is_here(c)) {
                 self.named.insert(is.cell);
+                self.old.insert(is.cell);
                 add(&mut self.todo, *from, is, at, n.step.now);
             }
         }
@@ -403,15 +508,17 @@ impl Rounds {
         if let Some(r) = self.of.get_mut(&from) {
             r.comes = None;
         }
-        let (mut whole, mut not) = (Vec::new(), Vec::new());
+        let (mut whole, mut not, mut not_yet) = (Vec::new(), Vec::new(), Vec::new());
         for (ask, says) in &cells {
             match says {
                 Says::Here(_) => whole.push((ask.cell, false)),
                 Says::Guess(_) => whole.push((ask.cell, true)),
+                Says::NotYet => not_yet.push(ask.cell),
                 _ => not.push(ask.cell),
             }
         }
         self.later(not, now.plus(EVERY), false);
+        self.later(not_yet, now.plus(NOT_YET), false);
         if whole.is_empty() {
             return;
         }
@@ -447,7 +554,12 @@ impl Rounds {
                 Told { cell, within: false, age }
             };
             self.last += 1;
-            file.ask_far(FarAsk::Write { id: self.last, told: cells.iter().map(told).collect(), given: w.job });
+            file.ask_far(FarAsk::Write {
+                id: self.last,
+                told: cells.iter().map(told).collect(),
+                given: w.job,
+                asked: n.world.steps(),
+            });
             let cells = cells.into_iter().map(|c| c.0).collect();
             self.writes.insert(self.last, Write { from: w.from, at: w.at, cells });
         }
@@ -487,7 +599,7 @@ impl Rounds {
                     return;
                 };
                 // What is here is saved from here.
-                let left = cells.into_iter().filter(|c| !all.named.contains(c) && !is_here(n.world, c));
+                let left = cells.into_iter().filter(|c| !all.named.contains(c) && !n.is_here(c));
                 let left: BTreeSet<CellKey> = left.collect();
                 for c in &left {
                     let new = Todo {
@@ -534,7 +646,17 @@ impl Rounds {
                 for m in who {
                     self.are_stored(s.line, m, &wrote.stored, storing);
                 }
-                self.later(cells.into_iter().filter(|c| !done.contains(c)), now.plus(EVERY), true);
+                let left: Vec<CellKey> = cells.into_iter().filter(|c| !done.contains(c)).collect();
+                // Of several, nobody knows whose the missing files are: each by itself tells, and the others are stored.
+                let several = left.len() > 1 && !wrote.files.is_empty();
+                self.later(left.iter().copied(), if several { now } else { now.plus(EVERY) }, true);
+                if !wrote.files.is_empty() {
+                    if let [one] = left[..] {
+                        let without = Without { files: wrote.files.clone(), again: now.plus(EVERY) };
+                        self.without.insert(one, without);
+                    }
+                    self.files.push((from, wrote.files));
+                }
             }
         }
     }
@@ -582,7 +704,9 @@ impl Rounds {
             self.later(theirs, s.now, false);
         }
         let mut of: BTreeMap<MemberKey, Vec<(CellKey, bool)>> = BTreeMap::new();
-        for (c, t) in self.todo.iter().filter(|(_, t)| t.stage == Stage::Fetch && s.now >= t.not_before) {
+        let is_due =
+            |c: &CellKey, t: &Todo| t.stage == Stage::Fetch && s.now >= t.not_before && !self.without.contains_key(c);
+        for (c, t) in self.todo.iter().filter(|(c, t)| is_due(c, t)) {
             let all = of.entry(t.from[0]).or_default();
             if all.is_empty() || all.len() < AT_ONCE && !t.alone && !all[0].1 {
                 all.push((*c, t.alone));
@@ -644,9 +768,9 @@ impl Rounds {
     }
 }
 
-/// Whether the cell is in this machine's own world, which is saved by itself.
-fn is_here(w: &WorldSnapshot, cell: &CellKey) -> bool {
-    w.cell_since(cell).is_some()
+/// Whether the cell is in this world, right or not. The largest ones are in everybody's, so nobody is asked for them.
+fn is_loaded(w: &WorldSnapshot, cell: &CellKey) -> bool {
+    w.holds_cell(cell)
 }
 
 fn add(todo: &mut BTreeMap<CellKey, Todo>, from: MemberKey, is: CellIs, at: Frame, now: HostTime) {

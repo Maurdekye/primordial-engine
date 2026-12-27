@@ -13,7 +13,8 @@
 use pe_core::coords::{CellKey, MIN_LEVEL};
 use pe_seams::agree::{Cut, VoidReason};
 use pe_seams::presence::walking::{Came, Left, NotTaken};
-use pe_seams::{ChainRead, LeftBehind, LineId, PathAt, Sealed, Started};
+use pe_seams::statement::{CellIs, Part};
+use pe_seams::{Answer, ChainRead, LeftBehind, LineId, PathAt, PlaceIs, Sealed, Started};
 use pe_world::World;
 use pe_world::here::{CellState, Known};
 
@@ -29,6 +30,7 @@ pub(super) fn empty<W: WorldModel + Clone + 'static>(of: &ReplicaImpl<W>) -> Opt
     let mut r = Box::new(ReplicaImpl::over(of.world.clone(), of.config.clone(), PhysicsWorld::new(with).ok()?));
     r.runner = of.copy_runner()?;
     (r.rerun_start, r.history_seed, r.aside, r.places) = (of.rerun_start, of.history_seed, of.aside, of.places);
+    r.returns = of.returns;
     (r.rerun_install, r.swap_within, r.swap_at_floor) = (of.rerun_install, of.swap_within, of.swap_at_floor);
     (r.rerun_thread, r.hold_thread, r.make_state) = (of.rerun_thread, of.hold_thread, of.make_state);
     r.sig_roots.like(&of.sig_roots);
@@ -100,6 +102,9 @@ impl EntrySource for Too<'_> {
     fn held_on(&self, chain: &ChainId, after: u64, through: u64) -> u64 {
         self.source.held_on(chain, after, through)
     }
+    fn places_back(&self) -> Option<u64> {
+        self.source.places_back()
+    }
     fn path_id(&self, chain: &ChainId, author: &MemberKey, seq: u64) -> PathAt {
         self.source.path_id(chain, author, seq)
     }
@@ -148,6 +153,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let mut r = empty(self).ok_or(NotTaken::Wrong("scripts that can't run twice"))?;
         let only_from = if look { came.at } else { Frame(0) };
         let started = r.start_common(came, of, &Too { source, changed: None, members: None, only_from })?;
+        // Whoever goes over or looks was there all along: nothing is still on its way to them.
+        r.loads = None;
         self.beside = Some(r);
         self.look = look.then_some(Look { from: came.at, on: false });
         Ok(started)
@@ -164,7 +171,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
     #[allow(clippy::boxed_local)]
     fn free_replica(&self, mut b: Box<ReplicaImpl<W>>) {
         let mut kept = std::mem::take(&mut b.derived);
-        kept.extend(std::mem::take(&mut b.given).into_iter().map(|(f, (key, _))| (f, key)));
+        kept.extend(std::mem::take(&mut b.given).into_iter().map(|(f, g)| (f, g.key)));
         let (ring, states) = (std::mem::take(&mut b.ring), std::mem::take(&mut b.rerun_states));
         self.free_beside(Some(Old::Line(ring, b.first.take(), kept, states)));
     }
@@ -203,8 +210,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             ($($f:ident),*) => { $( std::mem::swap(&mut self.$f, &mut old.$f); )* };
         }
         keep!(runner, costs, resims, play, reaper, rerun_wrap, counters, reruns, root_stats, budget);
-        keep!(sig_counts, script_counts, cell_counts, interactions, absent, not_run, own_feet);
+        keep!(sig_counts, script_counts, cell_counts, interactions, absent, not_run, own_feet, others_behind);
         self.faults += old.faults;
+        // It was told what had settled in the other one.
+        (self.had_settled, self.telling.settled) = (None, None);
         self.play.imported();
         self.behind = Some(old);
         true
@@ -225,6 +234,72 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> ReplicaImpl<W> {
         left
     }
 
+    /// [`pe_seams::Places::own_behind`].
+    pub(super) fn answer_behind(
+        &mut self,
+        me: MemberKey,
+        last: Frame,
+        of: &dyn Fn(&CellKey, Frame) -> Left,
+    ) -> Option<Answer> {
+        let b = self.behind.take()?;
+        // As this machine has stated it last: without that everything of its own is named, which costs more and says the same.
+        let stated = self.given_frames().next().and_then(|f| {
+            let part = self.sig_heads.get(&f)?.part.as_deref()?;
+            Some((self.state_of(f)?.0, Some(part)))
+        });
+        let now = stated.or_else(|| Some((self.world.part_world()?, None)));
+        let answer = now.and_then(|now| b.answers(now, me, last, of));
+        // The others' edits since then are judged on it, to do again what they did to what this answer names.
+        self.cells.own_was = answer.as_ref().and_then(|_| Some(Box::new(b.state_of(last)?.0.clone())));
+        self.free_replica(b);
+        answer
+    }
+
+    /// What `me` says as of `last` to whoever has `now`.
+    fn answers(
+        &self,
+        (now, than): (&World, Option<&dyn Part>),
+        me: MemberKey,
+        last: Frame,
+        of: &dyn Fn(&CellKey, Frame) -> Left,
+    ) -> Option<Answer> {
+        let (world, _) = self.state_of(last)?;
+        let part = self.sig_heads.get(&last)?.part.as_ref()?;
+        let is_mine = |c: &CellKey| {
+            // The largest cells have no entry: they are always here.
+            let since = match world.here().known(c) {
+                Some(known) => pe_world::walk::since(&known),
+                None => Some(Frame(0)),
+            };
+            since.is_some_and(|since| matches!(of(c, since), Left::Runs | Left::Stands))
+        };
+        let is = |c: CellIs| (c.cell, if c.sure { PlaceIs::Here(c.hash) } else { PlaceIs::Guess(c.hash) });
+        let places: Vec<(CellKey, PlaceIs)> =
+            part.changed(than).into_iter().filter(|c| is_mine(&c.cell)).map(is).collect();
+
+        let cells: Vec<(CellKey, bool)> = places.iter().map(|(c, _)| (*c, false)).collect();
+        let its: BTreeSet<CellKey> = cells.iter().map(|(c, _)| *c).collect();
+        let lies = world.places();
+        let lies = |x: &ObjectId| lies.cell(*x).or_else(|| world.went_from(*x));
+        let left = |x: &ObjectId| lies(x).is_some_and(|c| !its.contains(&c));
+        let mut also: BTreeSet<ObjectId> = now.things_in(&cells).into_iter().filter(left).collect();
+        if places.is_empty() && also.is_empty() {
+            return Some(Answer { from: me, at: last, since: None, places, also: Vec::new(), bytes: Vec::new() });
+        }
+        let mut named = world.things_in(&cells);
+        named.extend(world.gone_in(&cells));
+        named.extend(also.iter().copied());
+        let a = self.things_then(last, named)?;
+        // A pile goes in whole or is built anew from its rows. So all of it is named, but for what lies where somebody else has been.
+        let moves = |x: &ObjectId| a.image.holds(*x) && !a.image.has_static(*x);
+        let beside = |x: &ObjectId| left(x) && lies(x).is_some_and(|c| is_mine(&c));
+        also.extend(a.ids.iter().copied().filter(|x| moves(x) && beside(x)));
+        let known = Known { state: CellState::Whole { since: last }, within: false };
+        let cells = its.iter().map(|c| (*c, known)).collect();
+        let bytes = Arrival { cells, ..a }.to_bytes()?;
+        Some(Answer { from: me, at: last, since: None, places, also: also.into_iter().collect(), bytes })
+    }
+
     fn had(&self, last: Frame, now: Frame, of: &dyn Fn(&CellKey, bool, Frame) -> Left) -> Option<LeftBehind> {
         let (world, _) = self.state_of(last)?;
         // A machine that had all of the world had no map, and lets all the same go but what was its player's.
@@ -235,7 +310,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> ReplicaImpl<W> {
         let world = &world;
         let mut sorts =
             Sorts { world, of, last, runs: BTreeMap::new(), stands: BTreeMap::new(), kept: BTreeMap::new() };
-        world.here().entries().for_each(|(c, known)| sorts.look(c, known));
+        world.known_cells(true).into_iter().for_each(|(c, known)| sorts.look(c, known));
         let place = |cells: Vec<(CellKey, Known)>, at: Frame| -> Option<Option<Sealed>> {
             let named: Vec<_> = cells.iter().map(|&(c, k)| (c, k.within)).collect();
             let named = world.things_in(&named).into_iter().chain(world.gone_in(&named));

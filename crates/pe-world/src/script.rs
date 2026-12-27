@@ -808,6 +808,12 @@ pub struct LogicReport {
     pub launched: Vec<crate::acts::Launch>,
     /// Player bodies placed (8.2), in order.
     pub placed: Vec<ObjectId>,
+    /// What the stage left as a guess, in a part of a world (3.5a): in id order.
+    pub open: Vec<ObjectId>,
+    /// Those of them that are one only for things that are old or a guess, with these.
+    pub open_by: BTreeMap<ObjectId, crate::leans::Since>,
+    /// Which of these asked for what that isn't here, or is here only as it was.
+    pub wants: BTreeSet<(ObjectId, ObjectId)>,
     /// What each script of the stage touched and read, for re-solve step 4's reach: in the order the scripts ran,
     /// one per script that is bound to some object (faulted and skipped ones included).
     pub scripts: Vec<ScriptTouch>,
@@ -931,6 +937,9 @@ pub struct Loss {
     pub field: Option<String>,
     pub zeroed: bool,
 }
+
+/// Whose rows a re-key moves: these objects', or everybody's.
+pub(crate) type Of<'a> = Option<&'a BTreeSet<ObjectId>>;
 
 /// One row a re-key moves, live or held in a tombstone.
 pub(crate) struct Move {
@@ -1213,7 +1222,9 @@ impl World {
         new: &[ComponentDesc],
         declared: &[crate::per_player::Declared],
         committer: MemberKey,
+        of: Of<'_>,
     ) -> (RekeyReport, Vec<Move>) {
+        let is_meant = |x: &ObjectId| of.is_none_or(|of| of.contains(x));
         let mut report = RekeyReport::default();
         let mut moves = Vec::new();
         let mut objects = BTreeSet::new();
@@ -1234,7 +1245,7 @@ impl World {
         for &o in old {
             let Some(od) = reg.get(o) else { continue };
             // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
-            for (obj, row) in self.store.rows(o) {
+            for (obj, row) in self.store.rows(o).filter(|(x, _)| is_meant(x)) {
                 let (to, lost) = map(od, row);
                 if !lost.is_empty() && !self.committer_may_edit(committer, obj) {
                     blocked.insert(obj);
@@ -1248,7 +1259,7 @@ impl World {
         // Tombstones hold rows too (@chunks-reviewer's code M1): left on the old ids, an `Undelete` would bring back
         // rows no system binds and no later commit re-keys. A loss there is judged by the protection the object had.
         // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
-        for (obj, stone) in self.tombstones.with(old) {
+        for (obj, stone) in self.tombstones.with(old).filter(|(x, _)| is_meant(x)) {
             for (c, row, _) in &stone.rows {
                 let Some(od) = old.contains(c).then(|| reg.get(*c)).flatten() else { continue };
                 let (to, lost) = map(od, row);
@@ -1264,7 +1275,7 @@ impl World {
         report.objects = objects.into_iter().collect();
         report.blocked = blocked.into_iter().collect();
         report.losses = losses.into_iter().collect();
-        report.per_player = self.rekey_per_player(old, new, declared).1;
+        report.per_player = self.rekey_per_player(old, new, declared, of).1;
         report.pins = self.rekey_pins(old, new).1;
         (report, moves)
     }
@@ -1322,8 +1333,10 @@ impl World {
         old: &[ComponentId],
         new: &[ComponentDesc],
         declared: &[crate::per_player::Declared],
+        of: Of<'_>,
     ) -> (PerPlayerRekey, Vec<PerPlayerDrop>) {
         use crate::per_player::{FeedKey, Mode, ModeKey, Tables};
+        let is_meant = |x: &ObjectId| of.is_none_or(|of| of.contains(x));
         let reg = self.store.registry();
         // `None`: not an old component, untouched. `Some(Err)`: dropped, with its component's and field's names.
         let remap = |c: ComponentId, field: u16| -> Option<Result<(ComponentId, u16), (String, String)>> {
@@ -1362,7 +1375,8 @@ impl World {
         for d in declared {
             tables.modes.insert(ModeKey { component: d.component, field: d.field, object: None }, d.row);
         }
-        let objects = self.per_player.objects_with(old);
+        let mut objects = self.per_player.objects_with(old);
+        objects.retain(is_meant);
         // Every old row goes before a new one comes: the two versions can share a component's id.
         let modes = objects.iter().flat_map(|&o| self.per_player.modes.of(o));
         let modes: Vec<_> = modes.filter(|(k, _)| remap(k.component, k.field).is_some()).collect();
@@ -1395,7 +1409,7 @@ impl World {
         }
         let mut stones = Vec::new();
         // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
-        for (obj, stone) in self.tombstones.with(old).filter(|(_, t)| !t.modes.is_empty()) {
+        for (obj, stone) in self.tombstones.with(old).filter(|(x, t)| is_meant(x) && !t.modes.is_empty()) {
             let mut modes: Vec<_> =
                 stone.modes.iter().filter_map(|(k, r)| object_key(k, &mut drops).map(|k| (k, *r))).collect();
             modes.sort_by_key(|(k, _)| *k);
@@ -1445,7 +1459,8 @@ impl World {
     /// Puts the components of `new` in the place of those of `old` they take over from ([`heir`]) in every [`Active`]'s list of
     /// what is off (3.2c), a tombstone's too; one that has no successor drops out. Returns the live objects it changed. Call it
     /// before the rows move: a tombstone is found by them.
-    pub(crate) fn relist_off(&mut self, old: &[ComponentId], new: &[ComponentDesc]) -> Vec<ObjectId> {
+    pub(crate) fn relist_off(&mut self, old: &[ComponentId], new: &[ComponentDesc], of: Of<'_>) -> Vec<ObjectId> {
+        let is_meant = |x: &ObjectId| of.is_none_or(|of| of.contains(x));
         let reg = Arc::clone(self.store.registry());
         let next = |c: ComponentId| match reg.get(c).filter(|_| old.contains(&c)) {
             Some(od) => heir(od, new).map(|d| d.id()),
@@ -1456,12 +1471,15 @@ impl World {
             changes.then(|| a.listing(a.listed().filter_map(next)).expect("no more than there were"))
         };
         // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
-        let live: Vec<_> = self.store.iter::<Active>().filter_map(|(o, a)| Some((o, relisted(a)?))).collect();
+        let live: Vec<_> = {
+            let all = self.store.iter::<Active>().filter(|(o, _)| is_meant(o));
+            all.filter_map(|(o, a)| Some((o, relisted(a)?))).collect()
+        };
         for &(o, a) in &live {
             self.store.insert(o, a).expect("a row of its component");
         }
         // In a part: fewer than there are, until scripts go by cell (world-model.md 3.5a, "Known limits").
-        let gone: Vec<ObjectId> = self.tombstones.with(old).map(|t| t.0).collect();
+        let gone: Vec<ObjectId> = self.tombstones.with(old).map(|t| t.0).filter(is_meant).collect();
         for o in gone {
             let had = self.tombstone(o).map(|t| t.active()).and_then(|a| relisted(&a));
             let Some(a) = had else { continue };
@@ -1502,6 +1520,61 @@ impl World {
         Ok(())
     }
 
+    /// `ids`, in order, were just put in as somebody else has them, or as they were a while ago ([`World::put_in`]). What they hold under a version of a script, or of a shader, that was replaced here since
+    /// moves to the one there is, as it moved for all else when that one started ([`World::end_frame`]): no step makes that start again for them, and on the old version they would be dead for good.
+    ///
+    /// Nothing is touched if none of them has such a row, and nearly always none has. Nor is what they hold under a version that still waits for its votes: that is for its start. What somebody else
+    /// protects and what would lose data stays as it is, and its script rests. It costs the scripts' types here, and what moves.
+    pub(crate) fn follow_versions(&mut self, ids: &[ObjectId]) {
+        let mut replaced: BTreeMap<AssetId, Vec<ComponentId>> = BTreeMap::new();
+        for (&c, a) in self.script_ids.iter() {
+            // In a part: what came is here.
+            let has_rows = self.store.count(c) > 0 || self.tombstones.with(&[c]).next().is_some();
+            if !has_rows || self.data_of(a).is_none_or(|(_, types)| types.contains(&c)) {
+                continue;
+            }
+            let waits = self.pending_of(a).filter(|p| p.void.is_none()).is_some_and(|p| p.components.contains(&c));
+            if !waits {
+                replaced.entry(*a).or_default().push(c);
+            }
+        }
+        for (a, old) in replaced {
+            let has_live = |x: &ObjectId| old.iter().any(|c| self.store.get_raw(*c, *x).is_some());
+            let mut of: BTreeSet<ObjectId> = ids.iter().copied().filter(has_live).collect();
+            // In a part: as above.
+            of.extend(self.tombstones.with(&old).map(|t| t.0).filter(|x| ids.binary_search(x).is_ok()));
+            let version = self.module_of(&a).map(|m| m.version).or_else(|| self.idle_of(&a).map(|i| i.version));
+            let (Some((_, types)), Some(by), Some(version)) = (self.data_of(&a), self.author_of(&a), version) else {
+                continue;
+            };
+            let reg = self.store.registry();
+            let new: Vec<ComponentDesc> = types.iter().filter_map(|c| reg.get(*c).cloned()).collect();
+            if of.is_empty() || new.len() < types.len() {
+                continue;
+            }
+            let modes = self.per_player.declared_of(&types);
+            let (report, _) = self.rekey_plan(&old, &new, &modes, by.key, Some(&of));
+            let owner = |x: ObjectId| self.protected_by(x).or_else(|| self.stone_protected_by(x));
+            for x in report.blocked.into_iter().filter(|x| owner(*x).is_some_and(|o| o != by.key)) {
+                of.remove(&x);
+            }
+            let (_, moves) = self.rekey_plan(&old, &new, &modes, by.key, Some(&of));
+            let mut w = self.clone();
+            for x in w.relist_off(&old, &new, Some(&of)) {
+                w.touch(x, version);
+            }
+            let moved = w.apply_rekey(moves, version.entry, version.op);
+            debug_assert!(moved.is_ok(), "a planned re-key applies: {moved:?}");
+            if moved.is_err() {
+                continue;
+            }
+            let (per_player, _) = self.rekey_per_player(&old, &new, &modes, Some(&of));
+            w.apply_per_player_rekey(per_player);
+            w.settle_apart(&self.store);
+            *self = w;
+        }
+    }
+
     /// The per-row edit checks for a row a script writes to an engine component (7.9), with no author: the
     /// component must be marked writable, a hand carries no script's writes, a held object's pose is the holder's,
     /// and the row must be valid as an edit's would be. pe-replica passes the returned closure to the runner, which
@@ -1518,6 +1591,7 @@ impl World {
                 hands.extend(self.store.children(b));
             }
         }
+        let sizes = self.sizes_for_scripts();
         move |c, obj, bytes| {
             let e = ENGINE_COMPONENTS.iter().find(|e| e.id == c).ok_or("not an engine component a script names")?;
             if !e.scripts_may_write {
@@ -1528,6 +1602,11 @@ impl World {
             }
             if c == ComponentId::TRANSFORM && held.contains(&obj) {
                 return Err("held".into());
+            }
+            if c == ComponentId::TRANSFORM
+                && let Some(limit) = sizes.as_ref().and_then(|s| s.scaled_past(obj, bytes))
+            {
+                return Err(format!("with this scale it would reach farther than the {limit} m this domain takes"));
             }
             if c == ids::LIGHT {
                 let l: Light = bytemuck::try_pod_read_unaligned(bytes).map_err(|_| "Light size")?;
@@ -1563,6 +1642,8 @@ impl World {
             tombstones: Arc::clone(&self.tombstones),
             guests: Arc::clone(&self.guests),
             guest_limits: self.guest_limits(),
+            cells: crate::shapes::StageCells::of(self),
+            part: crate::stage_part::StagePart::of(self),
             counts: self.in_parts().then(|| {
                 let counts = crate::guests::StageCounts {
                     places: self.places(),
@@ -1589,6 +1670,29 @@ impl World {
         // a wiring slip, loud in debug builds (@chunks-reviewer's code Low 2).
         debug_assert!(self.stage_start.is_some(), "after_logic without logic_stage");
         let start = self.stage_start.take().unwrap_or_else(|| self.store.clone());
+        if !report.open.is_empty() {
+            // In the cells they lay in as the stage started, and what it made where that is now.
+            let now = std::mem::replace(&mut self.store, start.clone());
+            let places = self.places();
+            let new: BTreeSet<ObjectId> = report.open.iter().copied().collect();
+            let lean = self.scripts_lean(&new, &report.open_by, frame);
+            // What is here only as it was isn't missing: nobody is to look for it, or sign that there is none. Its newest state is wanted (@pushout-eng), of where it
+            // was before: the stage may have deleted or moved it.
+            let (old, missing): (BTreeSet<_>, BTreeSet<_>) =
+                report.wants.iter().copied().partition(|(_, id)| self.is_old_thing(*id));
+            self.want_newest_of(old.into_iter().map(|(_, id)| id), frame);
+            self.store = now;
+            let was = (Arc::clone(&self.open), self.leaning_by());
+            self.mark_open_in(new, frame, &places);
+            lean.into_iter().for_each(|(x, on)| self.lean((&was.0, &was.1), [x].into(), &on));
+            self.follow_open();
+            self.want_newest_in(report.open_by.values().flat_map(|s| s.places.iter().copied()), frame);
+            self.want(&missing, frame, &places);
+            // What went as a guess is one still: the others may have it (@pushout-eng). Only what this very stage made nobody else can have.
+            let gone = |x: &ObjectId| !self.store.exists(*x) && !start.exists(*x);
+            let gone: Vec<ObjectId> = report.open.iter().copied().filter(gone).collect();
+            self.forget_open(&gone);
+        }
         let mut fp = Footprint::default();
         let expires =
             Frame(frame.0.saturating_add(self.rate.frames(std::time::Duration::from_secs(TOMBSTONE_SECONDS))));

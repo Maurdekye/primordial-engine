@@ -102,7 +102,9 @@ impl World {
         // Its published values stay (logic.md 7.4, Q-A2): gathers count only members, so they stop counting it, but
         // `Latest` may still read it. They go with their object, or when the field stops being decoupled.
         let others = self.members.keys().copied().filter(|m| *m != member && *m != MemberKey::LOGIC).collect();
-        w.present.leave(member, w.frame(), w.rate.hz(), others);
+        let came = self.came(&member);
+        w.present.leave(member, came, w.frame(), w.rate.hz(), others);
+        w.present.taken_out_by(member, w.frame(), entry);
         w.members_changed_from(Arc::clone(&self.members));
         w.set_member(member, 0);
         w.settle_apart(&self.store);
@@ -194,6 +196,10 @@ impl World {
         if self.claims.iter().any(|(o, c)| ends(o, &c.hand)) {
             Arc::make_mut(&mut self.claims).retain(|o, c| !ends(o, &c.hand));
         }
+        // That they are gone is no guess, whatever was one about them: everybody takes them out by the same entry, or for the same newest arrival. Nobody could ever say how something is that is
+        // nowhere, so their marks would stay for good, and with them those of the places they were in, and nothing would settle any more (case 45, @engine-architect, @chunks-reviewer). What they
+        // touched or held keeps its own.
+        self.are_certain(hands.iter().chain(&gone_with).copied());
         report.hands.extend(hands);
         report.bodies.extend(gone_with);
     }

@@ -6,6 +6,8 @@
 //!   (`ReplicaImpl::built_again`).
 //! - **The rest is shared** with the last view ([`ViewObjects`]), whoever still holds it, and never written.
 
+use std::fmt::Debug;
+
 use pe_seams::{ObjectId, ViewFlags, ViewObject, ViewObjects};
 
 use crate::world::{Place, ViewChanged, ViewMark, WorldModel};
@@ -18,10 +20,14 @@ pub(crate) struct KeptView {
     pub restless: Vec<ObjectId>,
     /// The publications that built every object.
     pub wholes: u64,
+    /// How many objects the last publication built.
+    pub built: usize,
     /// How far the rolling check has gone round ([`KeptView::round`]).
     looked: usize,
     /// How often that check found objects wrong; several in one publication are once.
     pub misses: u32,
+    /// What it found the last time, for the message ([`wrong`]).
+    pub wrong: Option<String>,
 }
 
 /// How many objects of the view, and how many of the world's, each publication builds again only to compare them.
@@ -92,16 +98,71 @@ fn at(was: &ViewObject, (pos, rotation, scale): Place) -> ViewObject {
     }
 }
 
-/// `was` with all that a move alone changes as `now` has it. The radius goes by the scale, so it is `now`'s too if that
-/// differs.
-pub(crate) fn follow(was: &ViewObject, now: &ViewObject) -> ViewObject {
-    ViewObject {
+/// `was` with all that a move alone changes as `now` has it. Both radii, of what is solid and of what is drawn, go by the
+/// scale, so they are `now`'s too if that differs.
+fn follow(was: &ViewObject, now: &ViewObject) -> ViewObject {
+    let mut out = ViewObject {
         linear_velocity: now.linear_velocity,
         angular_velocity: now.angular_velocity,
         flags: now.flags,
         radius: if was.scale == now.scale { was.radius } else { now.radius },
         ..at(was, (now.pos, now.rotation, now.scale))
+    };
+    if was.scale != now.scale
+        && let (Some(was), Some(now)) = (&mut out.drawn, &now.drawn)
+    {
+        was.radius = now.radius;
     }
+    out
+}
+
+/// What the last view had wrong about `id`, for the message; `None` if nothing. `was` is its entry there and `now` the one
+/// built anew. If it `moved`, a new place, speed or scale is no fault.
+pub(crate) fn wrong(id: ObjectId, was: Option<&ViewObject>, now: Option<&ViewObject>, moved: bool) -> Option<String> {
+    let what = match (was, now) {
+        // One that came or went was named as changed.
+        (None, _) | (_, None) if moved => return None,
+        (None, None) => return None,
+        (None, Some(_)) => "the view lacked it".to_string(),
+        (Some(_), None) => "the view still had it".to_string(),
+        (Some(was), Some(now)) => {
+            let followed = moved.then(|| follow(was, now));
+            let kept = followed.as_ref().unwrap_or(was);
+            // By their print: a NaN isn't equal to itself.
+            if kept == now || format!("{kept:?}") == format!("{now:?}") {
+                return None;
+            }
+            format!("scale {:?} before, {:?} now; {}", was.scale, now.scale, differences(kept, now))
+        }
+    };
+    Some(format!("{:032x}: {what}", id.to_u128()))
+}
+
+/// Each field of `kept` that `now` has otherwise, and both values, cut short.
+fn differences(kept: &ViewObject, now: &ViewObject) -> String {
+    let mut out = Vec::new();
+    let mut look = |name: &str, kept: &dyn Debug, now: &dyn Debug| {
+        let [kept, now] = [kept, now].map(|v| format!("{v:?}"));
+        if kept != now {
+            let short = |v: &str| v.chars().take(120).collect::<String>();
+            out.push(format!("{name} was {}, is {}", short(&kept), short(&now)));
+        }
+    };
+    macro_rules! fields {
+        ($($field:ident),*) => { $(look(stringify!($field), &kept.$field, &now.$field);)* };
+    }
+    fields!(class, pos, rotation, scale, linear_velocity, angular_velocity, shape, light, sound, face, file, radius);
+    fields!(hand_of, body_of, held_by, grip, fingers, flags, version);
+    match (&kept.drawn, &now.drawn) {
+        (Some(kept), Some(now)) => {
+            look("drawn.mesh", &kept.mesh, &now.mesh);
+            look("drawn.radius", &kept.radius, &now.radius);
+            look("drawn.shadows", &kept.shadows, &now.shadows);
+            look("drawn.material", &kept.material, &now.material);
+        }
+        (kept, now) => look("drawn", kept, now),
+    }
+    out.join("; ")
 }
 
 /// `last` with `ids`' objects as `fresh` has them: replaced, put in or, those `fresh` lacks, left out. `ids` and `fresh`

@@ -58,6 +58,9 @@ impl Acted {
     }
 
     /// The cells in which each entry acts, without one that names none, or whose numbers say nothing.
+    ///
+    /// Also after time has ended because of its author: what they did after the last frame that they have part in counts, and goes to
+    /// whoever has its places. Taken as naming none, it would be shared with everybody for whoever has it, and with nobody for all others.
     pub(super) fn acts_in(&self) -> BTreeMap<EntryRef, Vec<CellKey>> {
         // In the order of each chain, which isn't that of the frame: an entry's numbers go by where its author stood just before.
         let mut entries: Vec<&Entry> = self.entries.iter().collect();
@@ -65,7 +68,7 @@ impl Acted {
         let mut stands: BTreeMap<ChainId, &Centres> = BTreeMap::new();
         let mut out = BTreeMap::new();
         for e in entries {
-            let at = stands.get(&e.chain).copied().or_else(|| self.before.range(&e.author)?.centres());
+            let at = stands.get(&e.chain).copied().or_else(|| self.before.signed(&e.author));
             let cells: Option<Vec<CellKey>> = e.places.iter().map(|n| at?.numbered(*n)).collect();
             if let Some(cells) = cells.filter(|c| !c.is_empty()) {
                 out.insert(e.id, cells);
@@ -172,5 +175,38 @@ mod tests {
             shared(0, &[&near, &goes, &by_there])[1],
             "at 300 m only one of them is"
         );
+    }
+
+    /// (505, 500 part 4) Time has ended because of player 0, and what they did after that is still here. Player 1 stands beside them and has all of it, and player 2 far away only what
+    /// names no place. Those two share the same all the same, or nothing would settle for them any more. Red with an end that takes the places from what its player did.
+    #[test]
+    fn two_share_the_same_of_somebody_whose_time_has_ended() {
+        let keys = TestKeys::new(5, 3);
+        let who = [0, 1, 2].map(|i| keys.key(i));
+        let mut before = Presences::default();
+        before.set_reach(Reach::Cells(2), [], Frame(0));
+        for (m, x) in who.iter().zip([0.0, 100.0, 1.0e6]) {
+            before.sign(*m, stand(x), false, Frame(1), 60).expect("the first");
+        }
+        let mut by = EntryBuilder::new(&keys, 0);
+        let mut entry = |cells: &[f64]| {
+            let mut e = by.next_unsigned(Class::Input, Frame(5), Bytes::from(vec![9]));
+            let number = |x: &f64| stand(0.0).number(&stand(*x).at(ORDINARY).expect("a level there is")).expect("near");
+            e.places = cells.iter().map(|x| Before { place: number(x), last: 0 }).collect();
+            by.sign(e)
+        };
+        let [near, none] = [entry(&[40.0]), entry(&[])];
+        let shared = |before: &Presences, me: usize, with: usize, of: &[&SignedEntry]| {
+            let mut a = Acted::new(before.clone(), 0);
+            of.iter().for_each(|e| a.take(e, 0));
+            a.shared(&who[me]).get(&who[with]).copied()
+        };
+        let running = before.clone();
+        before.end(who[0]);
+        for b in [&running, &before] {
+            let (beside, far) = (shared(b, 1, 2, &[&near, &none]), shared(b, 2, 1, &[&none]));
+            assert!(far.is_some() && beside == far, "{beside:?} and {far:?}");
+            assert_eq!(shared(b, 1, 2, &[&near]), None, "it is nobody's far away");
+        }
     }
 }
