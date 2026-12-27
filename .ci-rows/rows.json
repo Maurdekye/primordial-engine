@@ -1,0 +1,21 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "a37d355420c6ce2bd658482c829451d1fa6321b1",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::a_crate_thrown_into_a_far_tower_while_apart_fells_it_for_both"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
