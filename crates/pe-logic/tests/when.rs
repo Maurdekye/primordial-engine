@@ -5,12 +5,15 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use pe_core::{Frame, Hash, LineId, ObjectId};
+use pe_core::{Frame, Hash, LineId, MemberKey, ObjectId, Offset, Pos};
 use pe_logic::manifest;
 use pe_logic::run::{self, EngineComponent, Loaded, Logic, RunSettings, StageCtx, StageReport};
 use pe_logic::runtime::{self, Fault, Script, Settings};
 use pe_sdk::layout::Stage;
 use pe_sim::{ComponentDesc, ComponentId, SimStore, Transform};
+use pe_world::components::Access;
+use pe_world::still::Standing;
+use pe_world::{BlobStore, GENESIS, World, perm};
 
 const TAG: ComponentId = ComponentId(ComponentId::FIRST_USER + 1);
 const NAMES: [&str; 11] =
@@ -75,6 +78,8 @@ struct Machine {
     held: Vec<ObjectId>,
     /// Whether the stages report what each script touched and read.
     touches: bool,
+    /// Where nobody is.
+    stands: Option<Arc<Standing>>,
 }
 
 impl Machine {
@@ -89,14 +94,22 @@ impl Machine {
         }
         let store = SimStore::new(Arc::new(registry), 5);
         let logic = running(&store, wasm(), settings);
-        Machine { store, logic, settings, next: 1, held: Vec::new(), touches: true }
+        Machine { store, logic, settings, next: 1, held: Vec::new(), touches: true, stands: None }
     }
 
     /// The same world on a machine that has run nothing yet.
     fn joiner(&self) -> Machine {
         let logic = running(&self.store, wasm(), self.settings);
         let (store, held) = (self.store.clone(), self.held.clone());
-        Machine { store, logic, settings: self.settings, next: self.next, held, touches: self.touches }
+        Machine {
+            store,
+            logic,
+            settings: self.settings,
+            next: self.next,
+            held,
+            touches: self.touches,
+            stands: self.stands.clone(),
+        }
     }
 
     fn object(&mut self, rows: &[(&str, &[u32])]) -> ObjectId {
@@ -137,7 +150,7 @@ impl Machine {
         let any: run::Validate = Arc::new(|_, _, _| Ok(()));
         [Stage::PrePhysics, Stage::PostPhysics].map(|stage| {
             let mut ctx = StageCtx::new(LineId::origin(), 60, stage, &none);
-            ctx.touches = self.touches;
+            (ctx.touches, ctx.stands) = (self.touches, self.stands.clone());
             (ctx.guard, ctx.validate) = (Some(Arc::clone(&guard)), Some(Arc::clone(&any)));
             self.logic.run_stage(&mut self.store, &mut ctx)
         })
@@ -221,6 +234,107 @@ fn objects_at_rest_cost_a_waiting_system_nothing() {
             gone_over
         });
         assert_eq!(few, many, "objects gone over in each step, until all are at rest again");
+    });
+}
+
+/// The first of `n` objects lies nowhere, the others where nobody is, or, if `somebody`, where everybody is.
+fn world_of(n: u128, somebody: bool) -> World {
+    let me = MemberKey([1; 32]);
+    let mut w = World::new(1, BlobStore::default());
+    // A member who hasn't signed yet where they are counts as being everywhere.
+    if somebody {
+        w.set_member(me, perm::EDITOR | perm::ADMIN);
+    }
+    let settings = ObjectId::from_u128(1 << 60);
+    w.create(settings, None, me, GENESIS).unwrap();
+    w.set_access(settings, Access::default()).unwrap();
+    if !somebody {
+        w.set_sim_range(1).unwrap();
+    }
+    for i in 1..=n {
+        let id = ObjectId::from_u128(i);
+        w.create(id, None, me, GENESIS).unwrap();
+        if i > 1 {
+            let at = Pos::ORIGIN.checked_add(Offset([5.0 + 3.0 * i as f64, 5.0, 5.0])).unwrap();
+            w.insert(id, Transform::at(at)).unwrap();
+        }
+    }
+    w
+}
+
+/// (@chunks-reviewer) After loading, a runner has never seen any of the things that wait. Those that lie where nobody is cost nothing from the third step on, however many there are, and a change that comes
+/// to one of them costs that one. Once somebody comes it starts, once, and nothing else does. Red with what stands asked about in every step: then it never is at rest.
+#[test]
+fn what_waits_where_nobody_is_costs_nothing() {
+    big_stack(|| {
+        let [few, many] = [5, 700].map(|others| {
+            let mut m = Machine::new(RunSettings::default());
+            m.touches = false;
+            let all: Vec<ObjectId> = (0..=others).map(|_| m.bell()).collect();
+            let [alone, together] = [false, true].map(|somebody| world_of(others + 1, somebody));
+            let mut f = 0;
+            // Each step asks anew who is where, as a game does.
+            let mut step = |m: &mut Machine, w: &World| {
+                f += 1;
+                assert!(f < 100, "never at rest");
+                m.stands = Some(Arc::new(w.standing(Vec::new())));
+                m.reports(f).iter().map(|r| r.join_steps).sum::<u64>()
+            };
+            assert!(m.stands.is_none() && step(&mut m, &alone) > others as u64, "all are new to it");
+            assert!(m.stands.as_ref().is_some_and(|s| s.stands(all[3]) && !s.stands(all[0])));
+            step(&mut m, &alone);
+            let mut gone_over = vec![step(&mut m, &alone)];
+            for bell in [all[0], all[3]] {
+                m.set("Bell", bell, &[4, 1]);
+                gone_over.extend((0..5).map(|_| step(&mut m, &alone)));
+                assert_eq!(gone_over.last(), Some(&0));
+            }
+            assert_eq!([0, 3].map(|n| m.row("Rung", all[n])), [vec![1, 4], vec![0, 0]]);
+            step(&mut m, &together);
+            step(&mut m, &together);
+            let rung: Vec<u32> = all.iter().map(|o| m.row("Rung", *o)[0]).collect();
+            assert_eq!((rung[0], rung[3], rung.iter().sum::<u32>()), (1, 1, 2));
+            gone_over
+        });
+        assert_eq!(few, many, "objects gone over in each step");
+    });
+}
+
+/// (@chunks-reviewer) Something that a waiting system never saw lies where nobody is, and in the step in which it is looked at first the budget is used up before that system's turn. It gets its first mark
+/// as soon as there is one again, as on a machine that only starts then. Red with it forgotten once it was looked at: it had none here until somebody came.
+#[test]
+fn a_first_mark_where_nobody_is_isn_t_lost_when_the_budget_runs_out() {
+    big_stack(|| {
+        const STEP: u64 = 8_000_000;
+        let settings = RunSettings { fuel_per_step: STEP, ..Default::default() };
+        let load = |spins: u32| {
+            let mut m = Machine::new(settings);
+            let o = m.object(&[("Load", &[0, spins])]);
+            m.reports(1);
+            m.set("Load", o, &[1, spins]);
+            (m, o)
+        };
+        let fuel = |spins: u32| load(spins).0.stages(2).iter().map(|r| r.fuel).sum::<u64>();
+        // Eight systems, each with nearly the most that one run may use.
+        let per_spin = (fuel(2_000) - fuel(1_000)) as f64 / 8_000.0;
+        let (mut m, heavy) = load(((STEP / 4) as f64 * 0.9 / per_spin) as u32);
+        let new = m.object(&[("Pair", &[1, 1]), ("Seen", &[0])]);
+        let w = world_of(2, false);
+        m.stands = Some(Arc::new(w.standing(Vec::new())));
+        assert!(m.stands.as_ref().is_some_and(|s| s.stands(new) && !s.stands(heavy)));
+        let r = m.stages(2);
+        assert!(r.iter().flat_map(|r| r.failures()).any(|f| matches!(f.fault, Fault::StepFuel { .. })), "budget left");
+        let marks = |m: &Machine| m.store.get_raw(id("pe.marks"), new).map(<[u8]>::to_vec);
+        assert_eq!(marks(&m), None, "it tests nothing");
+        m.set("Load", heavy, &[1, 0]);
+        let mut j = m.joiner();
+        for f in 3..=4 {
+            m.stages(f);
+            j.stages(f);
+        }
+        assert!(marks(&m).is_some() && marks(&m) == marks(&j), "{:?} {:?}", marks(&m), marks(&j));
+        assert_eq!(m.row("Seen", new), [0], "nobody is there");
+        assert_eq!(m.hash(), j.hash());
     });
 }
 

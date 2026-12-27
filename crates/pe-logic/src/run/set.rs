@@ -43,12 +43,12 @@ impl Sets {
         self.size
     }
 
-    /// Whether a call of a script with `tag`, on `by`, may set it on `object`: a [`pe_sdk::layout::set`] status.
-    pub(super) fn status(&self, store: &SimStore, tag: ComponentId, by: ObjectId, object: ObjectId) -> i32 {
+    /// Whether a call of a script with `tag`, for `by`, may set it on `object`: a [`pe_sdk::layout::set`] status.
+    pub(super) fn status(&self, store: &SimStore, tag: ComponentId, by: Giver, object: ObjectId) -> i32 {
         match () {
             _ if !store.exists(object) => status::GONE,
             _ if store.get_raw(tag, object).is_none() => status::NOT_MARKED,
-            _ if !Giver::of(store, by, None).may_change(store, object) => status::NOT_YOURS,
+            _ if !by.may_change(store, object) => status::NOT_YOURS,
             _ if store.get_raw(self.id, object).is_none() => status::MISSING,
             _ => status::OK,
         }
@@ -77,7 +77,7 @@ impl Sets {
         if dst.len() != self.size {
             return Err(Fault::Other("set: the row has another size".into()));
         }
-        let status = self.status(store, tag, by, object);
+        let status = self.status(store, tag, Giver::of(store, by, None), object);
         if status == status::OK {
             dst.copy_from_slice(&self.shown(store, per_player, object));
         }
@@ -113,6 +113,10 @@ pub(super) struct Set {
 }
 
 impl Set {
+    pub(super) fn object(&self) -> ObjectId {
+        self.object
+    }
+
     /// The object's row with its fields set; `None` if that changes nothing or the row is gone by now, which an earlier
     /// command can have done.
     fn into(&self, store: &SimStore) -> Option<Vec<u8>> {
@@ -127,7 +131,7 @@ impl Apply<'_> {
     /// Sets the fields, checked as a bound row's write is ([`check_row`]): a held object keeps its place, which is reported,
     /// and a row the world refuses faults the call.
     pub(super) fn set(&mut self, store: &mut SimStore, ctx: &StageCtx<'_>, s: &Set) -> Result<(), Fault> {
-        self.purse.command(1, 0)?;
+        self.cost += work::command(1);
         let Some(new) = s.into(store) else { return Ok(()) };
         let (c, object) = (s.component, s.object);
         if c == ComponentId::TRANSFORM && ctx.guard.as_ref().is_some_and(|g| g(object)) {
@@ -143,9 +147,8 @@ impl Apply<'_> {
             let no = || bad("no world check (StageCtx::validate) for an engine row".into());
             ctx.validate.as_ref().ok_or_else(no)?(c, object, &new).map_err(bad)?;
         }
-        let row = vec![(c, object, new)];
-        self.purse.rows(&row)?;
-        store.insert_raw(c, object, &row[0].2).map_err(|e| Fault::Other(format!("set: {e}")))?;
+        self.cost += work::row(new.len());
+        store.insert_raw(c, object, &new).map_err(|e| Fault::Other(format!("set: {e}")))?;
         self.report.written.push((c, object));
         Ok(())
     }

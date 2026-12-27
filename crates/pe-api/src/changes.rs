@@ -329,6 +329,8 @@ pub struct ChangeLog {
     pub(crate) followed: crate::follow::Followed,
     /// When the objects that callers read or follow were last here.
     pub(crate) seen: Arc<crate::seen::Seen>,
+    /// What callers read or follow whose newest state only others have, for pe-app.
+    pub looked: crate::looked::Looked,
 }
 
 /// A stream epoch unlikely to repeat across runs, so an old cursor is refused, never misread.
@@ -384,6 +386,7 @@ impl ChangeLog {
             feed: Stream::new(epoch(), r),
             followed: Default::default(),
             seen: Default::default(),
+            looked: Default::default(),
             inner: Mutex::new(Inner {
                 fates: HashMap::new(),
                 pool: HashMap::new(),

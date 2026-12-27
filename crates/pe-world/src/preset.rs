@@ -230,11 +230,17 @@ pub struct HomeAccess {
     pub by_name: Vec<MemberKey>,
     /// How far things are there ([`crate::components::SimRange::cells`]); 0 for all of the home.
     pub range: u32,
+    /// How large things may be there ([`crate::components::SimRange::largest`]); 0 for any size.
+    pub largest: u32,
+    /// A world with the home's preset that is nobody's home, as the built-ins are: it takes only the range from here, and who may join
+    /// it is as in any other world.
+    pub only_range: bool,
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
 /// set after the members are admitted so a Private home's owner is on its list, and what of `home` was left out
-/// ([`home::Home::left`]). Other presets take only the range from `access`.
+/// ([`home::Home::left`]). Other presets take only the range from `access`,
+/// and so does a home's that is nobody's ([`HomeAccess::only_range`]).
 pub fn m1_session_home(
     s: &Session,
     blobs: BlobStore,
@@ -270,13 +276,13 @@ pub fn m1_session_home(
         let feet = feet(i);
         w.admit(s.line, m, perms, Frame(0), feet).map_err(SessionError::World)?;
     }
-    if let (Preset::Home, Some(a)) = (s.preset, access) {
+    if let (Preset::Home, Some(a)) = (s.preset, access.filter(|a| !a.only_range)) {
         w.set_home_access(a).map_err(|e| SessionError::Home(home::HomeError::Refused(format!("its access: {e:?}"))))?;
         if a.hold_scripts {
             w.hold_scripts().map_err(SessionError::World)?;
         }
     } else if let Some(a) = access.filter(|a| a.range > 0) {
-        w.set_sim_range(a.range).map_err(SessionError::World)?;
+        w.set_sim_range_and_largest(a.range, a.largest).map_err(SessionError::World)?;
     }
     Ok((w, left))
 }
@@ -706,7 +712,7 @@ fn slots(w: &World) -> impl Fn(usize) -> Pos + use<> {
 
 /// How far above or below where a slot's hands start a hand may be and still take it, m. Who is a floor higher or flies over
 /// it doesn't; and a machine that has the place around the slot knows every hand that counts.
-const SLOT_HEIGHT: f64 = 3.0;
+pub(crate) const SLOT_HEIGHT: f64 = 3.0;
 
 /// Whether a hand at `hand` takes the slot whose feet are `feet`: it is horizontally (x, z) closer than half the
 /// spacing to the midpoint of where that slot's two hands start, and within [`SLOT_HEIGHT`] of them. A hand takes at most one
@@ -747,7 +753,8 @@ impl World {
     }
 
     /// [`Self::join_spawn`], if this machine has what it takes to say so (3.5a): what marks the place, and every slot up to the
-    /// free one with what is around it, none of it a guess. In a whole world always.
+    /// free one with what is around it, none of it a guess. In a whole world always. Where players have bodies, their hands lie in the
+    /// bodies' cells, so the small ones don't count ([`Self::least_for_arrivals`]).
     pub fn arrival_spot(&self) -> Option<Pos> {
         let at = self.join_spawn();
         let open = self.open();
@@ -759,13 +766,14 @@ impl World {
         }
         let guessed: Vec<Pos> =
             self.hands_at().into_iter().filter(|(id, _)| open.things.contains_key(id)).map(|(_, h)| h).collect();
+        let least = self.least_for_arrivals();
         let known = |feet: Pos| {
             let r = SLOT_SPACING / 2.0;
             let corner = |s: f64| {
                 feet.checked_add(Offset([s * r, HAND_OFFSETS[0][1] + s * SLOT_HEIGHT, HAND_OFFSETS[0][2] + s * r]))
             };
             matches!((corner(-1.0), corner(1.0)), (Ok(lo), Ok(hi))
-                if self.here().around(lo, hi).is_here() && !self.open_around(&lo, &hi))
+                if self.here().around_from(lo, hi, least).is_here() && !self.open_around(&lo, &hi, least))
                 && !guessed.iter().any(|&h| takes(h, feet))
         };
         let feet = slots(self);

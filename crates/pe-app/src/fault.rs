@@ -107,6 +107,9 @@ pub struct Fault {
     announce: std::sync::Mutex<Option<String>>,
     /// Whether the console has said that frame `at` had no ball to change.
     no_ball: AtomicBool,
+    /// A test's: it also fires at this frame, until [`Fault::pass`].
+    passing: Option<Frame>,
+    passed: AtomicBool,
 }
 
 impl Fault {
@@ -115,6 +118,26 @@ impl Fault {
         let fault = Fault::make(false);
         let _ = fault.at.set(at);
         Arc::new(fault)
+    }
+
+    /// The same, and one at `passing` that is over once [`Fault::pass`] is called, as on a machine that goes wrong for a moment. It has to last
+    /// until no action that comes a little late has that frame stepped again, or that would put it right.
+    #[cfg(test)]
+    pub fn with_passing(at: Option<Frame>, passing: Frame) -> Arc<Fault> {
+        let fault = Fault { passing: Some(passing), ..Fault::make(false) };
+        at.into_iter().for_each(|at| _ = fault.at.set(at));
+        Arc::new(fault)
+    }
+
+    /// The one that passes is over.
+    #[cfg(test)]
+    pub fn pass(&self) {
+        self.passed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether it changes the ball at the end of `frame`.
+    fn is_at(&self, frame: Frame) -> bool {
+        self.at() == Some(frame) || self.passing == Some(frame) && !self.passed.load(Ordering::Relaxed)
     }
 
     /// A fault the console's typed `fault` fires at the next frame (`--arm-fault`).
@@ -131,6 +154,8 @@ impl Fault {
             steps: AtomicU64::new(0),
             announce: std::sync::Mutex::new(None),
             no_ball: AtomicBool::new(false),
+            passing: None,
+            passed: AtomicBool::new(false),
         }
     }
 
@@ -279,12 +304,31 @@ pub struct FaultWorld {
     slow: Option<Arc<crate::slowframe::SlowFrame>>,
     /// A test seam, never set in the app ([`FaultWorld::with_stray_write`]).
     stray: Option<(Frame, ObjectId)>,
+    /// The same ([`FaultWorld::with_guess_of`]).
+    guess: Option<(Frame, MemberKey)>,
+    /// What a test does with the world at the end of each frame, each time it is stepped.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity, reason = "it is only written here")]
+    at_end: Option<Arc<dyn Fn(Frame, &mut World) + Send + Sync>>,
+    /// The edits that name this are refused here alone, as if their author stood too far away.
+    #[cfg(test)]
+    refuses: Option<ObjectId>,
 }
 
 impl FaultWorld {
     /// `inner` with `fault`, and this process's armed slowdown, if any ([`crate::slowframe::armed`]).
     pub fn new(inner: PeWorld, fault: Option<Arc<Fault>>) -> FaultWorld {
-        FaultWorld { inner, fault, slow: crate::slowframe::armed(), stray: None }
+        FaultWorld {
+            inner,
+            fault,
+            slow: crate::slowframe::armed(),
+            stray: None,
+            guess: None,
+            #[cfg(test)]
+            at_end: None,
+            #[cfg(test)]
+            refuses: None,
+        }
     }
 
     /// The same with `slow` in place of the process's slowdown: a test slows one replica.
@@ -312,6 +356,27 @@ impl FaultWorld {
         self.stray = Some((at, body));
         self
     }
+
+    /// Test seam, never used in the app: at the end of frame `at`, each time it is stepped, the body of `who` and all on it are a guess here, as if it had touched something that isn't known here.
+    #[doc(hidden)]
+    pub fn with_guess_of(mut self, at: Frame, who: MemberKey) -> FaultWorld {
+        self.guess = Some((at, who));
+        self
+    }
+
+    /// Test seam: `does` at the end of each frame, each time it is stepped.
+    #[cfg(test)]
+    pub(crate) fn with_at_end(mut self, does: impl Fn(Frame, &mut World) + Send + Sync + 'static) -> FaultWorld {
+        self.at_end = Some(Arc::new(does));
+        self
+    }
+
+    /// Test seam: the edits that name `x` are refused here, as where it lies too far from their author.
+    #[cfg(test)]
+    pub(crate) fn that_refuses(mut self, x: Option<ObjectId>) -> FaultWorld {
+        self.refuses = x;
+        self
+    }
 }
 
 impl WorldModel for FaultWorld {
@@ -327,6 +392,13 @@ impl WorldModel for FaultWorld {
         <PeWorld as WorldModel>::is_pose(entry)
     }
     fn apply(&mut self, frame: Frame, entry: &SignedEntry) -> (Outcome, Effects) {
+        #[cfg(test)]
+        if let Some(object) = self.refuses.filter(|x| pe_world::here::named_by(entry).contains(x))
+            && entry.entry.class == pe_seams::Class::Edit
+        {
+            let reason = pe_seams::Reason::TooFar { object };
+            return (Outcome::Refused { op: None, reason }, Effects::default());
+        }
         self.inner.apply(frame, entry)
     }
     fn asks_physics(&self, frame: Frame, entry: &SignedEntry) -> Option<pe_world::arrive::ArrivalAsk> {
@@ -337,8 +409,19 @@ impl WorldModel for FaultWorld {
     }
     fn end_frame(&mut self, frame: Frame) -> Vec<Activation> {
         let acts = self.inner.end_frame(frame);
-        if let Some(fault) = self.fault.as_ref().filter(|f| f.at() == Some(frame)) {
+        if let Some(fault) = self.fault.as_ref().filter(|f| f.is_at(frame)) {
             fault.inject(&mut self.inner);
+        }
+        if let Some((_, who)) = self.guess.filter(|(at, _)| *at == frame)
+            && let Some(w) = self.inner.part_world_mut()
+            && let Some(body) = w.body_of(who)
+        {
+            w.mark_open(w.with_all_below([body]), frame.next());
+            w.follow_open();
+        }
+        #[cfg(test)]
+        if let Some((does, w)) = self.at_end.clone().zip(self.inner.part_world_mut()) {
+            does(frame, w);
         }
         // Every frame stepped, live or re-simulated, pays the slowdown: wall time only (crate::slowframe).
         if let Some(slow) = &self.slow {
@@ -360,6 +443,12 @@ impl WorldModel for FaultWorld {
     }
     fn report_touches(&mut self, on: bool) {
         self.inner.report_touches(on)
+    }
+    fn set_elsewhere(&mut self, said: Option<std::sync::Arc<pe_replica::logic::Elsewhere>>) {
+        self.inner.set_elsewhere(said)
+    }
+    fn scripts_miss_nothing(&mut self) {
+        self.inner.scripts_miss_nothing();
     }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
@@ -434,6 +523,9 @@ impl WorldModel for FaultWorld {
 
     fn in_parts(&self) -> bool {
         self.inner.in_parts()
+    }
+    fn put_answer(&mut self, a: &pe_world::sought::Answer) {
+        self.inner.put_answer(a)
     }
     fn end_presence(&mut self, who: MemberKey) {
         self.inner.end_presence(who)
@@ -544,6 +636,9 @@ impl WorldModel for FaultWorld {
     }
     fn note_rows(&mut self, of: Option<RowsOf>) {
         self.inner.note_rows(of)
+    }
+    fn pushed_out(&self) -> u64 {
+        self.inner.pushed_out()
     }
     fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {
         self.inner.brought_back()

@@ -285,12 +285,22 @@ pub struct WorldRecordState {
     pub end_events: i32,
 }
 
+/// How long what a [`world_record`] says after the settings is: the step, the split, two rates, the end-event index and the compound count.
+const RECORD_STATE: usize = 8 + 16 + 4 * 4;
+
+/// `record`, a [`world_record`], as of another step and with this end-event index. `None` if it is too short to be one.
+pub fn world_record_as_of(record: &[u8], step: u64, end_events: i32) -> Option<Vec<u8>> {
+    let (at, events) = (record.len().checked_sub(RECORD_STATE)?, record.len() - 8);
+    let mut out = record.to_vec();
+    out[at..at + 8].copy_from_slice(&step.to_le_bytes());
+    out[events..events + 4].copy_from_slice(&end_events.to_le_bytes());
+    Some(out)
+}
+
 /// Reads a [`world_record`] from another machine. `None` unless it is one whose settings are `own`'s, a record of this
 /// world.
 pub fn read_world_record(record: &[u8], own: &[u8]) -> Option<WorldRecordState> {
-    // After the settings: the step, the split, two rates, the end-event index and the compound count.
-    const STATE: usize = 8 + 16 + 4 * 4;
-    let at = own.len().checked_sub(STATE)?;
+    let at = own.len().checked_sub(RECORD_STATE)?;
     let compounds = |r: &[u8]| r[r.len() - 4..].to_vec();
     if record.len() != own.len()
         || record[..at] != own[..at]

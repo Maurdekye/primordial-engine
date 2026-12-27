@@ -11,8 +11,7 @@
 //! - **The table** ([`Called`]) keeps the step for each, for places that stood still or weren't here then: they lose what was called
 //!   since as their time goes on ([`World::call_late`]). The oldest rows go first, past [`ROWS`].
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeSet;
 
 use pe_core::coords::CellKey;
 use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
@@ -20,11 +19,12 @@ use pe_seams::presence::{read_cell, write_cell};
 use pe_seams::{Class, Entry, Reason};
 
 use crate::apply::Footprint;
+use crate::dated::Dated;
 use crate::freed::Falls;
 use crate::world::{World, perm};
 
 /// The step ([`World::steps`]) at which each was called back last.
-pub type Called = BTreeMap<ObjectId, u64>;
+pub type Called = Dated<()>;
 
 /// The most that one entry names, and the most rows there are.
 pub const MOST: usize = 4096;
@@ -73,15 +73,15 @@ fn decode_ids(b: &mut &[u8]) -> Option<Vec<ObjectId>> {
 
 /// The table's entries (6.6): the id `u128`, and the step `u64`.
 pub(crate) fn entries(t: &Called) -> Vec<(Vec<u8>, Vec<u8>)> {
-    t.iter().map(|(x, step)| (x.to_u128().to_le_bytes().to_vec(), step.to_le_bytes().to_vec())).collect()
+    t.iter().map(|(x, (step, ()))| (x.to_u128().to_le_bytes().to_vec(), step.to_le_bytes().to_vec())).collect()
 }
 
 /// The table from its entries; `None` for any [`entries`] wouldn't write.
 pub(crate) fn from_entries(entries: &[(&[u8], &[u8])]) -> Option<Called> {
-    let mut out = Called::new();
+    let mut out = Called::default();
     for (k, v) in entries {
         let id = ObjectId::from_u128(u128::from_le_bytes((*k).try_into().ok()?));
-        if id.is_none() || out.insert(id, u64::from_le_bytes((*v).try_into().ok()?)).is_some() {
+        if id.is_none() || out.insert(id, (u64::from_le_bytes((*v).try_into().ok()?), ())).is_some() {
             return None;
         }
     }
@@ -90,12 +90,17 @@ pub(crate) fn from_entries(entries: &[(&[u8], &[u8])]) -> Option<Called> {
 
 /// If `e` is an [`crate::Input::Calls`], the cells to which the entry right before it in its chain brings what it calls.
 pub fn brings_to(e: &Entry) -> Vec<CellKey> {
+    of(e).map(|c| c.cells).unwrap_or_default()
+}
+
+/// The [`Calls`] that `e` is, if it is one.
+pub fn of(e: &Entry) -> Option<Calls> {
     if e.class != Class::Input || e.payload.first() != Some(&crate::input::TAG_CALLS) {
-        return Vec::new();
+        return None;
     }
     match crate::Input::decode(&e.payload) {
-        Some(crate::Input::Calls(c)) => c.cells,
-        _ => Vec::new(),
+        Some(crate::Input::Calls(c)) => Some(c),
+        _ => None,
     }
 }
 
@@ -117,15 +122,8 @@ impl World {
             return Err(Reason::NoPermission);
         }
         let step = self.steps_before.saturating_add(frame.0);
-        let t = Arc::make_mut(&mut self.called);
-        t.extend(c.ids.iter().map(|x| (*x, step)));
-        if let Some(over) = t.len().checked_sub(ROWS).filter(|n| *n > 0) {
-            let mut oldest: Vec<(u64, ObjectId)> = t.iter().map(|(x, s)| (*s, *x)).collect();
-            oldest.sort_unstable();
-            oldest[..over].iter().for_each(|(_, x)| {
-                t.remove(x);
-            });
-        }
+        self.called.extend(c.ids.iter().map(|x| (*x, (step, ()))));
+        self.called.keep_newest(ROWS);
         c.ids.iter().for_each(|x| self.store.note_new(*x));
         let brought = |x: &ObjectId| self.store.node(*x).version_entry == c.by.0.0;
         let elsewhere: Vec<ObjectId> = c.ids.iter().copied().filter(|x| !brought(x)).collect();
@@ -143,7 +141,7 @@ impl World {
     pub fn call_late(&mut self, ids: &[ObjectId], stood: u64) -> Footprint {
         let mut fp = Footprint::default();
         if !self.called.is_empty() {
-            let since = |x: &ObjectId| self.called.get(x).is_some_and(|step| *step > stood);
+            let since = |x: &ObjectId| self.called.get(x).is_some_and(|(step, ())| step > stood);
             let since: Vec<ObjectId> = ids.iter().copied().filter(since).collect();
             let before = self.clone();
             self.take_called(since.into_iter(), &mut fp);
@@ -196,7 +194,7 @@ mod tests {
         let most: Vec<u128> = (1..=MOST as u128 + 1).collect();
         assert!(read(&of(&most[..MOST])).is_some() && read(&of(&most)).is_none());
 
-        let t: Called = [(oid(3), 5), (oid(7), 1 << 40)].into();
+        let t: Called = [(oid(3), (5, ())), (oid(7), (1 << 40, ()))].into();
         let rows = entries(&t);
         let rows: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
         assert_eq!(from_entries(&rows), Some(t));

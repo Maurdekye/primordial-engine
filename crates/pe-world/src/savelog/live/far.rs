@@ -7,6 +7,12 @@
 //! - **What is missing without a mark isn't gone:** the file keeps it, and notes that it wasn't there ([`super::Unsure::absent`]). From then on
 //!   another cell may have it.
 //! - **A guess proves neither.**
+//! - **A file that isn't here yet** is named without its bytes. They go in with the next save after they came, whoever gave the place may be gone
+//!   by then ([`Next::lacks`]).
+//! - **What stays takes along what comes with it, and nothing else:** a box in a group is written though the group lies where this machine's
+//!   player is.
+//! - **What lies in no cell,** such as a template, is in every part, and on every machine. It keeps nothing from being stored, and isn't written from
+//!   here: one that the domain has deleted since would be back. Only what a thing here links to, such as a new material, goes along.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -18,14 +24,15 @@ use pe_seams::ImportError;
 use super::super::by_place::{ByPlace, Stand};
 use super::super::contents::stand_in;
 use super::super::table::TableError;
-use super::super::{Age, Note, Of, State, Stood, Until, Wide};
+use super::super::{Age, Entry, Note, Of, State, Stood, Until, Wide};
 use super::{Next, Tracker, not_content};
 use crate::World;
-use crate::content::{ContentError, is_real, root_of};
+use crate::content::{ContentError, blobs_of, is_real, root_of};
 use crate::here::{CellState, Found, Here, Known};
 use crate::piles::{Rows, Since};
 use crate::places::Places;
 use crate::together::owner;
+use crate::world::DEPTH_LIMIT_MAX;
 
 /// A cell somebody has, alone or for all in it, and how old their state of it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,7 +62,8 @@ pub struct Far {
     pub(in crate::savelog) stands: BTreeMap<u64, Stand>,
     /// What the file has otherwise now than this tracker knows it.
     pub(in crate::savelog) changed: BTreeSet<ObjectId>,
-    /// What lies in another cell by the file, of which nothing newer is known: it stays there for now.
+    /// What was seen in the cells that are written, and lies in another one by the file, of which nothing newer is known, or by this machine's own
+    /// world: it stays there for now.
     pub kept_out: BTreeSet<ObjectId>,
 }
 
@@ -93,11 +101,25 @@ impl Tracker {
         };
         let asks: Vec<(CellKey, bool)> = told.iter().map(|t| (t.cell, t.within)).collect();
         let part = f.near_in(&asks, &|_| true)?;
+        // What was said of a cell since the last save counts already.
+        let age = |c: &CellKey| {
+            let mut age = part.age(c);
+            let holds = |n: &&Note| n.cell == *c || n.within && Stood::lies_in(c, &n.cell);
+            if let Some(Until::Step(step)) = self.notes.iter().rev().find(holds).map(|n| n.until) {
+                age.step = step;
+            }
+            age
+        };
+        // One written without a file, or a script, that has come since goes in once more as it is.
+        let counts = |t: &Told, c: &CellKey| match t.age.order(&age(c)) {
+            Some(Ordering::Greater) => true,
+            Some(Ordering::Equal) => self.without.contains(c),
+            _ => false,
+        };
         let is_newer = |t: &&Told| {
             let inner = part.state.stood.notes().map(|n| n.cell).filter(|c| t.holds(c));
             // What is here is saved from here.
-            !then.world.here().has(&t.cell)
-                && inner.chain([t.cell]).all(|c| t.age.order(&part.age(&c)) == Some(Ordering::Greater))
+            !then.world.here().has(&t.cell) && inner.chain([t.cell]).all(|c| counts(t, &c))
         };
         let newer: Vec<&Told> = told.iter().filter(is_newer).collect();
         if newer.is_empty() {
@@ -127,19 +149,20 @@ impl Tracker {
         };
         let mut kept_out = BTreeSet::new();
         let mut held: BTreeSet<ObjectId> = BTreeSet::new();
-        for &x in &content {
+        for &x in content.iter().filter(|x| places.cell(**x).is_some()) {
             // Where time runs for this machine's own player, its own world says what is there.
             let mut stays = then.store.exists(x);
             if let (Some(n), Some(t)) = (numbers.get(&x), places.cell(x).and_then(|c| of(&c))) {
                 stays |= !may_leave(*n, t.age.step)?;
             }
             if stays {
-                kept_out.insert(x);
-                held.insert(root_of(theirs, x));
+                held.insert(given.unit_of(x));
             }
         }
-        let mut ids: BTreeSet<ObjectId> =
-            content.iter().copied().filter(|x| !held.contains(&root_of(theirs, *x))).collect();
+        let (held, mut ids): (BTreeSet<ObjectId>, BTreeSet<ObjectId>) =
+            content.iter().copied().partition(|x| held.contains(&given.unit_of(*x)));
+        // What is only there for the place of others is another cell's to say.
+        kept_out.extend(held.iter().copied().filter(|x| places.cell(*x).is_some_and(|c| of(&c).is_some())));
         let mut goes = BTreeSet::new();
         for x in marks {
             let Some(n) = numbers.get(&x) else { continue };
@@ -151,6 +174,20 @@ impl Tracker {
             }
         }
         ids.extend(&goes);
+        // What the file has below one of them went with it, though nothing says so any more ([`crate::stones::Trace`]): else it would lie there as a thing by itself (@chunks-reviewer).
+        let is_gone = |x: &ObjectId| goes.contains(x);
+        let hung = |e: &Entry| {
+            let mut up = e.parent;
+            let above = std::iter::from_fn(|| {
+                let p = part.state.objects.get(&up?).or_else(|| known.objects.get(&up?))?;
+                up = p.parent;
+                Some(p.id)
+            });
+            above.take(DEPTH_LIMIT_MAX as usize + 1).any(|x| is_gone(&x))
+        };
+        let stays = |x: &ObjectId| then.store.exists(*x) || content.contains(x) || goes.contains(x);
+        let below = part.state.objects.values().filter(|e| !goes.is_empty() && !stays(&e.id) && hung(e));
+        let below: Vec<ObjectId> = below.map(|e| e.id).filter(|x| is_real(*x)).collect();
         let mut w = given.part(ids).map_err(NotFar::Refused)?;
         let mut here = Here::only_from(MAX_LEVEL + 1);
         for t in &newer {
@@ -170,12 +207,13 @@ impl Tracker {
         let gone = |x: &ObjectId| matches!(w.find(*x), Found::Gone { .. });
         saver.numbers.retain(|x, _| !gone(x) || goes.contains(x));
         saver.look(&snap);
+        saver.proven.extend(below);
         let mut next = saver.next(&snap, false).map_err(NotFar::Content)?;
         if !next.change.scripts.is_empty() || !next.change.scripts_gone.is_empty() {
             return Err(NotFar::Scripts);
         }
         let places = Places::new(&w);
-        let mine = |x: ObjectId| places.cell(x).is_some_and(|c| of(&c).is_some());
+        let mine = |x: ObjectId| !held.contains(&x) && places.cell(x).is_some_and(|c| of(&c).is_some());
         let rows: Vec<Rows> = piles.iter().filter(|p| p.members.iter().all(|x| mine(*x))).cloned().collect();
         let piled: HashSet<ObjectId> = rows.iter().flat_map(|p| p.members.iter().copied()).collect();
         let gone = w.store().objects().filter(|x| mine(*x) && !piled.contains(x)).collect();
@@ -183,7 +221,30 @@ impl Tracker {
 
         // What only came along is another cell's to say, unless something here couldn't be without it.
         let had = |n: &u64| saver.held.contains_key(n);
-        next.ids.retain(|(n, x, _)| !had(n) || mine(*x));
+        let new: BTreeMap<ObjectId, &[ObjectId]> =
+            next.ids.iter().filter(|(n, ..)| !had(n)).map(|(_, x, to)| (*x, &to[..])).collect();
+        let is_placed = |x: &ObjectId| places.cell(*x).is_some();
+        let mut goes_along: BTreeSet<ObjectId> = new.keys().copied().filter(is_placed).collect();
+        let written = next.ids.iter().filter(|(_, x, _)| mine(*x) || goes_along.contains(x));
+        let up = |x: ObjectId| w.store().parent(x);
+        let mut look: Vec<ObjectId> = written.flat_map(|(_, x, to)| to.iter().copied().chain(up(*x))).collect();
+        while let Some(x) = look.pop() {
+            if let Some(to) = new.get(&x)
+                && goes_along.insert(x)
+            {
+                look.extend(to.iter().copied().chain(up(x)));
+            }
+        }
+        next.ids.retain(|(_, x, _)| mine(*x) || goes_along.contains(x));
+        // A file that is missing for something else keeps nothing here from being stored.
+        let mut named: HashSet<[u8; 32]> = HashSet::new();
+        for x in w.store().objects().filter(|x| mine(*x) || goes_along.contains(x)) {
+            for d in w.store().registry().iter() {
+                let Some(row) = w.store().get_raw(d.id(), x) else { continue };
+                named.extend(blobs_of(d, row, |r| snap.blobs.get(r)).iter().map(|(r, _)| r.hash));
+            }
+        }
+        next.missing.retain(|hash, _| named.contains(hash));
         let left: BTreeSet<u64> = next.ids.iter().map(|i| i.0).collect();
         next.change.put.retain(|n, _| left.contains(n));
         let (stands, there) = {
@@ -209,9 +270,10 @@ impl Tracker {
 
         // How old it is, and what of it is a guess.
         let asked = |c: &CellKey| newer.iter().any(|t| t.cell == *c);
+        let is_whole = kept_out.is_empty() && next.missing.is_empty() && next.skipped == 0;
         let hashes: BTreeMap<CellKey, _> = given.cells_that_hold(&|_| true, &asked).into_iter().collect();
         for t in &newer {
-            let hash = hashes.get(&t.cell).copied().filter(|_| kept_out.is_empty()).unwrap_or_default();
+            let hash = hashes.get(&t.cell).copied().filter(|_| is_whole).unwrap_or_default();
             let of = Of { past: self.past_number(&t.age.past), unreal: !t.age.real, hash };
             next.change.stood.push(Note { cell: t.cell, until: Until::Step(t.age.step), within: t.within, of });
             if !t.age.sure {
@@ -269,12 +331,21 @@ impl Tracker {
     /// `far` is on the disk.
     pub fn far_saved(&mut self, far: Far) {
         let change = far.next.change;
+        self.more_in_file = true;
         self.next = self.next.max(far.next.next);
         for b in &change.blobs {
             if self.blobs.insert(crate::BlobRef::of(b).hash) {
                 self.size += b.len() as u64 + 8;
             }
         }
+        for n in &change.stood {
+            match far.next.missing.is_empty() && far.next.skipped == 0 {
+                true => self.without.remove(&n.cell),
+                false => self.without.insert(n.cell),
+            };
+        }
+        self.missing_far.extend(far.next.missing);
+        self.missing_far.retain(|h, _| !self.blobs.contains(h));
         // If it comes here one day, the file is asked for it anew ([`Tracker::unknown`]).
         for x in &far.changed {
             let Some(n) = self.numbers.remove(x) else { continue };
@@ -289,6 +360,10 @@ impl Tracker {
             self.unsure_before.things.remove(&n);
             self.unsure_before.absent.remove(&n);
         }
+        // That is newer than what was to be said of them.
+        let newer =
+            |n: &Note| change.stood.iter().any(|s| s.cell == n.cell || s.within && Stood::lies_in(&n.cell, &s.cell));
+        self.notes.retain(|n| !newer(n));
         for c in change.unsure_cells.keys() {
             self.unsure.cells.remove(c);
             self.unsure_before.cells.remove(c);

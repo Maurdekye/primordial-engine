@@ -283,6 +283,12 @@ impl Replica for Timed<'_> {
     fn lacks_from_before(&self) -> bool {
         self.inner.lacks_from_before()
     }
+    fn let_loss_be(&mut self) -> bool {
+        self.inner.let_loss_be()
+    }
+    fn lacks_a_member_change(&self) -> bool {
+        self.inner.lacks_a_member_change()
+    }
 
     fn leave_beside(&mut self) {
         self.inner.leave_beside()
@@ -362,6 +368,10 @@ impl Replica for Timed<'_> {
         self.inner.resim_report()
     }
 
+    fn view_wrong(&self) -> Option<&str> {
+        self.inner.view_wrong()
+    }
+
     fn rerun_status(&self) -> pe_seams::RerunStatus {
         self.inner.rerun_status()
     }
@@ -406,6 +416,10 @@ impl Replica for Timed<'_> {
         self.inner.walks()
     }
 
+    fn states_as(&mut self, me: pe_seams::MemberKey, every: u64, settled: Option<Frame>) {
+        self.inner.states_as(me, every, settled);
+    }
+
     fn tells(&mut self) -> Option<&mut dyn pe_seams::told::Tells> {
         self.inner.tells()
     }
@@ -430,6 +444,10 @@ impl Replica for Timed<'_> {
         self.inner.go_on_without(silent)
     }
 
+    fn member_since(&self, who: &pe_seams::MemberKey) -> Option<pe_seams::Frame> {
+        self.inner.member_since(who)
+    }
+
     fn open_parts(&self) -> Option<pe_seams::OpenParts> {
         self.inner.open_parts()
     }
@@ -438,8 +456,16 @@ impl Replica for Timed<'_> {
         self.inner.ends()
     }
 
+    fn part_ended_at(&self, who: &pe_seams::MemberKey) -> Option<Frame> {
+        self.inner.part_ended_at(who)
+    }
+
     fn part_ends(&self, me: &pe_seams::MemberKey) -> bool {
         self.inner.part_ends(me)
+    }
+
+    fn has_of(&self, who: &pe_seams::MemberKey, begun: Frame) -> Option<pe_seams::statement::Words> {
+        self.inner.has_of(who, begun)
     }
 
     fn asked_of(&self, me: &pe_seams::MemberKey) -> Vec<pe_seams::statement::Asked> {
@@ -448,6 +474,14 @@ impl Replica for Timed<'_> {
 
     fn sig_counts(&self) -> pe_seams::SigCounts {
         self.inner.sig_counts()
+    }
+
+    fn take_lasting_gaps(&mut self) -> Vec<pe_seams::LastingGap> {
+        self.inner.take_lasting_gaps()
+    }
+
+    fn pushed_out(&self) -> u64 {
+        self.inner.pushed_out()
     }
 
     fn physical_players(&self) -> bool {
@@ -526,5 +560,20 @@ mod tests {
         let mut times = PhaseTimes::default();
         let timed = Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None };
         assert_eq!(timed.physics_groups(), direct);
+    }
+    /// And `member_since` (case 45, @chunks-reviewer): by its default `None`, whoever is let in again would count as silent since their visit before, and all would be stepped again from there.
+    #[test]
+    fn timed_passes_member_since_through() {
+        let rate = SimRate::DEFAULT;
+        let config = ReplicaConfig::new(rate, Duration::from_millis(100), Arc::new(MockClock::new(rate)));
+        let world = pe_world::World::new(1, pe_world::BlobStore::default());
+        let world = pe_replica::PeWorld::new(world, DomainId(0));
+        let mut inner = ReplicaImpl::new(world, config).expect("a replica");
+        let who = pe_seams::MemberKey([1; 32]);
+        let direct = Replica::member_since(&inner, &who);
+        assert!(direct.is_some(), "pe-replica answers");
+        let mut times = PhaseTimes::default();
+        let timed = Timed { inner: &mut inner, times: &mut times, log: None, coalesce: None, entries: None };
+        assert_eq!(timed.member_since(&who), direct);
     }
 }

@@ -271,7 +271,9 @@ impl Node {
         // never served, is one stamped below its slot's.
         let slots = self.path_high.get(key).into_iter().flat_map(|m| m.range(seq + 1..));
         let below = slots.map(|(_, slot)| slot).take_while(|(_, high)| *high < from);
-        let served = |(id, high): &&(EntryRef, Frame)| self.log.get(key, id).is_some_and(|e| e.entry.stamp == *high);
+        let served = |(id, high): &&(EntryRef, Frame)| {
+            self.log.get(key, id).is_some_and(|e| e.entry.stamp == *high && self.is_for_all(e))
+        };
         let lacked = below.filter(served).map(|(_, high)| *high).next();
         Ok(PastHead::On { lacked, read: None })
     }
@@ -309,6 +311,7 @@ impl Node {
             }
             // By place alone, so the other branch's sound entry there would count as void.
             self.void_seqs.remove(&key.chain);
+            self.gaps.back += 1;
             if let Some(spill) = &self.spill {
                 self.log_keep.left.insert(*key, spill.borrow().end());
             }
@@ -364,8 +367,14 @@ impl Node {
     }
 
     /// The frame the log on disk holds all of `key` from ([`LogKeep::whole_from`]).
-    fn on_disk_from(&self, key: &ChainKey) -> Frame {
+    pub(super) fn on_disk_from(&self, key: &ChainKey) -> Frame {
         self.log_keep.whole_from.get(key).copied().unwrap_or(Frame(0))
+    }
+
+    /// (Tests) [`Node::on_disk_from`] from now on, as after a re-base that links the chain again from below its floor.
+    #[cfg(test)]
+    pub(crate) fn whole_only_from(&mut self, key: &ChainKey, from: Frame) {
+        self.log_keep.whole_from.insert(*key, from);
     }
 
     /// (M3 A8, own-log) At a re-base to `base`, before it forgets what memory serves: the frames below the base go to

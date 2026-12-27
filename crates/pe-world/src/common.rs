@@ -14,7 +14,9 @@ use pe_core::ObjectId;
 use pe_core::coords::CellKey;
 use pe_seams::cubes::EVERYTHING;
 use pe_seams::{Cut, CutImport, CutRef, Frame, Hash, ImportError, LeafKey, Record};
+use pe_sim::ComponentId;
 
+use crate::components::Name;
 use crate::here::Here;
 use crate::tree::{table, table_record};
 use crate::walk::ALL_FROM;
@@ -110,8 +112,12 @@ impl World {
 
     /// This world, with what belongs to no place as `from` has it: two sides of a session were apart, and what that comes to for both was
     /// worked out elsewhere. `from` is of the same session and frame. What marks where members arrive stays as it is here: it lies in a
-    /// cell. Refused for another registry: a script came or changed meanwhile.
+    /// cell. Refused for another registry, or if this world has data of a script that has another version there ([`Self::has_another_version`]): one came or changed meanwhile.
     pub fn with_common_of(&self, from: &World) -> Result<World, ImportError> {
+        // What goes in below may know other types ([`Self::put_in`]), but the list of scripts comes from the other side as a whole, and its types with it.
+        if !self.knows_the_same_types(from) || self.has_another_version(from) {
+            return Err(crate::import::mismatch());
+        }
         let inputs = crate::input::InputTables { pushes: from.inputs.pushes.clone(), ..(*self.inputs).clone() };
         // All that belongs to no object is the other's, whatever is added to a world later on; what does is named here.
         let mut w = World {
@@ -141,6 +147,43 @@ impl World {
         let of = |w: &World| -> Vec<ObjectId> { w.placeless().into_iter().chain(w.gone_from_nowhere()).collect() };
         w.put_in(from, &of(self).into_iter().chain(of(from)).collect())?;
         Ok(w)
+    }
+
+    /// Whether this world has data of a script or shader that both know, but in another version in `from`: where nobody works it out again it would stay under the version that no longer runs, and
+    /// the thing would be dead for good (@world-model). The registries don't tell if somebody put an earlier source back, since they only grow. One that is missing in either is another matter:
+    /// a removal counts as done to all that it touched, and its places come from the other side. It costs the scripts.
+    fn has_another_version(&self, from: &World) -> bool {
+        let has_data = |types: &Vec<ComponentId>| {
+            // In a part: only what is here can stay as it was here. Any other place comes from somebody whom this player is one with, and for whom the script has the same version as here by then.
+            let live = types.iter().any(|c| self.store.rows(*c).next().is_some());
+            // In a part: as above.
+            live || self.tombstones.with(types).next().is_some()
+        };
+        self.modules.keys().chain(self.idle.keys()).any(|a| match (self.data_of(a), from.data_of(a)) {
+            (Some(own), Some(theirs)) => own != theirs && has_data(&own.1),
+            _ => false,
+        })
+    }
+
+    /// Why this part can't say what every part has ([`pe_seams::Part::common_word`]), for the log: what of it is a guess, and since when.
+    pub fn common_is_open(&self) -> Option<String> {
+        let (open, places) = (self.open(), self.places());
+        let mut why: Vec<String> =
+            open.arrivals.iter().map(|f| format!("where members arrive, since frame {}", f.0)).collect();
+        for (cell, since) in open.cells.iter().filter(|(c, _)| c.level >= ALL_FROM) {
+            let there = open.things.iter().filter(|(x, _)| places.cell(**x) == Some(*cell));
+            let named = |x: &ObjectId| {
+                let text = self.store().get::<Name>(*x).and_then(|n| self.blobs().get(&n.text));
+                text.map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default()
+            };
+            let of: Vec<String> = there
+                .map(|(x, f)| format!("{:032x} \"{}\" since frame {}", x.to_u128(), named(x), f.0))
+                .take(4)
+                .collect();
+            let level = cell.level;
+            why.push(format!("the cell {:?} of level {level}, since frame {} [{}]", cell.c, since.0, of.join(", ")));
+        }
+        (!why.is_empty()).then(|| why.join("; "))
     }
 
     /// The cells of [`ALL_FROM`] and above that hold anything: every machine has what lies in them.
@@ -222,6 +265,26 @@ mod tests {
         assert_eq!(got.common_bytes(), Some(bytes));
     }
 
+    /// Whoever isn't sure of something that every part has says no word on it, and what it is. A smaller cell that is a guess is none of that.
+    #[test]
+    fn whoever_can_t_say_what_every_part_has_says_why() {
+        let w = world(2);
+        assert_eq!(w.common_is_open(), None);
+        let cell = |level| pos(3.0).cell(level).expect("a cell");
+        let word = |w: &World| w.parts().expect("a world of cells").common_word();
+        let mut small = world(2);
+        small.open_cells([cell(ALL_FROM - 1)].into(), Frame(7));
+        assert_eq!((small.common_is_open(), word(&small)), (None, word(&w)));
+        let mut large = world(2);
+        large.open_cells([cell(ALL_FROM)].into(), Frame(8));
+        let why = large.common_is_open().expect("it is open");
+        assert!(why.contains("the cell") && why.contains("since frame 8") && word(&large).is_none(), "{why}");
+        let mut arrivals = world(2);
+        arrivals.mark_arrivals(Frame(9));
+        let why = arrivals.common_is_open().expect("it is open");
+        assert!(why.contains("where members arrive, since frame 9") && word(&arrivals).is_none(), "{why}");
+    }
+
     /// Two worlds of one session that went apart: what comes out has the one's boxes and the other's members, rights, settings and
     /// presences, to the hash that all state, and nothing else of the other. Red with a setting's rows left as they were.
     #[test]
@@ -241,6 +304,48 @@ mod tests {
         let boxes = |w: &World| w.store().objects().filter(|x| w.places().cell(*x).is_some()).collect::<Vec<_>>();
         assert_eq!(boxes(&got), boxes(&mine));
         assert!(boxes(&mine).iter().all(|x| got.same_object(&mine, *x)));
+    }
+
+    /// Two worlds that went apart with a script, of which one put an earlier source back. They know the same types, and still neither takes what belongs to no place from the other if it has data of
+    /// the script, on a live thing or a deleted one. If nothing here has it, if it is the same on both sides or if one side removed it, it does. Red without `has_another_version`.
+    #[test]
+    fn a_world_with_another_version_of_a_script_takes_nothing() {
+        let asset = [7; 32];
+        let archives: [&[u8]; 2] = [b"an earlier source", b"a later source"];
+        let kind = crate::script::Kind::Shared;
+        let on = ObjectId::from_u128(0xb0_0001);
+        // Its script runs with the source `v`, and both worlds have had both.
+        let with = |v: usize, has: bool| {
+            let mut w = world(2);
+            let [mine, other] = [v, 1 - v].map(|n| w.blobs().put(archives[n]));
+            let [tag, other_tag] = [mine, other].map(|b| crate::script::tag_desc(&Hash(b.hash)));
+            w.register_script(&asset, &Hash(other.hash), &[other_tag], kind).expect("a new type");
+            let by = crate::script::Author { key: ME, guest: false };
+            w.add_idle_script(asset, mine, kind, std::slice::from_ref(&tag), &[], None, by).expect("a new one");
+            has.then(|| w.store.insert_raw(tag.id(), on, &[]).expect("registered"));
+            w
+        };
+        let types = |w: &World| w.store.registry().iter().map(|d| d.id()).collect::<Vec<_>>();
+        let (earlier, later) = (with(0, true), with(1, true));
+        // One that the other side has never heard of, also where nothing has its data.
+        let never = world(2);
+        assert!(never.with_common_of(&with(1, false)).is_err(), "a script came on the other side alone");
+        assert!(with(1, false).with_common_of(&never).is_err(), "a script came on this side alone");
+        assert_eq!(types(&earlier), types(&later), "the list doesn't tell");
+        assert!(later.with_common_of(&earlier).is_err() && earlier.with_common_of(&later).is_err(), "another version");
+        let mut deleted = later.clone();
+        deleted.delete_for_test(on, Frame(0));
+        assert!(deleted.with_common_of(&earlier).is_err(), "it may come back");
+        assert!(with(1, false).with_common_of(&earlier).is_ok(), "nothing has it here");
+        assert!(later.with_common_of(&with(1, true)).is_ok(), "the same version");
+        let mut removed = later.clone();
+        let plan = removed.removal(&asset, ME).expect("it is there");
+        removed.remove_script(&asset, &plan, crate::world::GENESIS).expect("nothing holds it");
+        assert_eq!(types(&removed), types(&later), "its types stay");
+        assert!(
+            later.with_common_of(&removed).is_ok() && removed.with_common_of(&later).is_ok(),
+            "one side removed it"
+        );
     }
 
     /// Bytes that are cut short, or of another make, make no world.
