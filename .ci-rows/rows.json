@@ -1,0 +1,35 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "3cbaa8ec071048e4f6403982afd83885f74b5606",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "apart::tests::an_answer_that_waits_in_the_line_isn_t_given_twice"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "one 2",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "40a311474aa9d247d236fcbb69fcf237edc0c05d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::what_somebody_built_on_the_way_in_is_there_after_they_come_in_anew"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
