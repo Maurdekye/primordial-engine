@@ -1,0 +1,20 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "c1232fd381c6cc8030a80c9a33dcec9446f1c236",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--test",
+    "joined",
+    "--",
+    "what_went_on_far_away_counts_for_whoever_was_everywhere_and_gives_no_notes"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
