@@ -25,6 +25,8 @@ use crate::put_back::Ask;
 const AGAIN: Duration = Duration::from_secs(30);
 /// How long a signed yes is waited for before it counts as refused.
 const UNHEARD: Duration = Duration::from_secs(60);
+/// How long one isn't asked any more before it counts as joined: it may only be counted anew.
+const GONE: Duration = Duration::from_secs(1);
 /// How long a card stays once all is done.
 const DONE_S: Duration = Duration::from_secs(60);
 
@@ -122,6 +124,8 @@ enum Doing {
     Ending(Receiver<Kept>),
     /// It is. The versions stay open until the two are joined: more cells may come to them.
     Ended(Kept),
+    /// More cells are being added to both, and where it goes on then: signed at that time, or ended.
+    Adding(Receiver<(Kept, Option<Unkept>)>, Option<Instant>),
     Failed(Unkept, Instant),
     Over,
 }
@@ -129,6 +133,23 @@ enum Doing {
 struct Own {
     answer: Answer,
     doing: Doing,
+    /// They gave another answer than the one that is signed. The versions that are kept do for that one too.
+    again: bool,
+    /// The cells that were added to the versions, or tried to.
+    added: Vec<CellKey>,
+    /// They couldn't be: the player reads why, once.
+    lacks: Option<Unkept>,
+}
+
+impl Own {
+    fn new(answer: Answer) -> Own {
+        Own { answer, doing: Doing::Fetching, again: false, added: Vec::new(), lacks: None }
+    }
+
+    /// Whether what counts by now is an answer to this one: a yes to joining is none once they said which of the two stays.
+    fn is_heard(&self, said: &Said) -> bool {
+        self.answer == Answer::Join || said.answer != Answer::Join
+    }
 }
 
 /// What a card shows of where the matter is.
@@ -163,7 +184,7 @@ pub struct Card {
 #[derive(Default)]
 pub struct Joins {
     own: BTreeMap<Matter, Own>,
-    /// Those that were agreed to and aren't asked any more, and since when.
+    /// Those that were agreed to and aren't asked any more, and since when. They are done after [`GONE`].
     done: BTreeMap<Matter, (Asking, Said, Instant)>,
     agreed_before: BTreeMap<Matter, (Asking, Said)>,
     /// Those whose card was there at the last look.
@@ -207,10 +228,14 @@ impl Joins {
             }
             match press {
                 Press::Says(answer) => {
-                    // A second press while the first is at it changes nothing.
-                    let own = self.own.entry(matter).or_insert(Own { answer, doing: Doing::Fetching });
-                    if matches!(own.doing, Doing::Failed(..) | Doing::Over) {
-                        *own = Own { answer, doing: Doing::Fetching };
+                    let own = self.own.entry(matter).or_insert(Own::new(answer));
+                    match own.doing {
+                        Doing::Failed(..) | Doing::Over => *own = Own::new(answer),
+                        // A second press while the first is at it changes nothing.
+                        _ if own.answer == answer => {}
+                        // It may turn out only after a yes that the two can't be joined.
+                        Doing::Fetching | Doing::Saving(_) | Doing::Kept(_) => own.answer = answer,
+                        _ => (own.answer, own.again) = (answer, true),
                     }
                 }
                 Press::TryAgain => {
@@ -230,19 +255,33 @@ impl Joins {
         self.seen.retain(|m| asking.iter().any(|a| a.matter == *m));
         for a in &asking {
             let said = word(&a.matter, now.agreed);
+            self.done.remove(&a.matter);
             if let Some(own) = self.own.get_mut(&a.matter) {
                 go_on(own, a, course, now, &mut signs);
+                news.extend(own.lacks.take().map(|why| {
+                    let why = match why {
+                        Unkept::Full => "this PC's disk is full".into(),
+                        Unkept::Other(e) => e,
+                    };
+                    format!("The two versions saved on this PC lack some places that are joined as well: {why}.")
+                }));
             }
-            if let Some(said) = said {
-                self.agreed_before.insert(a.matter.clone(), (a.clone(), said));
+            // A yes to joining what can't be joined joins nothing.
+            match said.filter(|s| !(a.apart_for_good && s.answer == Answer::Join)) {
+                Some(said) => drop(self.agreed_before.insert(a.matter.clone(), (a.clone(), said))),
+                None => drop(self.agreed_before.remove(&a.matter)),
             }
-            let doing = self.own.get(&a.matter).map(|o| &o.doing);
+            let own = self.own.get(&a.matter);
+            let (doing, said) = (own.map(|o| &o.doing), said.filter(|s| own.is_none_or(|o| o.is_heard(s))));
             let step = match (doing, said) {
                 // What is said counts for the card, but for the saving that is still under way here.
                 (Some(Doing::Saving(_)), _) => Step::Saving,
                 (_, Some(s)) => Step::Agreed { by: s.by, answer: s.answer, worked: a.worked },
                 (Some(Doing::Fetching), None) => Step::Waiting,
-                (Some(Doing::Kept(_) | Doing::Signed(..) | Doing::Ending(_) | Doing::Ended(_)), None) => Step::Saving,
+                (
+                    Some(Doing::Kept(_) | Doing::Signed(..) | Doing::Ending(_) | Doing::Ended(_) | Doing::Adding(..)),
+                    None,
+                ) => Step::Saving,
                 (Some(Doing::Failed(Unkept::Full, _)), None) => Step::Full,
                 (Some(Doing::Failed(Unkept::Other(e), _)), None) => Step::Failed(e.clone()),
                 (Some(Doing::Over) | None, None) => Step::Open,
@@ -262,16 +301,23 @@ impl Joins {
             }
         }
         // One whose versions are still being written stays until they are.
+        let gone = |at: &Instant| now.at.saturating_duration_since(*at);
         self.own.retain(|m, o| {
-            let asked = asking.iter().any(|a| a.matter == *m);
-            asked || matches!(&o.doing, Doing::Ending(rx) if matches!(rx.try_recv(), Err(TryRecvError::Empty)))
+            let asked = asking.iter().any(|a| a.matter == *m) || self.done.get(m).is_some_and(|d| gone(&d.2) < GONE);
+            asked
+                || match &o.doing {
+                    Doing::Ending(rx) => matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                    Doing::Adding(rx, _) => matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+                    _ => false,
+                }
         });
-        self.done.retain(|_, (_, _, at)| now.at.saturating_duration_since(*at) < DONE_S);
-        cards.extend(
-            self.done
-                .values()
-                .map(|(a, said, _)| Card { asking: a.clone(), step: Step::Done { by: said.by, answer: said.answer } }),
-        );
+        self.done.retain(|_, (_, _, at)| gone(at) < DONE_S);
+        cards.extend(self.done.values().map(|(a, said, at)| {
+            let (by, answer) = (said.by, said.answer);
+            let step =
+                if gone(at) < GONE { Step::Agreed { by, answer, worked: a.worked } } else { Step::Done { by, answer } };
+            Card { asking: a.clone(), step }
+        }));
         Told { cards, signs, news }
     }
 
@@ -290,13 +336,30 @@ impl Joins {
         self.own.is_empty() && self.done.is_empty() && self.agreed_before.is_empty() && self.seen.is_empty()
     }
 
-    /// More cells had to be worked out than were known at the yes: they are added to the versions kept here, if any are still open.
-    /// Whether they were. It writes on the caller's thread.
-    pub fn grew(&mut self, matter: &Matter, cells: &[CellKey], theirs: &Side, ours: &Side) -> Result<bool, Unkept> {
-        match self.own.get_mut(matter).map(|o| &mut o.doing) {
-            Some(Doing::Signed(kept, _) | Doing::Ended(kept)) => kept.grew(cells, theirs, ours).map(|()| true),
-            _ => Ok(false),
-        }
+    /// More cells had to be worked out than were known at the yes: they are added to the versions kept here, on a thread. Whether that is
+    /// done, or none are kept here. Until then it is asked again.
+    pub fn grew(&mut self, matter: &Matter, cells: &[CellKey], [theirs, ours]: [Side; 2]) -> bool {
+        let Some(own) = self.own.get_mut(matter) else { return true };
+        let (mut kept, then) = match std::mem::replace(&mut own.doing, Doing::Over) {
+            Doing::Signed(kept, since) if own.added != cells => (kept, Some(since)),
+            Doing::Ended(kept) if own.added != cells => (kept, None),
+            same => {
+                own.doing = same;
+                return !matches!(own.doing, Doing::Saving(_) | Doing::Kept(_) | Doing::Ending(_) | Doing::Adding(..));
+            }
+        };
+        own.added = cells.to_vec();
+        let (tx, rx) = channel();
+        let cells = own.added.clone();
+        std::thread::spawn(move || {
+            let e = kept.grew(&cells, &theirs, &ours).err();
+            if let Some(e) = &e {
+                crate::err!("versions: {} places more couldn't be added to what was kept: {e:?}", cells.len());
+            }
+            let _ = tx.send((kept, e));
+        });
+        own.doing = Doing::Adding(rx, then);
+        false
     }
 }
 
@@ -323,7 +386,14 @@ fn is_new(a: &Asking, now: &Now<'_>) -> Option<String> {
 
 /// The next step of what this machine does for `a`, whose answer its player gave.
 fn go_on(own: &mut Own, a: &Asking, course: &dyn Course, now: &Now<'_>, signs: &mut Vec<Agrees>) {
-    match std::mem::replace(&mut own.doing, Doing::Over) {
+    let doing = match std::mem::replace(&mut own.doing, Doing::Over) {
+        Doing::Signed(kept, _) | Doing::Ended(kept) if own.again => {
+            own.again = false;
+            Doing::Kept(kept)
+        }
+        same => same,
+    };
+    match doing {
         Doing::Fetching => {
             let sides = (course.side(&a.matter, Which::Theirs), course.side(&a.matter, Which::Ours));
             own.doing = match sides {
@@ -343,7 +413,7 @@ fn go_on(own: &mut Own, a: &Asking, course: &dyn Course, now: &Now<'_>, signs: &
         }
         Doing::Kept(kept) => own.doing = sign(own.answer, kept, a, now, signs),
         Doing::Signed(mut kept, since) => {
-            let said = word(&a.matter, now.agreed);
+            let said = word(&a.matter, now.agreed).filter(|s| own.is_heard(s));
             // It was refused, as from somebody who is no admin any more by then: the question stands again.
             if said.is_none() && now.at.saturating_duration_since(since) >= UNHEARD {
                 return;
@@ -367,6 +437,19 @@ fn go_on(own: &mut Own, a: &Asking, course: &dyn Course, now: &Now<'_>, signs: &
             own.doing = match rx.try_recv() {
                 Err(TryRecvError::Empty) => Doing::Ending(rx),
                 Ok(kept) => Doing::Ended(kept),
+                Err(TryRecvError::Disconnected) => Doing::Over,
+            };
+        }
+        Doing::Adding(rx, then) => {
+            own.doing = match rx.try_recv() {
+                Err(TryRecvError::Empty) => Doing::Adding(rx, then),
+                Ok((kept, lacks)) => {
+                    own.lacks = lacks;
+                    match then {
+                        Some(since) => Doing::Signed(kept, since),
+                        None => Doing::Ended(kept),
+                    }
+                }
                 Err(TryRecvError::Disconnected) => Doing::Over,
             };
         }
@@ -790,6 +873,15 @@ mod tests {
             self.agreed.insert(matter()[0], Agreed { join: Some(said), keep: None });
         }
 
+        fn stays(&mut self, by: MemberKey, at: u64) {
+            let said = Said { answer: Answer::KeepOurs, by, at: Frame(at), entry: EntryRef(Hash([7; 32])) };
+            self.agreed.get_mut(&matter()[0]).expect("a yes before").keep = Some(said);
+        }
+
+        fn doing(&self) -> Option<&Doing> {
+            self.joins.own.get(&matter()).map(|o| &o.doing)
+        }
+
         fn versions(&self) -> usize {
             self.place.versions.list().unwrap().len()
         }
@@ -873,7 +965,7 @@ mod tests {
         assert_eq!(refused.tick(vec![]), (Step::Open, vec![]));
 
         // A full disk is tried again by itself.
-        let mut own = Own { answer: Answer::Join, doing: Doing::Failed(Unkept::Full, r.at) };
+        let mut own = Own { doing: Doing::Failed(Unkept::Full, r.at), ..Own::new(Answer::Join) };
         let agreed = |_: &Whose| None;
         let mut now = Now { at: r.at, settled: Frame(0), agreed: &agreed, me: ME, admin: true, place: &r.place };
         go_on(&mut own, &asking(), &r.course, &now, &mut vec![]);
@@ -903,10 +995,104 @@ mod tests {
             "{text:?}"
         );
         r.course.asks.borrow_mut().clear();
+        assert!(matches!(r.tick(vec![]).0, Step::Agreed { worked: Some(40), .. }), "it may come up again");
+        r.at += GONE;
         assert_eq!(r.tick(vec![]).0, Step::Done { by: SAM, answer: Answer::Join });
         r.at += DONE_S;
         let now = Now { at: r.at, settled: Frame(90), agreed: &|_| None, me: ME, admin: true, place: &r.place };
         assert_eq!(r.joins.tick(&r.course, &now, vec![]).cards, []);
+    }
+
+    /// They agreed to join the two, and then it turns out that these can't be: whoever said yes says which one stays, from the versions that
+    /// are kept already, also while those are being written. Nothing says "Joined" in between, though the card was away for a tick. Red
+    /// with a second press that changes nothing, and with any yes counted as joined.
+    #[test]
+    fn after_a_yes_they_can_still_say_which_stays() {
+        for (name, gap, ended) in [("other", false, false), ("other-gap", true, false), ("other-ended", true, true)] {
+            let mut r = Run::new(name);
+            r.tick(vec![(matter(), YES)]);
+            r.until(|_, signs| !signs.is_empty());
+            r.says(ME, 70);
+            if ended {
+                r.settled = Frame(71);
+                while !matches!(r.doing(), Some(Doing::Ended(_))) {
+                    r.tick(vec![]);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(matches!(r.tick(vec![]).0, Step::Agreed { .. }));
+            if gap {
+                let asks = std::mem::take(&mut *r.course.asks.borrow_mut());
+                assert!(matches!(r.tick(vec![]).0, Step::Agreed { .. }), "nothing was joined");
+                *r.course.asks.borrow_mut() = asks;
+            }
+            r.course.asks.borrow_mut()[0].apart_for_good = true;
+            let (step, signs) = r.tick(vec![]);
+            assert!(matches!(step, Step::Agreed { .. }) && signs.is_empty());
+            let text = Card { asking: r.course.asks.borrow()[0].clone(), step }.text(ME, &[ME], 12_000);
+            assert_eq!(text.buttons.len(), 2, "{text:?}");
+
+            let keep = (matter(), Press::Says(Answer::KeepOurs));
+            let (step, signs) = r.tick(vec![keep.clone()]);
+            assert_eq!((step, signs), (Step::Saving, vec![Agrees { answer: Answer::KeepOurs, to: matter() }]));
+            assert_eq!(r.tick(vec![keep]), (Step::Saving, vec![]), "once");
+            assert_eq!(r.versions(), 2, "the two that were kept do");
+            r.stays(ME, 90);
+            assert_eq!(r.tick(vec![]).0, Step::Agreed { by: ME, answer: Answer::KeepOurs, worked: None });
+            r.course.asks.borrow_mut().clear();
+            r.tick(vec![]);
+            r.at += GONE;
+            assert_eq!(r.tick(vec![]).0, Step::Done { by: ME, answer: Answer::KeepOurs });
+        }
+
+        // What nobody could join isn't joined, however long it is away.
+        let mut r = Run::new("never");
+        r.says(SAM, 60);
+        r.course.asks.borrow_mut()[0].apart_for_good = true;
+        r.tick(vec![]);
+        r.course.asks.borrow_mut().clear();
+        let now = Now { at: r.at, settled: Frame(90), agreed: &|_| None, me: ME, admin: true, place: &r.place };
+        assert_eq!(r.joins.tick(&r.course, &now, vec![]).cards, []);
+    }
+
+    /// Cells that come in after the yes are written on a thread, and the course waits until both versions have them, also while what is here
+    /// is still being written. Where none are kept nothing is waited for. Red with it going on while they are written.
+    #[test]
+    fn more_cells_wait_for_the_versions() {
+        let mut r = Run::new("grown");
+        let more = [CellKey { level: -5, c: [1, 0, 0] }];
+        let sides = |r: &Run| {
+            [Which::Theirs, Which::Ours].map(|w| match r.course.side(&matter(), w) {
+                SideNow::Here(s) => *s,
+                _ => panic!("both are here"),
+            })
+        };
+        let both = sides(&r);
+        assert!(r.joins.grew(&matter(), &more, both), "none are kept here");
+        r.tick(vec![(matter(), YES)]);
+        let both = sides(&r);
+        assert!(!r.joins.grew(&matter(), &more, both), "they are being saved");
+        r.until(|_, signs| !signs.is_empty());
+        r.says(ME, 70);
+        r.settled = Frame(71);
+        r.tick(vec![]);
+        assert!(matches!(r.doing(), Some(Doing::Ending(_))));
+        let mut waits = 0;
+        loop {
+            let both = sides(&r);
+            if r.joins.grew(&matter(), &more, both) {
+                break;
+            }
+            waits += 1;
+            assert!(waits < 6_000, "it never came to that");
+            std::thread::sleep(Duration::from_millis(5));
+            r.tick(vec![]);
+        }
+        assert!(waits > 1);
+        let all = r.place.versions.list().unwrap();
+        let cells: Vec<_> = all.iter().filter_map(|l| sides::Cells::of(&r.place.versions, &l.version)).collect();
+        assert_eq!(cells.len(), 2);
+        assert!(cells.iter().all(|c| c.cells.contains(&more[0]) && c.cells.len() == 2), "{cells:?}");
     }
 
     /// A card is told of once, to admins and to whoever came back.

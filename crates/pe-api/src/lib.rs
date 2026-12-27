@@ -16,6 +16,7 @@
 //! - `resolve`: a transaction to explicit edits against its base snapshot (spec 5.3, 9.2 step 2).
 //! - `builds`: the build port pe-app gives pe-api over the machine's build service (spec 7.1).
 //! - `children`: which children of an object a caller knows of, for its deletes (spec 4.2).
+//! - `looked`: what somebody read that only others have the newest state of (world-model.md 3.5c).
 //! - `left`: a change whose place the player left before it settled there (spec 5.3.2a).
 //! - `pages`: the worlds that lists are being read from, page by page (spec 5.2).
 //! - `part`: what one player has of the world, by the map of cells and the signed presences (spec 5.2.1).
@@ -34,6 +35,7 @@ pub mod follow;
 pub mod history;
 pub mod left;
 mod links;
+pub mod looked;
 pub mod names;
 mod notes;
 pub mod outcome;

@@ -11,6 +11,7 @@ use pe_sim::{ColorSpace, ComponentDesc, ComponentId, FieldDesc, FieldKind, LinkT
 use pe_world::components::{Active, Folder, Hand, Light, SimSize, ids};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
+use pe_world::here::Here;
 use pe_world::preset::home::{Home, home_on};
 use pe_world::savelog;
 use pe_world::script::{
@@ -312,6 +313,41 @@ fn a_new_version_rekeys_rows_and_supersedes_the_old_ids() {
         Reason::Stale { current, .. } => assert_eq!(current, f.w.modules()[&asset()].version),
         r => panic!("{r:?}"),
     }
+}
+
+/// A place goes back to a version from before the script on a lamp was changed (world-model.md 7.8c). A lamp that is still there keeps the
+/// script as it is now, and isn't touched at all if only that differs; one that is gone comes back without it, and that is counted. Red
+/// with the old version's rows brought: the edit is refused, and with it everything else in its portion.
+#[test]
+fn a_lamp_comes_back_though_its_script_was_changed_since() {
+    use pe_world::back::{Back, Place};
+    let mut f = fx();
+    // As everything that an edit makes has one.
+    f.w.insert(oid(LAMP), SimSize { metres: 1.0 }).unwrap();
+    with_v1(&mut f);
+    let was = f.w.clone();
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    f.w.set_member(TestKeys::new(1, 3).key(0), perm::ADMIN);
+    let cells = [was.places().cell(oid(LAMP)).expect("a place")];
+    let of = Place { cells: &cells, parted: 1_000, removed: &[], piles: &[] };
+    let same = Back::of(&f.w, &was, &of);
+    assert!(same.is_empty(), "{same:?}");
+
+    let now = f32s(&[2.0, 0.5, 0.0]);
+    let away = Transform::at(Pos::ORIGIN.checked_add(pe_core::Offset([3.0, 0.0, 0.0])).unwrap());
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(LAMP, ComponentId::TRANSFORM, bytemuck::bytes_of(&away).to_vec())])));
+    let moved = Back::of(&f.w, &was, &of);
+    assert_eq!((moved.back, moved.skipped), (1, 2), "its tag and its settings");
+    ok(&run(&mut f.w, &mut f.a, &moved.portions[0].edit));
+    assert_eq!(row(&f.w, blink(2).id()), Some(now));
+    assert!(Back::of(&f.w, &was, &of).is_empty(), "it is back");
+
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(LAMP)) }])));
+    let gone = Back::of(&f.w, &was, &of);
+    assert_eq!((gone.back, gone.skipped), (1, 2));
+    ok(&run(&mut f.w, &mut f.a, &gone.portions[0].edit));
+    assert!(f.w.store().exists(oid(LAMP)) && row(&f.w, blink(2).id()).is_none());
 }
 
 /// Where source version `src`'s links keep what they last saw (logic.md 3.7).
@@ -1583,6 +1619,285 @@ fn a_prediction_equals_the_activation_a_quorum_at_the_same_frame_gives() {
     assert_eq!(f.w.store().get_raw(blink(1).id(), oid(LAMP)), None);
     f.w.verify_tree_cache(DomainId(1)).unwrap();
     assert_eq!(f.w.activate_for_prediction(asset(), Frame(2)), None, "nothing pending");
+}
+
+/// What lay there before a new version started and goes in only after it goes on under that version, just as its start would have moved it: rows, what is off, single players' values and what a deleted
+/// thing brings back. An answer about a far place is like that, and so is an older copy that wakes. Red without `follow_versions`: it stays under the version that no longer runs, and is dead for good.
+#[test]
+fn what_is_from_before_a_version_started_goes_on_under_it() {
+    use pe_world::Input;
+    use pe_world::per_player::{Mode, ModeRow, Selector};
+    const GONE: u128 = 102;
+    const PLAIN: u128 = 103;
+    let mut f = fx();
+    for n in [GONE, PLAIN] {
+        f.w.create(oid(n), None, TestKeys::new(1, 3).key(0), pe_world::GENESIS).unwrap();
+        f.w.insert(oid(n), Transform::at(Pos::ORIGIN)).unwrap();
+    }
+    with_v1(&mut f);
+    let off = Active::default().listing([ids::LIGHT, blink(1).id()]).unwrap();
+    let mode = Some(ModeRow { mode: Mode::Decoupled, selector: Selector::Latest });
+    let rows = vec![
+        set(LAMP, ids::ACTIVE, bytemuck::bytes_of(&off).to_vec()),
+        Op::SetFieldMode { id: Target::Existing(oid(LAMP)), component: blink(1).id(), field: 0, mode },
+        set(GONE, tag(1), vec![]),
+        set(GONE, blink(1).id(), f32s(&[4.0, 0.25])),
+    ];
+    ok(&run(&mut f.w, &mut f.a, &tx(rows)));
+    let says =
+        Input::Publish { object: oid(LAMP), component: blink(1).id(), field: 0, value: 3.0f32.to_le_bytes().to_vec() };
+    let e: SignedEntry = f.a.next(Class::Input, Frame(1), Bytes::from(says.encode()));
+    assert!(matches!(f.w.apply_input(Frame(1), &e).0, Outcome::Applied { .. }));
+    ok(&run(&mut f.w, &mut f.a, &tx(vec![Op::Delete { id: Target::Existing(oid(GONE)) }])));
+    let base = f.w.modules()[&asset()].version;
+    let t = commit(asset(), Some(base), 2, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    let before = f.w.clone();
+    assert_eq!(f.w.end_frame(Frame(1)).activated.len(), 1);
+    let all: BTreeSet<ObjectId> = [LAMP, GONE, PLAIN].map(oid).into();
+    let records = |w: &World| w.records_of(all.iter().copied());
+    assert_ne!(records(&before), records(&f.w), "the start moved something");
+
+    let mut late = f.w.clone();
+    late.put_in(&before, &all).unwrap();
+    assert_eq!(records(&late), records(&f.w));
+    assert_eq!((row(&late, blink(1).id()), row(&late, blink(2).id())), (None, Some(f32s(&[2.0, 0.5, 0.0]))));
+    late.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+    let woken = f.w.woken(&before, &all, Here::default(), f.w.frame(), &[]).expect("the same registry");
+    assert_eq!(row(&woken.world, blink(2).id()), Some(f32s(&[2.0, 0.5, 0.0])), "an older copy that wakes");
+    assert_eq!(row(&woken.world, blink(1).id()), None);
+
+    // An earlier source is put back, and still waits for its votes: what comes under that one is its start's to move.
+    let base = f.w.modules()[&asset()].version;
+    let back = commit(asset(), Some(base), 1, 1);
+    ok(&run(&mut f.w, &mut f.a, &back));
+    f.w.put_in(&before, &all).unwrap();
+    assert_eq!(records(&f.w), records(&before));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&back)));
+    assert_eq!(f.w.end_frame(Frame(1)).activated.len(), 1);
+    assert_eq!((row(&f.w, blink(1).id()), row(&f.w, blink(2).id())), (Some(f32s(&[2.0, 0.5])), None));
+}
+
+/// Where the script has the same version for both, what goes in is as it was given, to the byte, also where another version ran before.
+#[test]
+fn what_is_of_the_version_that_runs_goes_in_as_it_is() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    let mut theirs = f.w.clone();
+    ok(&run(&mut theirs, &mut f.b, &tx(vec![set(LAMP, blink(2).id(), f32s(&[7.0, 0.5, 1.0]))])));
+    let all: BTreeSet<ObjectId> = [LAMP, HAND].map(oid).into();
+    let records = |w: &World| w.records_of(all.iter().copied());
+    assert_ne!(records(&f.w), records(&theirs), "it tests nothing");
+    f.w.put_in(&theirs, &all).unwrap();
+    assert_eq!(records(&f.w), records(&theirs));
+    f.w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+}
+
+/// A thing that somebody else than the script's author protects keeps what the new version would lose, under the old one, and its script rests. Anybody else's goes on, and so does one whose
+/// protection is the author's own.
+#[test]
+fn what_somebody_protects_keeps_the_data_it_would_lose() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let base = f.w.modules()[&asset()].version;
+    let t = commit(asset(), Some(base), 3, 1);
+    ok(&run(&mut f.w, &mut f.a, &t));
+    ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+    let before = f.w.clone();
+    assert_eq!(f.w.end_frame(Frame(1)).activated.len(), 1);
+    let keys = TestKeys::new(1, 3);
+    let on: BTreeSet<ObjectId> = [oid(LAMP)].into();
+    for (owner, stays) in [(None, false), (Some(0), false), (Some(1), true)] {
+        let (mut theirs, mut w) = (before.clone(), f.w.clone());
+        if let Some(k) = owner {
+            theirs.insert(oid(LAMP), pe_world::components::Protection { owner: keys.key(k) }).unwrap();
+        }
+        w.put_in(&theirs, &on).unwrap();
+        let has = [1, 3].map(|src| [tag(src), blink(src).id()].map(|c| row(&w, c).is_some()));
+        assert_eq!(has, [[stays; 2], [!stays; 2]], "{owner:?}");
+        if stays {
+            assert_eq!(w.records_of(on.iter().copied()), theirs.records_of(on.iter().copied()));
+        }
+    }
+}
+
+/// What somebody gives from two versions ago goes on under the one that runs, also from a copy that was never put right: it doesn't stay wrong, nor go round.
+#[test]
+fn what_is_two_versions_old_goes_on_under_the_one_that_runs() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let on: BTreeSet<ObjectId> = [oid(LAMP)].into();
+    let first = f.w.records_of(on.iter().copied()).0;
+    // Back and forth, and then to one that nobody had yet.
+    for src in [2, 1, 2, 6] {
+        let base = f.w.modules()[&asset()].version;
+        ok(&land(&mut f, false, &commit(asset(), Some(base), src, 1)).0);
+        let bytes: Vec<&[u8]> = first.iter().map(|r| &r[..]).collect();
+        let wrong = f.w.from_records(Frame(1), &bytes, &[]).expect("it can be read");
+        assert_eq!(row(&wrong, blink(1).id()), Some(f32s(&[2.0, 0.5])));
+        let mut w = f.w.clone();
+        w.put_in(&wrong, &on).unwrap();
+        let has = |w: &World| [1, 2, 6].map(|v| (row(w, tag(v)).is_some(), row(w, blink(v).id())));
+        assert_eq!(has(&w), has(&f.w), "version {src} runs");
+        // And from there on.
+        let mut next = f.w.clone();
+        next.put_in(&w, &on).unwrap();
+        assert_eq!(has(&next), has(&f.w), "version {src} runs");
+    }
+}
+
+/// (@chunks-reviewer) Data can be left under a version that neither runs nor waits: it came while that one waited, and then that one was called off. A part of that world has it to the byte, since
+/// whoever is given the part checks it against what is stated of the world. Whoever takes it in has it under the version that runs. Red with `follow_versions` in `World::part_of`.
+#[test]
+fn a_part_has_what_was_left_as_it_is() {
+    let mut f = fx();
+    with_v1(&mut f);
+    let old = f.w.clone();
+    let base = f.w.modules()[&asset()].version;
+    ok(&land(&mut f, false, &commit(asset(), Some(base), 2, 1)).0);
+    let base = Some(f.w.modules()[&asset()].version);
+    let on: BTreeSet<ObjectId> = [oid(LAMP)].into();
+    let records = old.records_of(on.iter().copied()).0;
+    let bytes: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
+    let from_before = f.w.from_records(Frame(1), &bytes, &[]).expect("it can be read");
+    // The first one is put back, and what is from before comes while that waits. Then somebody can't build it, and it is called off.
+    let back = commit(asset(), base, 1, 1);
+    ok(&run(&mut f.w, &mut f.a, &back));
+    f.w.put_in(&from_before, &on).unwrap();
+    ok(&run(&mut f.w, &mut f.b, &failed_of(&back, BuildFailure::Compile)));
+    assert_eq!(f.w.end_frame(Frame(1)).voided.len(), 1, "it is called off");
+    assert!(row(&f.w, blink(1).id()).is_some() && row(&f.w, blink(2).id()).is_none(), "it is left");
+    assert_eq!(f.w.modules()[&asset()].v(), v_of(2), "the second one runs");
+    let part = f.w.part(on.iter().copied()).unwrap();
+    assert_eq!(part.records_of(on.iter().copied()), f.w.records_of(on.iter().copied()));
+    assert!(part.same_object(&f.w, oid(LAMP)));
+    let mut w = f.w.clone();
+    w.put_in(&part, &on).unwrap();
+    assert_eq!((row(&w, blink(1).id()), row(&w, blink(2).id())), (None, Some(f32s(&[2.0, 0.5, 0.0]))));
+}
+
+/// A script's very first version comes, or a new one of it, while something from before is on its way: whoever reads that knows types that the world it goes into doesn't have yet, or the other way round.
+/// It goes in all the same, just as it was given. Data of a type that isn't known there is refused, and changes nothing. Red without `World::with_types_of`: every version refused what came late.
+#[test]
+fn what_was_read_after_a_version_came_goes_in_from_before_it() {
+    let mut f = fx();
+    let on: BTreeSet<ObjectId> = [oid(LAMP)].into();
+    for src in [1, 2] {
+        let before = f.w.clone();
+        if src == 1 {
+            with_v1(&mut f);
+        } else {
+            let base = f.w.modules()[&asset()].version;
+            ok(&land(&mut f, false, &commit(asset(), Some(base), src, 1)).0);
+        }
+        let records = before.records_of(on.iter().copied()).0;
+        let bytes: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
+        let read = f.w.from_records(Frame(1), &bytes, &[]).expect("it can be read");
+        assert_ne!(
+            read.store().registry().iter().count(),
+            before.store().registry().iter().count(),
+            "it tests nothing"
+        );
+        // Into the world of before, where the thing wasn't there.
+        let mut w = before.clone();
+        w.unload(on.iter().copied()).unwrap();
+        assert!(!w.store().exists(oid(LAMP)));
+        w.put_in(&read, &on).unwrap();
+        assert_eq!(w.records_of(on.iter().copied()), before.records_of(on.iter().copied()), "version {src}");
+        w.verify_tree_cache(DomainId(1)).expect("the tree cache stays true");
+        // And what was read before it goes in after it, moved to what runs.
+        let mut late = f.w.clone();
+        late.put_in(&before, &on).unwrap();
+        assert!(row(&late, tag(1)).is_none(), "version {src}: it had no script then, or an older version");
+        // What has data that isn't known yet.
+        let mut w = before.clone();
+        assert!(w.put_in(&f.w, &on).is_err(), "version {src}");
+        assert_eq!(w.root(), before.root());
+    }
+}
+
+/// The same with 200 scripts of which each has had three versions, all of them on something, and nothing to be moved: every call looks at all types there ever were.
+#[test]
+#[ignore = "a measurement: run it alone, with --release --nocapture"]
+fn cost_of_going_in_with_many_scripts() {
+    let mut f = fx();
+    for n in 1_000..5_000 {
+        f.w.create(oid(n), None, TestKeys::new(1, 3).key(0), pe_world::GENESIS).unwrap();
+        f.w.insert(oid(n), Transform::at(Pos::ORIGIN)).unwrap();
+    }
+    for scripts in [0, 200] {
+        for k in 0..scripts {
+            let mut had: Option<[u8; 32]> = None;
+            for v in 0..3 {
+                let target = had.map_or(AssetTarget::New(0), AssetTarget::Existing);
+                let base = had.map(|a| f.w.modules()[&a].version);
+                ok(&run(&mut f.w, &mut f.a, &small(1_000 + 3 * k + v, target, base)));
+                let (script, version) = f.w.pending().iter().map(|(a, p)| (*a, p.v())).next().expect("it waits");
+                let vote = Op::AttestBuild { script, version, module: Hash([3; 32]) };
+                ok(&run(&mut f.w, &mut f.b, &tx(vec![vote])));
+                assert_eq!(f.w.end_frame(Frame(1)).activated.len(), 1);
+                had = Some(script);
+                if v == 2 {
+                    let on = 1_000 + k as u128;
+                    ok(&run(&mut f.w, &mut f.a, &tx(vec![set(on, tag_desc(&version).id(), vec![])])));
+                }
+            }
+        }
+        let all: BTreeSet<ObjectId> = (1_000..1_040).map(oid).collect();
+        let mut took: Vec<_> = (0..201)
+            .map(|_| {
+                let mut w = f.w.clone();
+                let t = std::time::Instant::now();
+                w.put_in(&f.w, &all).unwrap();
+                t.elapsed()
+            })
+            .collect();
+        took.sort();
+        println!("COST {scripts} scripts with three versions each: median {:?}, most {:?}", took[100], took[200]);
+    }
+}
+
+/// What it costs to put 40 things in where 4,000 have a script: as they are, and from before its new version. To be looked at, in release.
+#[test]
+#[ignore = "a measurement: run it alone, with --release --nocapture"]
+fn cost_of_going_in_after_a_new_version() {
+    for scripted in [false, true] {
+        let mut f = fx();
+        with_v1(&mut f);
+        for n in 1_000..5_000 {
+            f.w.create(oid(n), None, TestKeys::new(1, 3).key(0), pe_world::GENESIS).unwrap();
+            f.w.insert(oid(n), Transform::at(Pos::ORIGIN)).unwrap();
+        }
+        if scripted {
+            for some in (1_000..5_000).collect::<Vec<u128>>().chunks(100) {
+                let put = |n: &u128| [set(*n, tag(1), vec![]), set(*n, blink(1).id(), f32s(&[2.0, 0.5]))];
+                ok(&run(&mut f.w, &mut f.a, &tx(some.iter().flat_map(put).collect())));
+            }
+        }
+        let base = f.w.modules()[&asset()].version;
+        let t = commit(asset(), Some(base), 2, 1);
+        ok(&run(&mut f.w, &mut f.a, &t));
+        ok(&run(&mut f.w, &mut f.b, &attest_of(&t)));
+        let before = f.w.clone();
+        assert_eq!(f.w.end_frame(Frame(1)).activated.len(), 1);
+        let after = f.w.clone();
+        let all: BTreeSet<ObjectId> = (1_000..1_040).map(oid).collect();
+        for (what, from) in [("of the version that runs", &after), ("from before it started", &before)] {
+            let mut took: Vec<_> = (0..201)
+                .map(|_| {
+                    let mut w = after.clone();
+                    let t = std::time::Instant::now();
+                    w.put_in(from, &all).unwrap();
+                    t.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!("COST scripted {scripted}, {what}: median {:?}, most {:?}", took[100], took[200]);
+        }
+    }
 }
 
 /// A prediction that fails changes nothing and leaves the commit pending (not voided): a blocked re-key here.
@@ -3079,4 +3394,40 @@ fn cost_of_a_removal() {
         let plan = f.w.removal(&asset(), me).unwrap();
         println!("  the plan alone {:?}, {} go", t.elapsed(), plan.gone.len());
     }
+}
+
+/// Where nobody has all of the world, a script and what is done to an object come one after the other (7.9): together, whoever lacks
+/// the object could judge neither, and wouldn't have the script. Everybody refuses it alike, by its bytes. Red if it is taken: then
+/// only one of the two has the script.
+#[test]
+fn with_a_range_a_script_and_an_object_come_apart() {
+    let light = || set(LAMP, ids::LIGHT, bytemuck::bytes_of(&Light::default()).to_vec());
+    let together = || {
+        let mut t = first(1, 1);
+        t.ops.push(light());
+        t
+    };
+    let mut whole = fx();
+    ok(&run(&mut whole.w, &mut whole.a, &together()));
+
+    let mut all = fx();
+    pe_world::test_util::give_range(&mut all.w);
+    let mut lacks = fx();
+    lacks.w = all.w.part([oid(HAND)]).unwrap();
+    lacks.w.set_here(Here::only_from(pe_core::coords::MAX_LEVEL + 1));
+    let asks =
+        |t: Transaction| Transaction { preconditions: vec![pe_world::edit::Precondition::Exists(oid(LAMP))], ..t };
+    for f in [&mut all, &mut lacks] {
+        for t in [together(), asks(first(1, 1))] {
+            assert_eq!(refused(&run(&mut f.w, &mut f.b, &t)), Reason::Invalid { field: None });
+            assert!(f.w.pending().is_empty());
+        }
+        ok(&run(&mut f.w, &mut f.a, &first(1, 1)));
+        assert_eq!(f.w.pending().len(), 1);
+    }
+    let r = run(&mut all.w, &mut all.a, &tx(vec![light()]));
+    assert!(matches!(r.0, Outcome::Applied { .. }), "{:?}", r.0);
+    let r = run(&mut lacks.w, &mut lacks.a, &tx(vec![light()]));
+    assert!(matches!(r.0, Outcome::NotHere { .. }), "{:?}", r.0);
+    assert_eq!(lacks.w.pending(), all.w.pending());
 }

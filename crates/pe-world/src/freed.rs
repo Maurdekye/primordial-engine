@@ -10,14 +10,15 @@
 //!   then ([`World::free_late`]). Only for the one that was named: which of its parts had something hanging on them isn't known
 //!   to all. The oldest rows go first, past [`ROWS`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pe_core::{Frame, MemberKey, ObjectId};
 use pe_sim::Transform;
 
 use crate::apply::Footprint;
-use crate::together::{Brings, brings, brought, owner};
+use crate::dated::Dated;
+use crate::together::{Brings, brings, brought, owner, separates};
 use crate::world::World;
 
 /// Whose things a delete takes of what hangs below the one it names.
@@ -43,14 +44,14 @@ impl Whose {
 
 /// The step ([`World::steps`]) at which each was deleted last, and whose things it took along. Never [`Whose::Cleared`]: what an admin
 /// cleared, the maker's own row says ([`World::cleared`]).
-pub type Freed = BTreeMap<ObjectId, (u64, Whose)>;
+pub type Freed = Dated<Whose>;
 
 /// The most rows there are.
 pub const ROWS: usize = 65_536;
 
 /// The table's entries (6.6): the id `u128`, and the step `u64`, with the player's key behind it if only theirs went.
 pub(crate) fn entries(t: &Freed) -> Vec<(Vec<u8>, Vec<u8>)> {
-    t.iter().map(|(x, r)| (x.to_u128().to_le_bytes().to_vec(), row(*r))).collect()
+    t.iter().map(|(x, r)| (x.to_u128().to_le_bytes().to_vec(), row(r))).collect()
 }
 
 /// What the table has of one object.
@@ -74,7 +75,7 @@ pub(crate) fn row_from(v: &[u8]) -> Option<(u64, Whose)> {
 
 /// The table from its entries; `None` for any [`entries`] wouldn't write.
 pub(crate) fn from_entries(entries: &[(&[u8], &[u8])]) -> Option<Freed> {
-    let mut out = Freed::new();
+    let mut out = Freed::default();
     for (k, v) in entries {
         let id = ObjectId::from_u128(u128::from_le_bytes((*k).try_into().ok()?));
         if id.is_none() || out.insert(id, row_from(v)?).is_some() {
@@ -99,15 +100,20 @@ impl World {
         &self.freed
     }
 
-    /// Whether deleting `x` takes it apart: others may hang below it that don't come along, and nobody has to know of them.
+    /// Whether deleting `x` takes it apart: others may hang below it that don't come along, and nobody has to know of them. Nothing does where
+    /// everybody holds all of the domain: then all below goes with it, and is copied with it. The rows of domains that were saved
+    /// before still count ([`World::free_late`]).
     pub(crate) fn falls_apart(&self, x: ObjectId) -> bool {
-        self.in_parts() && !self.brings_all_below(x)
+        crate::here::SOME_LACK_PARTS && self.in_parts() && !self.brings_all_below(x)
     }
 
     /// What `x` brings along, as a thing or as a part of one.
-    fn along(&self, x: ObjectId) -> Brings {
+    pub(crate) fn along(&self, x: ObjectId) -> Brings {
         let s = &self.store;
-        if owner(s, x) == x { brings(s, x) } else { brings(s, x).max(Brings::Parts) }
+        match brings(s, x) {
+            b if owner(s, x) == x || separates(s, x) => b,
+            b => b.max(Brings::Parts),
+        }
     }
 
     /// What a copy of `x` takes, in the order in which the copies are numbered: `x`, then what is below it depth-first, children in
@@ -209,14 +215,8 @@ impl World {
     /// `x` was deleted at `frame` and fell apart.
     pub(crate) fn note_freed(&mut self, x: ObjectId, whose: Whose, frame: Frame) {
         let step = self.steps_before.saturating_add(frame.0);
-        let t = Arc::make_mut(&mut self.freed);
-        t.insert(x, (step, whose));
-        // One more at a time, so at most one goes: the oldest, and of several the first.
-        if t.len() > ROWS
-            && let Some(oldest) = t.iter().map(|(x, (step, _))| (*step, *x)).min()
-        {
-            t.remove(&oldest.1);
-        }
+        self.freed.insert(x, (step, whose));
+        self.freed.keep_newest(ROWS);
     }
 
     /// What was deleted since `ids` last took part, before they go on: `stood` says in which step that was, of each object here. One
@@ -228,7 +228,7 @@ impl World {
         if self.freed.is_empty() {
             return fp;
         }
-        let of = |x: ObjectId| self.freed.get(&x).copied();
+        let of = |x: ObjectId| self.freed.get(&x);
         let mut gone: Vec<(u64, ObjectId, Whose)> = Vec::new();
         for x in self.with_above(ids.iter().copied()) {
             gone.extend(of(x).filter(|(step, _)| *step > stood(x)).map(|(step, whose)| (step, x, whose)));
@@ -337,12 +337,12 @@ mod tests {
 
         let mut w = World::new(1, BlobStore::default());
         let full = (0..ROWS as u128).map(|n| (oid(n + 1), (100 + (n as u64 + 60_000) % 65_536, Whose::Anybodys)));
-        w.freed = Arc::new(full.collect());
+        w.freed = full.collect();
         w.note_freed(oid(1 << 90), Whose::Anybodys, Frame(200_000));
         assert!(w.freed.len() == ROWS && !w.freed.contains_key(&oid(5_537)), "the one from step 100 goes");
         // Of two from the same step the one with the lower id.
-        Arc::make_mut(&mut w.freed).insert(oid(9), (3, Whose::Anybodys));
-        Arc::make_mut(&mut w.freed).insert(oid(8), (3, Whose::Anybodys));
+        w.freed.insert(oid(9), (3, Whose::Anybodys));
+        w.freed.insert(oid(8), (3, Whose::Anybodys));
         w.note_freed(oid(8), Whose::Of(who), Frame(200_001));
         assert_eq!(w.freed.len(), ROWS, "a row written again is none more");
         w.note_freed(oid(1 << 91), Whose::Anybodys, Frame(200_001));

@@ -398,18 +398,17 @@ publishing rules.
   `scripts/candidate_checks.sh`: the workspace check, tier 1 against the candidate's parent, and the release suites
   the touched paths call for (pe-physics and box3d-rust; pe-replica with logic, unless tier 1 already ran those same
   tests; pe-app compiled as the kits build it, with the features of `scripts/friend-kit/features.txt`; pe-app with its ignored tests, the worker trial, the rows timed in wall time and, on Linux, the row that counts under
-  valgrind whether a step costs more beside a hundred resting towers). On each platform they run as four jobs side by side, `workspace`,
-  `engine`, `app` and `sim`; the script's header says which holds what. Without `--part` the script runs all four, one
+  valgrind whether a step costs more beside a hundred resting towers). On each platform they run as five jobs side by side, `workspace`,
+  `engine`, `app`, `sim` and `range`; the script's header says which holds what. Without `--part` the script runs the first four, one
   after another. pe-app's release tests are shared between `app` and `sim`, and the step `app-split` compares the
   lists the test programs print: a test that would run in neither, or twice, fails it. Tier 1 is shared between `workspace` and `engine` by one list in the script, and whatever the list
   doesn't name runs in `workspace`, so a new check can't fall between them. Each failed step is an error annotation naming its failing tests. GPU/VR and two-machine runs,
   and the landing itself (the gate, the fast-forward and main's hook), stay local.
-* **The games with a range** (`scripts/range_games.txt`, each with why it needs one) aren't required while regions are
-  switched off (coordinator, 2026-12-25): no player gets a domain with a range then. `sim` leaves them out, and
-  `--part range` runs them, one at a time. Only a game that sets a range itself may stand there. The step `range-known` fails
-  if one of them is no test any more or its name is part of another test's. **Once regions are switched on they are required
-  again, and green:** `range` goes into candidate.yml's list of parts. The step `regions-off` reads pe-app's `main.rs` and fails when
-  regions are on without that, and also when it can't tell. `scripts/test_range_games.sh` tests both.
+* **The games with a range** (`scripts/range_games.txt`, each with why it needs one) are required, since regions are
+  on. They are a part of their own, `range`, and run one at a time; `sim` leaves them out. Only a game that sets a range
+  itself may stand there. The step `range-known` fails if one of them is no test any more or its name is part of another
+  test's. The step `regions-off` reads pe-app's `main.rs` and fails when regions are on and candidate.yml's list of parts
+  doesn't have `range`, and also when it can't tell. `scripts/test_range_games.sh` tests both.
 * **Third-party builds are cached,** with GitHub's own cache. `.github/workflows/candidate-cache.yml` fills it on
   main, once for each lock file, toolchain and root manifest, and candidates only read it. It never holds a package
   built from this repository: `candidate_checks.sh --pass warm` deletes those and checks that none is left. GitHub

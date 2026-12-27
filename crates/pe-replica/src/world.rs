@@ -105,6 +105,8 @@ pub struct LogicFx {
     /// What each script that ran in this stage touched and read, for re-solve step 4's reach (in the order the
     /// scripts ran; [`ScriptTouch`]). Not world state.
     pub scripts: Vec<ScriptTouch>,
+    /// What ran, for others, if [`WorldModel::set_elsewhere`] asked for it. Not world state.
+    pub ran: crate::logic::Ran,
 }
 
 impl Effects {
@@ -570,6 +572,12 @@ pub trait WorldModel: Send {
     /// for each of a script's objects, so only a replica that reads it asks for it. No default: a wrapper that didn't pass
     /// it on would report no touches, and a re-solve would leave scripts out.
     fn report_touches(&mut self, on: bool);
+    /// What others say of runs in the next logic stage, which then says what ran in it ([`LogicFx::ran`]). No default, as for
+    /// [`Self::report_touches`]: without it a script that reaches out of a part of the world would stay a guess.
+    fn set_elsewhere(&mut self, said: Option<std::sync::Arc<crate::logic::Elsewhere>>);
+    /// The scripts of the next logic stage run as if all of the world were here, whatever is missing in this part of it: for whoever finds out by itself what they asked for that isn't, and steps the frame
+    /// once more with that ([`crate::replica::again`]). No default, as for [`Self::report_touches`]: without it such a script would stay a guess.
+    fn scripts_miss_nothing(&mut self);
     /// Each row of the modules table: its asset, its module (the metered bytes' hash, `author_module`) and its
     /// activation frame, for the replica's vote holds (S2 v1.7). Shared scripts only: a replica without a runner refuses
     /// to step a world that has any. A model without scripts, the default, has none.
@@ -705,6 +713,11 @@ pub trait WorldModel: Send {
     /// default: everybody has all of it, and signs its root.
     fn in_parts(&self) -> bool {
         false
+    }
+
+    /// (Regions, step R) Puts in what was signed as not found ([`pe_world::World::put_answer`]).
+    fn put_answer(&mut self, a: &pe_world::sought::Answer) {
+        let _ = a;
     }
 
     /// (Regions, step 3d) From here on no time runs because of `who`, who is gone.
@@ -895,6 +908,11 @@ pub trait WorldModel: Send {
     }
     /// Notes what the body rows were written from.
     fn note_rows(&mut self, _of: Option<RowsOf>) {}
+    /// How often something an edit made took the place of something here with the same id (world-model.md 2.1), in every copy and re-run
+    /// together. No honest edit does that, so anything but 0 is somebody's trick or a fault of ours.
+    fn pushed_out(&self) -> u64 {
+        0
+    }
     /// The objects that came back since the last write of the body rows and have none until the next cut, whether or not the
     /// physics noticed. Every write of the rows empties it, a `save()` carries it.
     fn brought_back(&self) -> Arc<BTreeSet<ObjectId>> {

@@ -280,15 +280,19 @@ pub struct World {
     /// What admins said of joining histories ([`crate::agreed`]).
     pub(crate) agreed: Arc<crate::agreed::All>,
     /// What was called back from wherever it was ([`crate::called`]).
-    pub(crate) called: Arc<crate::called::Called>,
+    pub(crate) called: crate::called::Called,
     /// What was deleted while others might hang on it elsewhere ([`crate::freed`]).
-    pub(crate) freed: Arc<crate::freed::Freed>,
+    pub(crate) freed: crate::freed::Freed,
     /// What the physics said to the arrival that is being applied ([`World::apply_arrival`]). Not state.
     pub(crate) found: Option<Option<usize>>,
     /// What happened to each object ([`crate::happened`]); nothing in a world that is there whole for everybody.
     pub(crate) happened: crate::happened::Traces,
     /// Since when groups stand still ([`crate::still`]); nothing in a world that is there whole for everybody.
     pub(crate) stops: crate::still::Stops,
+    /// What each object looked for and nobody had ([`crate::sought`]); nothing in a world that is there whole for everybody.
+    pub(crate) sought: crate::sought::Sought,
+    /// What was signed lately of that. Not state ([`crate::sought`]).
+    pub(crate) answers: Arc<std::collections::BTreeSet<crate::sought::Answer>>,
     /// Who is in range of what ([`crate::presence`]); nothing in a world that is there whole for everybody.
     pub(crate) present: crate::presence::Present,
     /// How the next edit's count cap is judged ([`crate::apply::Caps`]). Not state: always `Judge` between entries.
@@ -313,11 +317,15 @@ pub struct World {
     pub(crate) here: crate::here::Here,
     /// What of it is a guess, since something it took isn't here. Not state, and carried by a clone, as `here` is.
     pub(crate) open: Arc<crate::open::Open>,
+    /// What of it is only a copy of how it was somewhere else ([`World::is_old`]), and what of that a guess here rests on. Not state, and carried by a clone.
+    pub(crate) old: crate::old::Old,
     /// The things of which only what hangs above something else is here, each with the level of its real cell
     /// ([`World::alone`]). Not state, and carried by a clone, too.
     pub(crate) alone: Arc<BTreeMap<ObjectId, i32>>,
     /// Where its objects belong, shared by every copy of this world ([`World::places`]). Not state.
     pub(crate) followed: crate::open::Followed,
+    /// How many shapes lie in each cell, shared likewise ([`World::shapes_in`]). Not state.
+    pub(crate) shapes: crate::shapes::ShapesByCell,
     /// Which renderers draw with a material ([`crate::drawn_with`]), shared and made the same way.
     pub(crate) drawn_with: crate::drawn_with::DrawnWith,
     /// The commits still waiting that this frame's removals took with their scripts (7.9a), for the same report. Not
@@ -393,11 +401,13 @@ impl World {
             cleared: Arc::default(),
             arrivals: Arc::default(),
             agreed: Arc::default(),
-            called: Arc::default(),
-            freed: Arc::default(),
+            called: Default::default(),
+            freed: Default::default(),
             found: None,
             happened: Default::default(),
             stops: Default::default(),
+            sought: Default::default(),
+            answers: Arc::default(),
             present: crate::presence::Present::default(),
             caps: crate::apply::Caps::Judge,
             input_seq: (Frame(0), 0),
@@ -406,8 +416,10 @@ impl World {
             near: crate::near::Near::default(),
             here: Default::default(),
             open: Arc::default(),
+            old: Default::default(),
             alone: Arc::default(),
             followed: Default::default(),
+            shapes: Default::default(),
             drawn_with: Default::default(),
             removed_commits: Vec::new(),
             script_left: false,
@@ -616,6 +628,11 @@ impl World {
     pub fn tombstone(&self, id: ObjectId) -> Option<&Tombstone> {
         self.store.note(pe_sim::StoreRead::Exists(id));
         self.tombstones.get(&id).map(|t| &**t)
+    }
+
+    /// The cell that `id` went from, if it is gone and had one.
+    pub(crate) fn tombstone_cell(&self, id: ObjectId) -> Option<pe_core::coords::CellKey> {
+        self.tombstones.cell_of(&id)
     }
 
     /// Creates an object under `parent` (last among its children), or as a root. Trusted: genesis, tests, and

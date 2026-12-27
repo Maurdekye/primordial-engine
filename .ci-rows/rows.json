@@ -1,0 +1,35 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "8ffab2b03b8bff740651067b5aa4e2b6366b6d4d",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "sim::tests::diag_who_gets_in_a_second_time"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "one 2",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "1b9310c29e5a10273ebc45165b37fd681ad43277",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "apart::tests::an_answer_that_waits_in_the_line_isn_t_given_twice"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}

@@ -1963,7 +1963,8 @@ pub struct MemberHook {
     /// and whoever was just let in.
     met: Met,
     /// The peers whose link came up since this hook started. A link that drops stays here: pe-net redials an
-    /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up.
+    /// established link itself (transport.md 6.5), so the mesh's dials are only for links that never came up, and for those that it gave up
+    /// or that one of the two refused after that.
     linked: BTreeSet<MemberKey>,
     /// The peers whose link is up, as far as this hook has heard: one up before it started is missing here, and pe-net
     /// skips the dials to it.
@@ -2006,6 +2007,8 @@ pub struct MemberHook {
     browse_last: Option<(bool, bool, Vec<MemberKey>)>,
     /// (Q6) Keys an admin kicked or the game split from (removed for cause), undone kicks taken out again.
     removed_for_cause: BTreeSet<MemberKey>,
+    /// Those of them who haven't been let in again or left since: who is out by a kick, and not by a leave of their own.
+    kicked: BTreeSet<MemberKey>,
     /// (Remembered domains) The lasting id of the world this session is of (its genesis record's), once set
     /// ([`MemberHook::set_domain`]): the people this hook learns are noted as that domain's (crate::domains).
     domain: Option<crate::domains::DomainId>,
@@ -2273,6 +2276,7 @@ impl MemberHook {
             browse_offered: false,
             browse_last: None,
             removed_for_cause: BTreeSet::new(),
+            kicked: BTreeSet::new(),
             domain: None,
             came: crate::domains::How::Welcomed,
             joined: None,
@@ -2504,19 +2508,34 @@ impl MemberHook {
         self.command(Command::Admit { peer, welcome });
     }
 
+    /// A new present set (a join or a leave): pe-net's clock counts, and takes rendezvous from, its members. The first one
+    /// is what the session started with, given already. Watched by its revision (no epochs in F6).
+    ///
+    /// Whoever left and dials again at once is never told that they were removed. So pe-net hears that they are gone
+    /// before their new game is welcomed, and a return of theirs that began while they still counted is refused first,
+    /// for its own reason, and dials again. Whoever was kicked meanwhile is told so, and doesn't: a kick is no
+    /// ban, and they would be back seconds later without knowing why (@engine-architect).
+    fn tell_members(&mut self, agree: &dyn Agreement) {
+        let rev = agree.present_rev();
+        if self.clock_rev.replace(rev).is_none_or(|r| r == rev) {
+            return;
+        }
+        let members = agree.present();
+        if let Some(i) = &mut self.inviter {
+            i.end_moved(agree, &self.kicked);
+        }
+        self.act(&members);
+        // While this machine invites, its list keeps the joiners whose clocks are ready here: one dropped reads to
+        // pe-net as removed, its link closed mid-join (M2 F6 A; two joins at once, one changing the present set).
+        let list = clock_list(self.inviter.as_ref(), &members, self.me);
+        self.command(Command::SetClockMembers(list));
+    }
+
     /// The joiners' bookkeeping once a tick: an introduction from an admin member admits a held dial; a held dial past
     /// [`HOLD`] is refused; a joiner still not a member [`PENDING`] after its admission is closed.
     fn tick_joiners(&mut self, introduced: Vec<(MemberKey, MemberKey)>, agree: &dyn Agreement) {
         let (now, members) = (self.now, agree.present());
-        // A new present set (a join or a leave): pe-net's clock counts, and takes rendezvous from, its members. The
-        // first tick's is what the session started with, given already. Watched by its revision (no epochs in F6).
-        let rev = agree.present_rev();
-        if self.clock_rev.replace(rev).is_some_and(|r| r != rev) {
-            // While this machine invites, its list keeps the joiners whose clocks are ready here: one dropped reads to
-            // pe-net as removed, its link closed mid-join (M2 F6 A; two joins at once, one changing the present set).
-            let list = clock_list(self.inviter.as_ref(), &members, self.me);
-            self.command(Command::SetClockMembers(list));
-        }
+        self.tell_members(agree);
         // This tick's introductions, and those kept from earlier ticks.
         let fresh = !introduced.is_empty();
         let mut intros = std::mem::take(&mut self.unjudged);
@@ -2857,6 +2876,19 @@ impl NetHook for MemberHook {
         rate_hz: u64,
         now: HostTime,
     ) {
+        for e in events {
+            use pe_seams::{AgreeEvent as E, RemoveReason as Why};
+            match e {
+                E::Kicked { member, undone: false, reason: Why::Admin | Why::Split, .. } => {
+                    self.kicked.insert(*member);
+                }
+                E::Kicked { member, .. }
+                | E::Left { member, undone: false, .. }
+                | E::Joined { member, undone: false, .. }
+                | E::Returned { member, undone: false, .. } => _ = self.kicked.remove(member),
+                _ => {}
+            }
+        }
         // (Q6) Keys removed for cause: an admin's kick or the game's split, not a leave, a departure or a vote.
         for e in events {
             if let pe_seams::AgreeEvent::Kicked { member, undone, reason, .. } = e
@@ -2915,6 +2947,7 @@ impl NetHook for MemberHook {
             (pairs.iter())
                 .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
         };
+        i.have_stated(&|k| agree.newest_stated(k));
         i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
         let members = agree.present();
         self.act(&members);
@@ -2929,6 +2962,8 @@ impl NetHook for MemberHook {
     fn on_event(&mut self, event: &NetEvent, agree: &mut dyn Agreement, world: &dyn WorldFacts) {
         match event {
             NetEvent::JoinRequest { peer, hello, from, game } => {
+                // Before anybody is welcomed: a list that drops them, given after it, would close the new link as a removal.
+                self.tell_members(&*agree);
                 let (peer, members, now) = (*peer, agree.present(), self.now);
                 // Its token: pe-net's dial puts the invite's id there (invite-only). Its addresses, for the welcome's
                 // members once it is one: a join by invite has no reply to take them from. pe-net raised this
@@ -3068,6 +3103,10 @@ impl NetHook for MemberHook {
                     self.split_steps(steps);
                 }
                 _ => {}
+            }
+            // Nobody redials that one, and the mesh does so sooner than [`UNLINKED_GAP`] (case 26, batch 522).
+            if let Lifecycle::Refused { peer, .. } | Lifecycle::Lost { peer } = &l {
+                self.linked.remove(peer);
             }
             if let Lifecycle::Refused { peer, refusal, by_me: false } = &l
                 && refusal.code == CloseCode::NotAdmitted
@@ -4543,6 +4582,125 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             assert_eq!(news, Some(usize::from(case != Case::Since)), "{case:?}: told that B came back");
+        }
+    }
+
+    /// (Batch 1066, `whoever_was_apart_for_too_long_joins_the_others_again`) B leaves, and its new game dials D at once. It
+    /// comes in if B is gone by then, though D's network hasn't heard of that yet; and if B still counts and is gone right
+    /// after, it reads that the players changed, on which it dials again by itself. It never reads that it was removed. Red
+    /// with the network told only at the next tick (the first), or before the return is refused (the second).
+    ///
+    /// Only if an admin kicked B while its return was under way it reads that, and doesn't dial again by itself. Red if that
+    /// goes the way of a leave, also where B had just said that it is ready, and if the words of a closed link have it dial
+    /// again (@chunks-reviewer).
+    #[test]
+    fn whoever_leaves_and_comes_back_at_once_is_never_told_they_were_removed() {
+        struct Empty;
+        impl WorldFacts for Empty {
+            fn holds_scripts(&self) -> bool {
+                false
+            }
+            fn join_scripts(&self) -> Vec<JoinScript> {
+                Vec::new()
+            }
+        }
+        for (counts, kicked, ready) in
+            [(false, false, false), (true, false, false), (true, false, true), (true, true, false), (true, true, true)]
+        {
+            let (mut d, mut b, mut hook, mut node) = awaiting_donor(false);
+            let (me, them) = (d.me, b.me);
+            let (_, invite, _, g) = a_running_welcome();
+            let invite = Invite { tag: d.tag(), key: me.0, addrs: d.addrs.clone(), pin: None, ..invite };
+            let (_replies, taken) = std::sync::mpsc::channel();
+            hook.inviter = Some(Inviter::new(me, g.line(), invite.clone(), taken, crate::join::T_JOIN));
+            hook.mesh = None;
+            let admin = pe_seams::ROLE_ADMIN | 1;
+            let mut both = vec![(me, admin), (them, 1)];
+            both.sort();
+            Agreement::rebase(&mut node, pe_seams::Frame(600), &rights(&both), &[]).expect("a base");
+            d.command(Command::SetClockMembers(vec![them])).unwrap();
+            hook.on_tick(hook.now, &mut node, &Empty);
+            let leaves = |node: &mut Node| {
+                Agreement::rebase(node, pe_seams::Frame(650), &rights(&[(me, admin)]), &[]).expect("a base");
+                assert_eq!(node.present(), [me]);
+            };
+            if !counts {
+                leaves(&mut node);
+            }
+            let mut news = b.handle.control().unwrap().unwrap();
+            b.dial(&invite).unwrap();
+            let until = Instant::now() + Duration::from_secs(10);
+            let (mut asked, mut up, mut refused) = (false, None::<Instant>, None);
+            while refused.is_none() && up.is_none_or(|t| t.elapsed() < Duration::from_millis(500)) {
+                assert!(Instant::now() < until, "counts {counts}: asked {asked}, up {}", up.is_some());
+                for e in b.handle.events() {
+                    match e {
+                        NetEvent::JoinRequest { peer, .. } => {
+                            b.command(Command::Admit { peer, welcome: hook.welcome.clone() }).unwrap();
+                        }
+                        NetEvent::LinkUp { .. } => up = Some(Instant::now()),
+                        _ => {}
+                    }
+                }
+                for e in d.handle.events() {
+                    // As pe-net says of a member's new game.
+                    let e = match e {
+                        NetEvent::JoinRequest { peer, hello, from, .. } if counts => {
+                            NetEvent::JoinRequest { peer, hello, from, game: pe_seams::PeerGame::Other }
+                        }
+                        e => e,
+                    };
+                    hook.on_event(&e, &mut node, &Empty);
+                    if matches!(e, NetEvent::JoinRequest { .. }) && !std::mem::replace(&mut asked, true) {
+                        let i = hook.inviter.as_ref().expect("D invites");
+                        assert!(i.join_of(them).is_some(), "counts {counts}: D takes it");
+                        if ready {
+                            hook.claim(them, &AppMsg::JoinReady.encode(), hook.now, &node);
+                            let i = hook.inviter.as_ref().expect("D invites");
+                            assert_eq!(
+                                i.join_of(them).map(|j| j.0),
+                                Some(crate::join::Step::Ready),
+                                "D's clock list has it"
+                            );
+                        }
+                        if counts {
+                            leaves(&mut node);
+                            let at = pe_seams::Frame(640);
+                            let why = pe_seams::RemoveReason::Admin;
+                            let e = match kicked {
+                                true => pe_seams::AgreeEvent::Kicked { member: them, at, undone: false, reason: why },
+                                false => pe_seams::AgreeEvent::Left { member: them, at, undone: false },
+                            };
+                            hook.on_agree_events(&[e], &node, at, u64::from(RATE.hz()), hook.now);
+                        }
+                        hook.on_tick(hook.now, &mut node, &Empty);
+                    }
+                }
+                while let Some(l) = news.poll_lifecycle() {
+                    if let Lifecycle::Refused { refusal, by_me: false, .. } = l {
+                        refused = Some((refusal.code, refusal.detail));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // As B's join says it after D's welcome, and before.
+            let again = |code: CloseCode, why: &str| {
+                let before = NetError::Refused(format!("{code:?}: {why}"));
+                let after = closed_refusing(&Refusal { code, detail: why.into() });
+                [before, after].map(crate::session::dials_again)
+            };
+            if kicked {
+                let (code, why) = refused.expect("its return can't go on");
+                assert_eq!((code, &*why), (CloseCode::Removed, pe_net::lifecycle::REMOVED), "ready {ready}");
+                assert_eq!(again(code, &why), [false; 2], "a kick is a kick");
+            } else if counts {
+                let (code, why) = refused.expect("its return can't go on");
+                assert_eq!(code, CloseCode::NotAdmitted, "{why}");
+                assert!(why.contains(crate::join::PLAYERS_CHANGED), "{why}");
+                assert_eq!(again(code, &why), [true; 2]);
+            } else {
+                assert_eq!(refused, None, "B is in");
+            }
         }
     }
 

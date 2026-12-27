@@ -155,6 +155,13 @@ impl WorldView {
         WorldView { part, ..WorldView::new(snap, me) }
     }
 
+    /// The same where somebody may lack a part of the domain ([`Part::within`]).
+    #[cfg(test)]
+    pub(crate) fn within(snap: Arc<WorldSnapshot>, me: Option<ObjectId>, who: MemberId) -> WorldView {
+        let part = Part::within(&snap, Some(who.into())).map(Arc::new);
+        WorldView { part, ..WorldView::new(snap, me) }
+    }
+
     /// The same, with when each object that isn't here was last.
     pub(crate) fn knowing(mut self, seen: &Arc<crate::seen::Seen>) -> WorldView {
         if let Some(p) = self.part.as_mut().and_then(Arc::get_mut) {

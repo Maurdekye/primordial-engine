@@ -816,9 +816,14 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
                 Ok(())
             }
             13 => {
-                // A repair: the objects that differ from another state come in from it, and nothing else.
+                // A repair: the objects that differ from another state come in from it, and nothing else. One by one, or all
+                // at once, even with others that are the same.
                 let there = &kept[below(kept.len())];
-                for id in there.records_differ(&s) {
+                let differ = there.records_differ(&s);
+                let mut all = s.clone();
+                let more = ids.iter().copied().filter(|x| !differ.contains(x) && below(4) == 0).collect::<Vec<_>>();
+                all.import_from(there, &[&more[..], &differ[..]].concat());
+                for id in differ {
                     if there.exists(id) {
                         s.import_object(id, &there.node(id), &there.object_rows(id)).expect("a record it had");
                     } else {
@@ -826,6 +831,12 @@ fn maintenance_passes_match_ones_that_keep_nothing() {
                     }
                 }
                 assert_eq!(s.records_differ(there), []);
+                assert_eq!((all.records_differ(there), all.state_hash()), (vec![], s.state_hash()));
+                let listed = all.objects().collect::<Vec<_>>().into_iter().all(|x| all.check_links(x));
+                assert!(listed, "every object is listed where it is");
+                if below(2) == 0 {
+                    s = all;
+                }
                 Ok(())
             }
             14 | 15 => {
