@@ -1,0 +1,22 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "92a95f74be35cbd810738bc68fd7c82d2a537ee5",
+   "crates": [
+    "pe-seams",
+    "pe-world",
+    "pe-replica",
+    "pe-diverge",
+    "pe-app",
+    "pe-api",
+    "pe-agree",
+    "pe-harness"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  }
+ ]
+}
