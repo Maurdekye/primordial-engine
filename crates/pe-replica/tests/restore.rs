@@ -7849,6 +7849,21 @@ fn a_late_chain_of_its_own_doesn_t_stop_signing_while_its_re_run_runs() {
     assert_eq!(differ, 0, "the smaller set never reads as the whole one");
 }
 
+/// Whoever takes in a whole signed world was there already, so their rounds wait for nothing that is still coming. Red with every world that comes from somebody else waiting.
+#[test]
+fn after_an_import_nothing_waits_for_what_was_done_before() {
+    let to = 1_400;
+    let (mut live, mut s) = path_pit(to, &|_| Vec::new());
+    sign_through(&mut live, &mut s, 2, 100, None);
+    let (mut donor, mut d, _) = small_pit_signing(to, 16, 10_000, None, None, K);
+    donor.advance(Frame(100), &mut d);
+    let c = cut_at(&d, 900, 96);
+    let import = full_import(&mut donor, &mut d, &c);
+    let (e, root) = (import.cut.at.frame, import.target_root);
+    assert_eq!(live.import_signed(e, root, import, &s), Ok(root), "the import");
+    assert_eq!(live.loads(), (false, None));
+}
+
 /// The same on a state that didn't step all of its own entries (@fable-reviewer's ask): what each chain's next entry
 /// links to has to come with it. After an import, the first live entry of each of the pit's chains links to the
 /// import's head. A late chain's re-run doesn't stop the signing then either. Red if the import's heads aren't linked:
@@ -8504,6 +8519,16 @@ fn a_hole_held_past_t_join_counts_once_and_signing_resumes_when_it_fills() {
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].0, chain, "it names the chain");
     assert!(stale[0].3 > Frame(84) && stale[0].3 <= Frame(100), "since the first frame it held: {:?}", stale[0].3);
+    // For the log: whose it is and which one, once.
+    let gap = pe_seams::LastingGap {
+        author: Some(held.entry.author),
+        chain,
+        lacks: (held.entry.seq, held.entry.seq),
+        since: stale[0].3,
+        is_here: false,
+    };
+    assert_eq!(live.take_lasting_gaps(), [gap]);
+    assert_eq!(live.take_lasting_gaps(), []);
     // Its re-run steps from below 60 at a few frames per advance more than the live line: it catches up in ~330.
     let after = sign_through(&mut live, &mut s, 1952, 2950, Some((1952, held)));
     assert!(live.reruns().swaps >= 1, "the entry's re-run swapped in: {:?}", live.reruns());

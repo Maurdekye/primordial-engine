@@ -6,7 +6,7 @@ use pe_core::{Frame, Hash, MemberKey, ObjectId, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, CutImport, DomainId, GuestLimit, Note, Outcome, PhysicsImage, Reason, Tree, Version};
 use pe_sim::{ComponentDesc, ComponentId, Transform};
-use pe_world::components::{Active, Protection};
+use pe_world::components::{Active, Protection, SimSize};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, AssetTarget, Op, Row, Target, Transaction};
 use pe_world::preset::home::home_on;
@@ -163,6 +163,47 @@ fn a_shader_is_there_with_its_commit_and_nobody_waits_for_it() {
         f.w.end_frame(Frame(k));
     }
     assert_eq!(f.shader(), (a, version));
+}
+
+/// A place goes back to a version from before the shader on a pond was changed (world-model.md 7.8c). The pond keeps its inputs as they are now,
+/// and a small picture among them travels along. Red with what travels looked up in the version alone: the edit is refused.
+#[test]
+fn a_pond_comes_back_with_its_picture_though_its_shader_was_changed_since() {
+    use pe_world::back::{Back, Place};
+    let mut f = fx();
+    // One with an id like any that an edit makes.
+    let pond = oid((1 << 100) + POND);
+    f.w.create(pond, None, f.keys[0], GENESIS).unwrap();
+    f.w.insert(pond, Transform::at(Pos::ORIGIN)).unwrap();
+    f.w.insert(pond, SimSize { metres: 1.0 }).unwrap();
+    let put = |component, bytes| {
+        let row = Row { component, instance: 0, bytes };
+        Op::SetRow { id: Target::Existing(pond), row }
+    };
+    f.run(1, vec![commit(AssetTarget::New(0), None, &water(2))]).unwrap();
+    f.run(1, vec![put(desc(&water(2)).id(), [&f32s(&[0.1, 0.2, 0.3])[..], &[0; 4]].concat())]).unwrap();
+    f.end();
+    let was = f.w.clone();
+    f.over(1, &water(3)).unwrap();
+    f.end();
+    let picture = b"a small one".to_vec();
+    let inputs = [&f32s(&[0.1, 0.2, 0.3])[..], &[0; 4], bytemuck::bytes_of(&BlobRef::of(&picture))].concat();
+    let away = Transform::at(Pos::ORIGIN.checked_add(pe_core::Offset([3.0, 0.0, 0.0])).unwrap());
+    let moves = put(ComponentId::TRANSFORM, bytemuck::bytes_of(&away).to_vec());
+    let mut signs = |w: &mut World, who: usize, t: &Transaction| {
+        let e = f.who[who].next(Class::Edit, Frame(1), Bytes::from(t.encode()));
+        let out = w.apply_edit(Frame(1), &e).0;
+        assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+    };
+    let t = Transaction { inline: vec![picture.clone()], ..tx(vec![put(desc(&water(3)).id(), inputs.clone()), moves]) };
+    signs(&mut f.w, 1, &t);
+    let cells = [was.places().cell(pond).expect("a place")];
+    let of = Place { cells: &cells, parted: 1_000, removed: &[], piles: &[] };
+    let back = Back::of(&f.w, &was, &of);
+    assert_eq!((back.back, back.skipped, &back.portions[0].edit.inline), (1, 1, &vec![picture]));
+    signs(&mut f.w, 0, &back.portions[0].edit);
+    assert_eq!(f.w.store().get_raw(desc(&water(3)).id(), pond), Some(&inputs[..]));
+    assert!(Back::of(&f.w, &was, &of).is_empty(), "it is back");
 }
 
 /// The next version takes the old one's rows along: what the author set stays, what is new starts at its default, and a

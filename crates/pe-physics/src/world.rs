@@ -966,7 +966,7 @@ impl PhysicsWorld {
     }
 
     /// The keys of the joints on Box3D's body `b`.
-    fn joints_on(&self, b: i32) -> Vec<JointKey> {
+    pub(crate) fn joints_on(&self, b: i32) -> Vec<JointKey> {
         let mut out = Vec::new();
         let mut at = self.world.bodies[b as usize].head_joint_key;
         while at != -1 {

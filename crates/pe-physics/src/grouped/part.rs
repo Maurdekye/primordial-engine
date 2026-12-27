@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use box3d_rust::group::{GroupRef, GroupShape};
 use box3d_rust::group_bytes::{
-    Geometries, put_bytes, read_body, read_geometry, read_group, take_bytes, write_body, write_geometry, write_group,
+    Geometries, GroupOrder, put_bytes, read_body, read_geometry, read_group, take_bytes, write_body, write_geometry,
+    write_group,
 };
 use box3d_rust::id_free::read_world_record;
 use box3d_rust::recording::{GeometryRegistry, RecBuffer, SnapReader};
@@ -92,10 +93,20 @@ fn put_ids(buf: &mut RecBuffer, ids: &[ObjectId]) {
 }
 
 fn write_saved(buf: &mut RecBuffer, g: &BodyGroup, registry: &mut GeometryRegistry) -> Option<()> {
+    // The group has its static bodies and its joints as Box3D's slots go: the same group elsewhere has them otherwise.
+    let in_order = |n: usize, of: &dyn Fn(usize) -> u128| {
+        let mut all: Vec<usize> = (0..n).collect();
+        all.sort_by_key(|&at| of(at));
+        all
+    };
+    let by_id = in_order(g.statics.len(), &|s| g.statics[s].to_u128());
+    let joints = in_order(g.joints.len(), &|j| u128::from(g.joints[j].0.0));
+    let mut statics = vec![0; by_id.len()];
+    by_id.iter().enumerate().for_each(|(to, &from)| statics[from] = to);
     put_ids(buf, &g.objects);
-    put_ids(buf, &g.statics);
-    write_group(buf, &g.image, registry)?;
-    for &(key, kind) in &g.joints {
+    put_ids(buf, &by_id.iter().map(|&s| g.statics[s]).collect::<Vec<_>>());
+    write_group(buf, &g.image, &GroupOrder { statics: &statics, joints: &joints }, registry)?;
+    for &(key, kind) in joints.iter().map(|&j| &g.joints[j]) {
         buf.append_u64(key.0);
         buf.append_u8(kind as u8);
     }

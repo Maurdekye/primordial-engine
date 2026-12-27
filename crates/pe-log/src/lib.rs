@@ -321,8 +321,9 @@ impl ChainLog {
         }
         chain.pruned_high = Some(chain.pruned_high.map_or(stamp, |h| h.max(stamp)));
         let gap = chain.last_pruned.is_some_and(|l| stamp.0 > l.0.saturating_add(CHECKPOINT_GAP));
-        let span =
-            chain.checkpoints.values().next_back().is_some_and(|c| stamp.0 > c.0.saturating_add(CHECKPOINT_SPAN));
+        // From the last one at or below it: what was held back is pruned long after what came later (@chunks-reviewer).
+        let below = chain.checkpoints.range(..=seq).next_back();
+        let span = below.is_none_or(|(_, c)| stamp.0 > c.0.saturating_add(CHECKPOINT_SPAN));
         chain.last_pruned = Some(chain.last_pruned.map_or(stamp, |l| l.max(stamp)));
         if chain.checkpoints.is_empty() || seq.is_multiple_of(CHECKPOINT_EVERY) || gap || span {
             let at = chain.checkpoints.entry(seq).or_insert(stamp);
@@ -406,6 +407,18 @@ impl ChainLog {
             return None;
         }
         (c.checkpoints.range(..=seq).next_back()).or_else(|| c.checkpoints.iter().next()).map(|(_, f)| *f)
+    }
+
+    /// The last pruned entry of chain `key` up to `seq` whose stamp is kept and lies below `before`: its seq and stamp.
+    pub fn checkpoint_at(&self, key: &ChainKey, seq: u64, before: Option<Frame>) -> Option<(u64, Frame)> {
+        let kept = self.chains.get(key)?.checkpoints.range(..=seq).rev();
+        kept.map(|(s, f)| (*s, *f)).find(|(_, f)| before.is_none_or(|b| *f < b))
+    }
+
+    /// The first one past `seq` whose stamp is kept.
+    pub fn checkpoint_after(&self, key: &ChainKey, seq: u64) -> Option<(u64, Frame)> {
+        let kept = &self.chains.get(key)?.checkpoints;
+        kept.range(seq.saturating_add(1)..).next().map(|(s, f)| (*s, *f))
     }
 
     /// (M3 A8, own-log) Pruned entry `seq` of chain `key` is stamped `at`, as read back from disk:

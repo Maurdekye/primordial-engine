@@ -393,6 +393,9 @@ fn run(start: &State, ran: &BTreeMap<i64, u64>, d: &Doings) -> Run {
             touched.into_iter().map(|(id, (lo, hi))| Change { id: oid(id), from: Frame(f), lo: pos(lo), hi: pos(hi) });
         w.noted.changed.extend(changed);
         for id in touched_ids {
+            if let Some(t) = states.last().and_then(|s: &State| s.things.get(&id)) {
+                w.noted.lay_first.entry(oid(id)).or_insert((Frame(f), cell(cell_of(t.x))));
+            }
             let now = w.s.things.get(&id).map(|t| cell(cell_of(t.x)));
             // Also one placed and pushed on in the same frame: every cell it lay in.
             let lay = w.noted.lay.entry(oid(id)).or_default();
@@ -405,7 +408,9 @@ fn run(start: &State, ran: &BTreeMap<i64, u64>, d: &Doings) -> Run {
     }
     for c in 0..CELLS {
         let happened: Vec<_> = w.noted.happened.iter().filter(|h| h.0 == cell(c)).collect();
-        let hash = hash_of(&(in_cell(&w.s, c), happened));
+        let is = in_cell(&w.s, c);
+        let empty = is.0.is_empty() && is.1.is_empty() && happened.is_empty();
+        let hash = if empty { Noted::nothing() } else { hash_of(&(is, happened)) };
         w.noted.now.insert(cell(c), hash);
     }
     Run { states, noted: w.noted }
@@ -540,7 +545,8 @@ fn doings(r: &mut Random, n: u8) -> Doings {
 struct Tally {
     same: u32,
     one: u32,
-    join: u32,
+    /// Cells in which time stood on both sides and something came in on each, worked out again.
+    threw: u32,
     again: u32,
     /// Worked out again, though one side had it right.
     needless: u32,
@@ -611,9 +617,14 @@ fn check(seed: u64, without: Option<Left>, tally: &mut Tally) {
         match verdict(c) {
             None | Some(Verdict::Same) => tally.same += 1,
             Some(Verdict::From(_)) => tally.one += 1,
-            Some(Verdict::Join) => tally.join += 1,
             Some(Verdict::Again { .. }) => {
                 tally.again += 1;
+                let threw = |r: &Run| {
+                    let ran = (r.noted.present.iter().any(|p| p.0 == cell(c)))
+                        || r.noted.groups.iter().any(|g| g.0.contains(&cell(c)));
+                    !ran && r.noted.happened.iter().any(|h| h.0 == cell(c))
+                };
+                tally.threw += u32::from(runs.iter().all(threw));
                 let right = |r: &Run| (0..=last).all(|f| in_cell(&r.states[f], c) == in_cell(&truth.states[f], c));
                 tally.needless += u32::from(runs.iter().any(right));
             }
@@ -621,15 +632,11 @@ fn check(seed: u64, without: Option<Left>, tally: &mut Tally) {
     }
     // Up to the start of which frame a side has to have the cell right.
     let until = |x: usize, c: i64| match verdict(c) {
-        None | Some(Verdict::Same | Verdict::Join) => Some(last),
+        None | Some(Verdict::Same) => Some(last),
         Some(Verdict::From(who)) => (who as usize == x).then_some(last),
         Some(Verdict::Again { from, .. }) => Some(from.0 as usize),
     };
-    let differs = |x: usize, f: usize, c: i64| {
-        let (here, there) = (in_cell(&runs[x].states[f], c), in_cell(&truth.states[f], c));
-        // What the other side has waiting beside it comes along in the end.
-        here.0 != there.0 || verdict(c) != Some(Verdict::Join) && here.1 != there.1
-    };
+    let differs = |x: usize, f: usize, c: i64| in_cell(&runs[x].states[f], c) != in_cell(&truth.states[f], c);
     // Whoever takes a cell over goes by the side it's from.
     let of = |x: usize, c: i64| if let Some(Verdict::From(who)) = verdict(c) { who as usize } else { x };
     // What came along, the same for both sides: a cell from the one can lead to a cell from the other.
@@ -750,15 +757,15 @@ fn in_random_worlds_what_is_taken_over_is_right() {
     for seed in 1..=WORLDS {
         check(seed, None, &mut tally);
     }
-    let Tally { same, one, join, again, needless, grown, through, across, wrong } = &tally;
+    let Tally { same, one, threw, again, needless, grown, through, across, wrong } = &tally;
     println!(
-        "{same} the same, {one} from one side, {join} joined, {again} again, {needless} of those needlessly; {grown} came \
-         along, {through} by what only passed through and {across} from the other side alone; {} worlds wrong",
+        "{same} the same, {one} from one side, {again} again, {needless} of those needlessly, {threw} where time stood on both \
+         sides; {grown} came along, {through} by what only passed through and {across} from the other side alone; {} worlds wrong",
         wrong.len()
     );
     wrong.iter().filter_map(|w| w.lines().next()).for_each(|w| println!("{w}"));
     assert!(wrong.is_empty(), "{} of {WORLDS} worlds, the first: {}", wrong.len(), wrong[0]);
-    assert!(*same > 1_000 && *one > 1_000 && *join > 20 && *again > 1_000);
+    assert!(*same > 1_000 && *one > 1_000 && *threw > 20 && *again > 1_000);
 }
 
 /// Each rule left out: some cell is then taken over wrongly, or started again too late.
@@ -774,6 +781,7 @@ fn without_any_one_rule_a_cell_comes_out_wrong() {
         Rule::Common,
         Rule::Presence,
         Rule::Waiting,
+        Rule::Left,
     ];
     for rule in rules {
         let mut tally = Tally::default();

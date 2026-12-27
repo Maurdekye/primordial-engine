@@ -624,7 +624,7 @@ pub(crate) enum NotPerPlayer {
 
 /// What no field mode may name, each with why: a whole component (`None`) or one field of it. The one list to change
 /// when a ruling moves one.
-pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 33] = {
+pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 34] = {
     use crate::components::ids;
     use NotPerPlayer::{CrossField, Enum, Reserved, RuleRead, StepRead};
     [
@@ -671,6 +671,7 @@ pub(crate) const NOT_PER_PLAYER: [(ComponentId, Option<&str>, NotPerPlayer); 33]
         (ids::STANDARD, Some("flags"), Enum),
         (ids::FOLDER, Some("flags"), Reserved),
         (ids::ONE_THING, Some("flags"), Reserved),
+        (ids::SEPARATE, Some("flags"), Reserved),
     ]
 };
 
@@ -1001,7 +1002,7 @@ mod tests {
             Player::desc(),
             PlayerName::desc(),
         ]);
-        let open = ["Light", "Sound", "Folder", "Starter", "Renderer", "Material", "Standard", "OneThing"];
+        let open = ["Light", "Sound", "Folder", "Starter", "Renderer", "Material", "Standard", "OneThing", "Separate"];
         // A whole component's entry; a field's entry is checked per field below.
         let excluded = |c| NOT_PER_PLAYER.iter().find(|&&(n, f, _)| n == c && f.is_none()).map(|&(_, _, why)| why);
         // Every engine id is described here, so a new engine component fails until it is classified.

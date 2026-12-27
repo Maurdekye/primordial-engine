@@ -238,6 +238,12 @@ fn how_large_what_belongs_together_is() {
         ("a new home", home(&starter())),
         ("the home v0.2.0 saved", saved(include_bytes!("data/home-v0.2.0.bin"))),
         ("the home v0.2.1 saved", saved(include_bytes!("data/home-v0.2.1.bin"))),
+        (
+            "the home v0.3.0 saved",
+            home(
+                &pe_world::savelog::read(include_bytes!("data/home-v0.3.0.bin")).expect("it is read").state.content().0,
+            ),
+        ),
         ("an import v0.3.0 saved", saved(include_bytes!("data/object-v0.3.0.peobject"))),
         ("the plane", plane_on(line, 5, blobs(), origin)),
         ("the ball pit", ball_pit_on(line, 5, blobs(), origin, 200)),
