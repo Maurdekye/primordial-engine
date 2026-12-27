@@ -915,7 +915,7 @@ impl<'a> ByPlace<'a> {
 
     /// All of [`State::freed`].
     pub fn freed(&self) -> Done<crate::freed::Freed> {
-        let mut out = crate::freed::Freed::new();
+        let mut out = crate::freed::Freed::default();
         for (k, v) in self.look_in([all_of(vec![kind::FREED])])? {
             let id = k.last_chunk().map(|b| ObjectId::from_u128(u128::from_be_bytes(*b))).ok_or(TableError::Bad)?;
             out.insert(id, crate::freed::row_from(&v).ok_or(TableError::Bad)?);

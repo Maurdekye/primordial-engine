@@ -303,21 +303,23 @@ fn what_is_made_in_a_reopened_home_goes_behind_what_was_there() {
     }
 }
 
-/// A file can say anything: an id that is there twice, a scenery's, the physics' own or none leaves its object with a new
+/// A file can say anything: an id that is there twice, a scenery's, a player's hand's or body's, the physics' own or none leaves its object with a new
 /// one, and the home opens whole.
 #[test]
 fn an_id_that_can_t_be_is_replaced() {
     let first = home(&starter());
     let mut saved = Content::whole(&first.world, &ids_of(&first).0, origin(), None).unwrap();
     let was = saved.ids.clone();
-    let bad = [was[0], first.scenery[0], ObjectId::from_u128(u128::MAX), ObjectId::NONE];
-    saved.ids[1..5].copy_from_slice(&bad);
+    let ann = MemberKey([9; 32]);
+    let players = [ObjectId::hand(line(), ann, 0, Frame(40)), ObjectId::body(line(), ann, 1, Frame(40))];
+    let bad = [was[0], first.scenery[0], ObjectId::from_u128(u128::MAX), ObjectId::NONE, players[0], players[1]];
+    saved.ids[1..7].copy_from_slice(&bad);
     let again = reopened(&Content::decode(&saved.encode()).unwrap());
     assert!(again.left.whole(), "{:?}", again.left);
     let now = ids_of(&again).1;
     assert_eq!(now.len(), was.len());
-    assert!(now.contains(&was[0]) && was[5..].iter().all(|id| now.contains(id)));
-    assert!(bad[1..].iter().chain(&was[1..5]).all(|id| !now.contains(id)));
+    assert!(now.contains(&was[0]) && was[7..].iter().all(|id| now.contains(id)));
+    assert!(bad[1..].iter().chain(&was[1..7]).all(|id| !now.contains(id)));
     // More or fewer of them than objects are none.
     saved.ids.truncate(3);
     assert_eq!(&home::content_ids(line(), 5, &saved)[..1], &was[..1]);
@@ -821,6 +823,41 @@ fn a_protected_material_comes_along_for_its_owner_only() {
             assert_eq!(c.links_of(0).len(), items - 1, "grey without it");
         }
     }
+}
+
+/// What somebody protects is there when the saved home opens again, protected by them as before, also inside something that another one
+/// protects. Red with the rule for edits, by which only whoever makes a thing may protect it: a home is opened by nobody, so all of that
+/// was left out.
+#[test]
+fn what_is_protected_in_a_home_opens_with_it() {
+    use pe_world::components::Protection;
+    let keys = TestKeys::new(6, 2);
+    let mut first = home(&starter()).world;
+    let roots = first.content_roots(&home::scenery_ids());
+    let inner = ObjectId::from_u128(0xb0b << 96);
+    first.create(inner, Some(roots[0]), keys.key(1), pe_world::GENESIS).expect("made");
+    first.insert(inner, Transform::local([0.0, 0.1, 0.0])).expect("placed");
+    let owners = [(roots[0], keys.key(0)), (inner, keys.key(1))];
+    for (x, owner) in owners {
+        first.insert(x, Protection { owner }).expect("protected");
+    }
+    let saved = Content::decode(&Content::whole(&first, &roots, origin(), None).unwrap().encode()).unwrap();
+    let again = reopened(&saved);
+    assert_eq!(again.left.left, []);
+    for (x, owner) in owners {
+        assert_eq!(again.world.store().get::<Protection>(x), Some(&Protection { owner }));
+    }
+    // Nobody can do so by an edit.
+    let mut w = again.world;
+    w.set_member(keys.key(0), perm::EDITOR);
+    let protect = bytemuck::bytes_of(&Protection { owner: keys.key(1) }).to_vec();
+    let rows = vec![pe_world::edit::Row { component: ids::PROTECTION, instance: 0, bytes: protect }];
+    let ops = vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }];
+    let (actor, label, preconditions) = (Actor::Person, None, vec![]);
+    let tx = Transaction { actor, label, preconditions, ops, blobs: vec![], inline: vec![] };
+    let e = EntryBuilder::new(&keys, 0).next(Class::Edit, Frame(1), bytes::Bytes::from(tx.encode()));
+    let out = w.apply_edit(Frame(1), &e).0;
+    assert!(matches!(out, Outcome::Refused { reason: pe_seams::Reason::Protected { .. }, .. }), "{out:?}");
 }
 
 /// One object the world refuses is left out with what is under it. Everything else opens under the id it would have had,

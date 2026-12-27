@@ -589,6 +589,43 @@ fn the_attesters_thread_submits_through_the_machine_lane() {
     });
 }
 
+/// (Case 45) Somebody's running world is from before a script, and the world worked out beside it has the script: the copy
+/// there asks for the module, and the attester's thread builds it with the row and the source from that one. Red without
+/// the asking: the running world names nothing to build, and the copy waits for good.
+#[test]
+fn a_module_that_only_a_copy_needs_is_built_too() {
+    big_stack(|| {
+        let mut live = LogicRunner::with_defaults().expect("a runner");
+        let inbox = live.inbox();
+        let builder = Builder::new(config("asked"), inbox.clone()).expect("a builder");
+        let built = builder.build(archive()).expect("the lamp builds");
+        let w = predicted(committed(&built, builder.ids(), built.described.module));
+        let (row, me) = (&w.modules()[&lamp()], keys().key(1));
+        let facts = Facts { world_name: "test".into(), line: LineId::origin(), rate: SimRate::DEFAULT, me: Some(me) };
+        let before = World::new(1, BlobStore::default());
+        let ports = Ports::new(before.snapshot(Frame(0)), facts, || {});
+        let thread = spawn_attester(Arc::new(builder), inbox.clone(), ports.shared.clone(), ports.queue.clone(), me)
+            .expect("the attester's thread");
+        let mut copy = live.fork_runner().expect("a copy's runner");
+        copy.ask_for(lamp(), row, w.blobs());
+        let late = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn({
+            let late = late.clone();
+            move || {
+                std::thread::sleep(Duration::from_secs(120));
+                late.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        assert_eq!(copy.wait_loaded(&row.author_module, &late), Ok(()));
+        assert_eq!(live.wait_loaded(&row.author_module, &late), Ok(()), "and the running one has it");
+        assert!(inbox.asked().is_empty(), "asked for no longer");
+        copy.ask_for(lamp(), row, w.blobs());
+        assert!(inbox.asked().is_empty(), "it is here already");
+        assert!(ports.queue.drain(1).is_empty(), "nothing to attest");
+        thread.stop();
+    });
+}
+
 /// M1 redo F5: the source the recording's agent committed (pe-logic tests/scripts/lamp-m1) builds but would never
 /// bind, since its system writes the engine's `Light` and its `script!` doesn't list it. The author's build refuses it,
 /// so `code_check` and the commit say why, with the fix; listed, the same source passes.

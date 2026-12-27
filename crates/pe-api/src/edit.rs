@@ -3270,6 +3270,30 @@ mod tests {
         }
     }
 
+    /// How far things are there can be set in a domain that never had a range, once the game has such domains; before that nobody
+    /// could join it, and there is no such component.
+    #[test]
+    fn a_range_is_set_where_there_was_none() {
+        use pe_world::components::{Access, SimRange};
+        let ops = || json!([{"op": "add", "id": "/Shelf", "component": "SimRange", "fields": {"cells": 2}}]);
+        let settings = |w: &mut World| w.set_access(id(40), Access::default()).unwrap();
+        let (s, v) = world_with(settings);
+        let f = refused_by(&s, &v, ops());
+        assert!(f.message.contains("no component"), "{}", f.message);
+        crate::names::HERE.set(true);
+        let (s, v) = world_with(settings);
+        let e = to_world(&resolved(&v, ops()), Actor::Person, &s, None).unwrap();
+        let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
+        assert_eq!(
+            (row.component, &row.bytes[..]),
+            (ids::SIM_RANGE, bytemuck::bytes_of(&SimRange { cells: 2, largest: 0 }))
+        );
+        // Where the domain has no settings there is nothing to set.
+        let (s, v) = world_with(|_| {});
+        assert!(refused_by(&s, &v, ops()).message.contains("no component"));
+        crate::names::HERE.set(false);
+    }
+
     /// What probably isn't meant is said and never refused.
     #[test]
     fn a_change_that_probably_isn_t_meant_says_so() {

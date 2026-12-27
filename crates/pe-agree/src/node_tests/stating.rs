@@ -4,7 +4,7 @@
 use super::*;
 use crate::codec::{Wire, encode, statement_signing_bytes};
 use crate::statements::{Statement, Wait};
-use pe_seams::statement::{Ending, Ends, Heard, Lack, Ranges, Short, Stated, With};
+use pe_seams::statement::{Ending, Ends, Heard, Lack, Parted, Ranges, Short, Stated, With};
 use pe_seams::{FaultKind, Signer};
 
 pub(super) const G: u64 = 18;
@@ -34,6 +34,7 @@ pub(super) fn fine(s: &Sim, i: usize, frame: u64) -> Stated {
         .map(|o| With {
             member: o,
             both: short("both", &me.min(o), &me.max(o)),
+            left: short("left", &me.min(o), &me.max(o)),
             told: short("told", &me, &o),
             got: short("told", &o, &me),
             acts: short("acts", &me.min(o), &me.max(o)),
@@ -44,6 +45,7 @@ pub(super) fn fine(s: &Sim, i: usize, frame: u64) -> Stated {
     Stated {
         frame: Frame(frame),
         settled: Frame(0),
+        from: Frame(0),
         actions: Hash::of("a", &frame.to_le_bytes()),
         common: Short::default(),
         with,
@@ -51,10 +53,11 @@ pub(super) fn fine(s: &Sim, i: usize, frame: u64) -> Stated {
         open: vec![],
         more: false,
         vouched: vec![],
+        copies: vec![],
     }
 }
 
-fn signed(s: &Sim, i: usize, number: u64, stated: Stated) -> Statement {
+pub(super) fn signed(s: &Sim, i: usize, number: u64, stated: Stated) -> Statement {
     let mut x = Statement { signer: s.keys.key(i), number, stated, sig: pe_seams::Signature([0; 64]) };
     x.sig = s.keys.signer(i).sign(&statement_signing_bytes(Agreement::line(&s.nodes[0]), &x));
     x
@@ -88,8 +91,31 @@ fn a_frame_that_all_state_alike_settles_for_each() {
     s.nodes[2].state(odd, Heard::default());
     s.run(2_000);
     assert_eq!(settled(&mut s), [None; 3]);
-    let pairs = s.nodes[0].parts_apart(Frame(2 * G), &Everywhere);
+    let pairs = s.nodes[0].parts_apart(Frame(2 * G));
     assert!(pairs.len() == 2 && pairs.iter().all(|(a, b)| *a == s.keys.key(2) || *b == s.keys.key(2)), "{pairs:?}");
+}
+
+/// The third's PC is far behind, but it isn't silent. What it stated of an earlier frame doesn't fit any more, and it can't state that
+/// otherwise. Once a later statement says so, all three settle past it, the third itself as well. Red without its saying so sent along.
+#[test]
+fn whoever_is_too_far_behind_to_state_a_frame_anew_holds_nobody_up() {
+    let mut s = sim(3, 41);
+    s.run(1_400);
+    for f in [G, 2 * G, 3 * G] {
+        all_state(&mut s, &[0, 1], f);
+        let mut stated = fine(&s, 2, f);
+        if f == 2 * G {
+            stated.with.iter_mut().for_each(|w| w.both = Short([1; 16]));
+        }
+        s.nodes[2].state(stated, Heard::default());
+    }
+    s.run(1_800);
+    assert_eq!(settled(&mut s), [Some(1); 3]);
+    all_state(&mut s, &[0, 1], 4 * G);
+    let stated = Stated { from: Frame(3 * G), ..fine(&s, 2, 4 * G) };
+    s.nodes[2].state(stated, Heard::default());
+    s.run(2_200);
+    assert_eq!(settled(&mut s), [Some(4); 3]);
 }
 
 /// Nobody states a frame it could still stamp something below, and nothing at all where it is off.
@@ -175,7 +201,9 @@ fn the_others_go_on_without_one_who_is_gone() {
     all_state(&mut s, &[0, 1], 2 * G);
     all_state(&mut s, &[0, 1], 3 * G);
     s.run(1_400);
-    let said = |s: &Sim, i: usize| s.nodes[i].parted_from(&two, None, &[], &Everywhere).map(|p| (p.fits.0 / G, p.last));
+    let said = |s: &Sim, i: usize| {
+        s.nodes[i].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere).map(|p| (p.fits.0 / G, p.last))
+    };
     assert_eq!((said(&s, 0), said(&s, 1)), (Some((2, 50)), Some((1, 1))));
     for i in [0, 1] {
         s.nodes[i].pass_on_statements_of(two);
@@ -184,8 +212,19 @@ fn the_others_go_on_without_one_who_is_gone() {
     assert_eq!((said(&s, 0), said(&s, 1)), (Some((2, 50)), Some((2, 50))));
     assert_eq!(settled(&mut s)[..2], [Some(2), Some(2)]);
     assert_eq!(s.nodes[0].parts_wait_for(Frame(3 * G), &Everywhere), [Wait::Unstated(two)]);
-    let answers = [0, 1].iter().filter_map(|&i| s.nodes[i].parted_from(&two, None, &[], &Everywhere)).collect();
-    let ends = Ends::of_all([Ending { who: two, begun: Frame(4 * G), again: None, said: answers, settled: Frame(0) }]);
+    let answers =
+        [0, 1].iter().filter_map(|&i| s.nodes[i].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere)).collect();
+    let ends = Ends::of_all([Ending {
+        who: two,
+        begun: Frame(4 * G),
+        again: None,
+        said: answers,
+        settled: Frame(0),
+        words: vec![],
+        words_at: Frame(0),
+        gone: true,
+        by: None,
+    }]);
     for i in [0, 1] {
         s.nodes[i].set_ends(ends.clone());
     }
@@ -197,6 +236,41 @@ fn the_others_go_on_without_one_who_is_gone() {
     }
     s.run(1_800);
     assert_eq!(settled(&mut s)[..2], [Some(3), Some(3)]);
+}
+
+/// (Case 27, @provenance-eng) Somebody quits and is back at once in a new game, before the others have said how their old part ended. What they do and state from then on is none of
+/// it: the last action and the last statement that are named stay the same, and nothing is said anew. Red with their newest action named, for they say where they are four times a
+/// second until that end is known, and with their newest statement: the others never name the same, the end never becomes known, and they never get a body.
+#[test]
+fn what_somebody_does_who_is_back_is_not_the_last_of_their_old_part() {
+    use super::admission::{leaves_and_is_admitted_again, restart_member_1};
+    use pe_seams::{Stating, statement::Asked};
+    let mut number = 0;
+    let mut sim = Sim::with(2, 41, |c| c.state_every = G);
+    // Whoever comes back starts by this.
+    sim.base.state_every = G;
+    let (mut s, left, _) = leaves_and_is_admitted_again(sim, 41, |s| {
+        all_state(s, &[0, 1], 5 * G);
+        number = s.nodes[1].last_number();
+    });
+    let one = s.keys.key(1);
+    let say = |s: &Sim| s.nodes[0].parted_from(&one, left, None, &[], &Everywhere).expect("its world is there");
+    let first = say(&s);
+    assert!(number > 0 && first.last == number, "{first:?}, not {number}");
+    assert!(first.act.0 > Frame(0) && first.act.0 <= left, "{first:?}, gone at {left:?}");
+
+    restart_member_1(&mut s, &[0, 1], &[0]);
+    let t = s.now / MS;
+    s.run(t + 1_500);
+    assert!(s.submitted_at[1].iter().any(|f| *f > left), "they act again: it tests nothing");
+    let frame = s.clock.frame_at(HostTime(s.now)).expect("a frame").0 / G * G - G;
+    let next = signed(&s, 1, (1 << 32) + 1, fine(&s, 1, frame));
+    s.nodes[0].receive(one, Lane::Protocol, &encode(&Wire::Statement(next)), HostTime(s.now)).expect("signed");
+    let then = say(&s);
+    assert_eq!((then.last, then.act), (first.last, first.act));
+    let asked =
+        [Asked { who: one, begun: left, until: None, said: Some(first), named: Vec::new(), by: None, late: false }];
+    assert!(Stating::gone_to_say(&s.nodes[0], &asked, &Everywhere).is_empty(), "it is said already");
 }
 
 /// One was taken out and is a member again already, but nobody has said yet how far their old game's part goes. All state alike since, and yet
@@ -220,6 +294,106 @@ fn nothing_settles_past_an_end_that_isn_t_known_though_its_player_is_back() {
     assert_eq!(settled(&mut s), [Some(4); 3]);
 }
 
+/// (@world-model, scene `leave_apart_two_of_four_605_s`) Two leave more than ten minutes apart. As the second one goes, the world lets go of the first one's end, or it never named one. They count no longer than it keeps ends, by the
+/// frame that is looked at: what is still to settle from before that waits for them, and the next frame settles all the same. How far the second one's part goes doesn't wait for them either. As long as the world says that
+/// an end isn't known yet nothing settles, however long ago that was. Red without the limit: nothing settles any more, for good.
+#[test]
+fn whoever_left_long_ago_holds_nobody_up_once_the_world_names_no_end_of_theirs() {
+    use pe_seams::statement::{ENDS_KEPT, Gap};
+    for known in [true, false] {
+        let mut s = sim(4, 45);
+        s.every_ms = vec![1_000; 4];
+        let [two, three] = [2, 3].map(|i| s.keys.key(i));
+        let present = |s: &Sim| s.clock.frame_at(HostTime(s.now)).expect("a frame").0;
+        let goes = |s: &mut Sim, i: usize| {
+            let at = present(s);
+            leave(s, i);
+            let t = s.now / MS;
+            s.run(t + 1_000);
+            s.absent[i] = true;
+            Frame(at)
+        };
+        let ends = |of: &[(MemberKey, Frame)]| -> Ends {
+            of.iter().map(|(who, at)| (*who, Gap { begun: *at, last: *at, again: None })).collect()
+        };
+        s.run(1_000);
+        all_state(&mut s, &[0, 1, 2, 3], G);
+        s.run(1_500);
+        assert_eq!(settled(&mut s), [Some(1); 4]);
+        let first = goes(&mut s, 2);
+        if known {
+            (0..2).for_each(|i| s.nodes[i].set_ends(ends(&[(two, first)])));
+        }
+        let limit = first.0 + ENDS_KEPT * 60;
+        let (before, after) = (limit / G * G, limit / G * G + G);
+        s.run((after as i64 + 30) * 1_000 / 60);
+        let state = |s: &mut Sim, frame: u64| {
+            for i in [0, 1, 3] {
+                let mut stated = fine(s, i, frame);
+                stated.with.retain(|w| w.member != two);
+                assert!(s.nodes[i].state(stated, Heard::default()), "{frame}");
+            }
+            let t = s.now / MS;
+            s.run(t + 300);
+        };
+        state(&mut s, before);
+        let second = goes(&mut s, 3);
+        (0..2).for_each(|i| s.nodes[i].set_ends(ends(&[(three, second)])));
+        assert_eq!(settled(&mut s)[..2], [None; 2], "known {known}: from before the limit");
+        assert_eq!(s.nodes[0].parts_wait_for(Frame(before), &Everywhere), [Wait::Unstated(two)]);
+
+        // The second one's last statement, which was on its way as they went.
+        let mut last = fine(&s, 3, after);
+        last.with.retain(|w| w.member != two);
+        let last = encode(&Wire::Statement(signed(&s, 3, 50, last)));
+        for i in [0, 1] {
+            s.nodes[i].receive(three, Lane::Protocol, &last, HostTime(s.now)).expect("signed");
+            let mut stated = fine(&s, i, after);
+            stated.with.retain(|w| w.member != two);
+            assert!(s.nodes[i].state(stated, Heard::default()));
+        }
+        let t = s.now / MS;
+        s.run(t + 300);
+        let p = s.nodes[0].parted_from(&three, second, None, &[two, three], &Everywhere).expect("its world is there");
+        assert_eq!((p.fits, p.reckons_with.contains_key(&two)), (Frame(after), false), "known {known}");
+        (0..2).for_each(|i| s.nodes[i].set_ends(ends(&[(three, second)]).with_open(Some(first))));
+        assert_eq!(settled(&mut s)[..2], [None; 2], "known {known}: an end that isn't known yet");
+        (0..2).for_each(|i| s.nodes[i].set_ends(ends(&[(three, second)])));
+        assert_eq!(settled(&mut s)[..2], [Some(after / G); 2], "known {known}");
+    }
+}
+
+/// (Batch 1335, `leave_loading_somebody_quits`) Somebody is let in and gone again while the world still loads for them: they never stated a frame. Once the world names their end, at their very leaving, the others settle the next
+/// frame that they state. Red with no end: they wait for a statement of whoever is gone.
+#[test]
+fn whoever_is_gone_before_they_stated_anything_holds_nobody_up() {
+    let mut s = sim(3, 46);
+    s.every_ms = vec![1_000; 3];
+    let two = s.keys.key(2);
+    s.run(1_000);
+    all_state(&mut s, &[0, 1], G);
+    s.run(1_500);
+    assert_eq!(settled(&mut s)[..2], [None; 2], "they count as long as they are a member");
+    let at = s.clock.frame_at(HostTime(s.now)).expect("a frame");
+    let by = leave(&mut s, 2);
+    s.run(3_000);
+    s.absent[2] = true;
+    let after = (at.0 / G + 1) * G;
+    for i in [0, 1] {
+        let mut stated = fine(&s, i, after);
+        stated.with.retain(|w| w.member != two);
+        assert!(s.nodes[i].state(stated, Heard::default()));
+    }
+    s.run(3_500);
+    assert_eq!(settled(&mut s)[..2], [None; 2], "without an end");
+    assert_eq!(s.nodes[0].parts_wait_for(Frame(after), &Everywhere), [Wait::Unstated(two)]);
+    let (said, words) = (vec![], vec![]);
+    let end =
+        Ending { who: two, begun: at, again: None, said, words, words_at: at, gone: true, settled: at, by: Some(by) };
+    (0..2).for_each(|i| s.nodes[i].set_ends(Ends::of_all([end.clone()])));
+    assert_eq!(settled(&mut s)[..2], [Some(after / G); 2]);
+}
+
 /// A slow one names a statement as the last of its part that it never made. The others wait three seconds for it, and then name the
 /// newest that they have; and a newer one once they have that. Red with the number waited for: that end never becomes known.
 #[test]
@@ -231,7 +405,15 @@ fn a_last_statement_that_never_comes_is_not_waited_for() {
     all_state(&mut s, &[0, 1, 2], G);
     s.run(1_500);
     let (two, number) = (s.keys.key(2), s.nodes[2].last_number());
-    let end = Asked { who: two, begun: Frame(80), until: Some(number + 1), said: None, named: Vec::new() };
+    let end = Asked {
+        who: two,
+        begun: Frame(80),
+        until: Some(number + 1),
+        said: None,
+        named: Vec::new(),
+        by: None,
+        late: false,
+    };
     let asked = |said| [Asked { said, ..end.clone() }];
     let say = |s: &Sim, said| Stating::gone_to_say(&s.nodes[0], &asked(said), &Everywhere);
     assert!(say(&s, None).is_empty(), "it may be on its way");
@@ -244,6 +426,71 @@ fn a_last_statement_that_never_comes_is_not_waited_for() {
     s.nodes[0].receive(two, Lane::Protocol, &encode(&Wire::Statement(next)), HostTime(s.now)).expect("signed");
     all_state(&mut s, &[0], 2 * G);
     assert_eq!(say(&s, Some(said.clone())).iter().map(|(.., p)| p.last).collect::<Vec<_>>(), [number + 1]);
+}
+
+/// (`l46-1123d`) Somebody lets go of their part and acts on, in the same frame too. Both others name that very word of theirs as the last action, though the first one gets it only later: until then they say nothing.
+/// If it never comes, they name what they have after three seconds. Red with no action named, with the newest one of that frame, and without waiting for it.
+#[test]
+fn whoever_lets_go_of_their_part_is_named_with_that_word_of_theirs() {
+    use pe_seams::{EntrySource, Stating, statement::Asked};
+    let mut s = sim(3, 38);
+    s.per_frame = vec![Some((2, 0)); 3];
+    s.run(1_000);
+    all_state(&mut s, &[0, 1, 2], G);
+    s.run(1_500);
+    let (two, number) = (s.keys.key(2), s.nodes[2].last_number());
+    s.link_down = Some((2, 0, 1_500, 1_700));
+    s.run(1_600);
+    let (at, ..) = Stating::last_act_of(&s.nodes[2], &two).expect("they act");
+    let theirs = s.nodes[2].entries_at(at).expect("a frame").iter().filter(|e| e.entry.author == two);
+    let mut theirs: Vec<_> = theirs.map(|e| (e.entry.seq, e.id())).collect();
+    theirs.sort_unstable();
+    let [(seq, by), _] = theirs[..] else { panic!("two in one frame: {theirs:?}") };
+    let end =
+        Asked { who: two, begun: at, until: Some(number), said: None, named: Vec::new(), by: Some(by), late: false };
+    let say = |s: &Sim, i: usize, end: &Asked| {
+        let said = Stating::gone_to_say(&s.nodes[i], std::slice::from_ref(end), &Everywhere);
+        said.first().map(|(.., p)| p.act)
+    };
+    s.run(1_680);
+    assert_eq!([0, 1].map(|i| say(&s, i, &end)), [None, Some((at, seq, by))], "the first one lacks it");
+    s.run(3_000);
+    assert_eq!([0, 1].map(|i| say(&s, i, &end)), [Some((at, seq, by)); 2]);
+    // One that never comes.
+    let never = Asked { by: Some(EntryRef(Hash([9; 32]))), ..end };
+    s.run(4_000);
+    assert_eq!(say(&s, 0, &never), None, "it may be on its way");
+    s.run(5_500);
+    assert!(say(&s, 0, &never).is_some_and(|act| act.0 < at));
+}
+
+/// (`l46-1157d`) Somebody gives up while the first of the others works its world out again, so nothing of what that one stated holds. It has all that they did, and says so at once. Not of somebody who lets go otherwise: there it
+/// has to know how far their statements fit. Red with nothing said until its world is there again.
+#[test]
+fn whoever_steps_again_still_says_that_it_has_all_of_somebody_who_gives_up() {
+    use pe_seams::{Stating, statement::Asked};
+    let mut s = sim(3, 38);
+    s.per_frame = vec![Some((1, 0)); 3];
+    s.run(1_000);
+    all_state(&mut s, &[0, 1, 2], G);
+    s.run(1_500);
+    let (two, number) = (s.keys.key(2), s.nodes[2].last_number());
+    let (begun, _, by) = Stating::last_act_of(&s.nodes[2], &two).expect("they act");
+    s.run(1_700);
+    let end = |by| {
+        let (until, said, named) = (Some(number), None, Vec::new());
+        Asked { who: two, begun, until, said, named, by, late: false }
+    };
+    let say = |s: &Sim, by| {
+        let said = Stating::gone_to_say(&s.nodes[0], &[end(by)], &Everywhere);
+        said.first().map(|(.., p)| (p.act.2, p.last))
+    };
+    assert_eq!([Some(by), None].map(|by| say(&s, by).map(|said| said.1)), [Some(number); 2]);
+    s.nodes[0].withdraw_from(Frame(0));
+    assert_eq!([Some(by), None].map(|by| say(&s, by)), [Some((by, number)), None]);
+    // One that it hasn't got.
+    s.run(6_000);
+    assert_eq!(say(&s, Some(EntryRef(Hash([9; 32])))), None);
 }
 
 /// A slow one's last statement reaches only one of the two others. The other one names the one before it, and is sent what it lacks,
@@ -262,11 +509,12 @@ fn whoever_lacks_the_last_statement_is_sent_it() {
         let next = signed(&s, 2, number + n, fine(&s, 2, f));
         s.nodes[0].receive(two, Lane::Protocol, &encode(&Wire::Statement(next)), HostTime(s.now)).expect("signed");
     }
-    let has = |s: &Sim| s.nodes[1].parted_from(&two, None, &[], &Everywhere).map(|p| p.last);
+    let has = |s: &Sim| s.nodes[1].parted_from(&two, Frame(u64::MAX), None, &[], &Everywhere).map(|p| p.last);
     all_state(&mut s, &[0, 1], 3 * G);
     assert_eq!(has(&s), Some(number));
     let named = vec![(one, number)];
-    let asked = [Asked { who: two, begun: Frame(80), until: Some(number + 1), said: None, named }];
+    let asked =
+        [Asked { who: two, begun: Frame(80), until: Some(number + 1), said: None, named, by: None, late: false }];
     // The first one gets lost on its way.
     s.link_down = Some((0, 1, 1_500, 1_600));
     Stating::send_what_lacks(&mut s.nodes[0], &asked);
@@ -319,6 +567,77 @@ fn what_is_known_of_a_silent_one_stays_as_it_fell_silent() {
     assert!(known[0] == known[1] && (Frame(60)..Frame(100)).contains(&known[0]), "{known:?}");
 }
 
+/// (Case 45, `l45-1116b`) Somebody leaves and is let in again, and nobody hears them while they load. This one has settled nothing since long before, but nothing of theirs is unknown from before this visit
+/// began: they are silent since then. The same each time they come, also if they never got as far as a body, and whether the end of a visit before is known or not. Red with what fitted last taken each time, and
+/// with what was known as they fell silent.
+#[test]
+fn whoever_is_let_in_again_is_silent_since_then_at_most() {
+    use super::admission::leaves_and_is_admitted_again;
+    use pe_seams::Stating;
+    let sim = Sim::with(2, 41, |c| c.state_every = G);
+    let (mut s, left, mut at) = leaves_and_is_admitted_again(sim, 41, |s| {
+        s.nodes.iter_mut().for_each(|n| Stating::go_on_without(n, true));
+        all_state(s, &[0, 1], 5 * G);
+    });
+    assert!(left > Frame(5 * G) && at > left);
+    let one = s.keys.key(1);
+    let from = |s: &Sim| {
+        let all = s.nodes[0].silent(&Everywhere);
+        assert_eq!(all.iter().map(|x| x.who).collect::<Vec<_>>(), [one]);
+        all[0].from()
+    };
+    for n in 0..3 {
+        let t = s.now / MS;
+        s.run(t + 3_500);
+        for open in [None, Some(left)] {
+            s.nodes[0].set_ends(Ends::default().with_open(open));
+            assert_eq!(from(&s), at, "visit {n}, {open:?}");
+            s.nodes[0].settle_parts(&Everywhere);
+            assert_eq!(from(&s), at, "visit {n}, {open:?}, once it is kept");
+        }
+        super::remove::remove(&mut s, 0, 1, pe_seams::RemoveReason::Admin);
+        let t = s.now / MS;
+        s.run(t + 500);
+        assert!(s.nodes[0].silent(&Everywhere).is_empty(), "nobody is there");
+        s.nodes[0].settle_parts(&Everywhere);
+        let _ = admit(&mut s, 0, 1, 1);
+        at = *s.submitted_at[0].last().expect("the admit");
+    }
+}
+
+/// (@chunks-reviewer) One is silent, and the first can't tell whom a guess waits for, so the second's word on how far they have settled counts. They take it back in a statement of a frame that has settled for the first:
+/// it isn't kept there, and counts all the same. Red with only the number of such a statement noted.
+#[test]
+fn a_word_on_how_far_somebody_has_settled_counts_also_in_a_statement_that_isn_t_kept() {
+    use pe_seams::Stating;
+    let settled = |takes_it_back: bool| {
+        let mut s = sim(3, 39);
+        s.per_frame = vec![Some((1, 0)); 3];
+        s.nodes.iter_mut().for_each(|n| Stating::go_on_without(n, true));
+        s.run(1_000);
+        all_state(&mut s, &[0, 1, 2], G);
+        s.run(1_400);
+        assert_eq!(s.nodes[0].settle_parts(&Everywhere), Some(Frame(G)));
+        s.absent[2] = true;
+        s.run(6_200);
+        let guess = |s: &Sim, i, f| Stated { open: vec![pe_seams::ObjectId::from_u128(7)], ..fine(s, i, f) };
+        let own = guess(&s, 0, 19 * G);
+        s.nodes[0].state(own, Heard::default());
+        let (one, first, at) = (s.keys.key(1), s.nodes[1].last_number() + 1, HostTime(s.now));
+        let mut says = vec![guess(&s, 1, 19 * G), Stated { settled: Frame(19 * G), ..guess(&s, 1, 20 * G) }];
+        if takes_it_back {
+            says.push(fine(&s, 1, G));
+        }
+        for (number, stated) in (first..).zip(says) {
+            let x = encode(&Wire::Statement(signed(&s, 1, number, stated)));
+            s.nodes[0].receive(one, Lane::Protocol, &x, at).expect("signed");
+        }
+        s.nodes[0].settle_parts(&Everywhere)
+    };
+    assert_eq!(settled(false), Some(Frame(19 * G)));
+    assert_eq!(settled(true), None);
+}
+
 /// Whoever is removed says nothing more, so what they left is looked for at once, for ten seconds. Red with only the members asked.
 #[test]
 fn whoever_was_just_removed_counts_as_quiet_at_once() {
@@ -333,4 +652,42 @@ fn whoever_was_just_removed_counts_as_quiet_at_once() {
     assert_eq!(quiet(&s), [vec![s.keys.key(2)], vec![s.keys.key(2)]]);
     s.run(13_000);
     assert_eq!(quiet(&s), [vec![], vec![]]);
+}
+
+/// (Case 45, @chunks-reviewer) Whoever says how somebody ended also names up to where the others have settled, by their own statements: one who never says anything may have settled further, and the end must not
+/// be put below that. If somebody has settled more since, it is said anew. Those who have let go of their own part don't count: they take over another world anyway. Red with only one's own named.
+#[test]
+fn what_somebody_has_settled_who_says_nothing_is_named_with_an_end() {
+    use pe_seams::{Stating, statement::Asked};
+    let mut s = sim(4, 43);
+    s.per_frame = vec![Some((1, 0)); 4];
+    s.run(1_000);
+    all_state(&mut s, &[0, 1, 2, 3], G);
+    s.run(1_500);
+    let (two, three) = (s.keys.key(2), s.keys.key(3));
+    let end = |who, until, said| Asked { who, begun: Frame(80), until, said, named: Vec::new(), by: None, late: false };
+    let say = |s: &Sim, asked: &[Asked]| -> Vec<Parted> {
+        let all = Stating::gone_to_say(&s.nodes[0], asked, &Everywhere);
+        all.into_iter().filter(|(who, ..)| *who == three).map(|(.., p)| p).collect()
+    };
+    let first = say(&s, &[end(three, None, None)]);
+    assert_eq!(first.iter().map(|p| p.settled).collect::<Vec<_>>(), [Frame(0)], "nobody has settled anything");
+    assert!(say(&s, &[end(three, None, Some(first[0].clone()))]).is_empty(), "once");
+
+    assert_eq!(s.nodes[2].settle_parts(&Everywhere), Some(Frame(G)));
+    all_state(&mut s, &[0, 1, 2, 3], 2 * G);
+    s.run(2_000);
+    let then = say(&s, &[end(three, None, Some(first[0].clone()))]);
+    assert_eq!(then.iter().map(|p| p.settled).collect::<Vec<_>>(), [Frame(G)]);
+    assert!(say(&s, &[end(three, None, Some(then[0].clone()))]).is_empty(), "once more only");
+    // One with a modified game names a frame that is still to come.
+    let (number, at) = (s.nodes[2].last_number(), s.clock.frame_at(HostTime(s.now)).expect("a frame"));
+    let next = (at.0 / G + 1) * G;
+    let made_up = signed(&s, 2, number + 1, Stated { settled: Frame(next), ..fine(&s, 2, next) });
+    s.nodes[0].receive(two, Lane::Protocol, &encode(&Wire::Statement(made_up)), HostTime(s.now)).expect("signed");
+    assert!(Stating::settled_by(&s.nodes[0]).contains(&(two, Frame(next))), "it isn't here: it tests nothing");
+    let named = say(&s, &[end(three, None, None)]);
+    assert_eq!(named.iter().map(|p| p.settled).collect::<Vec<_>>(), [Frame(0)]);
+    let let_go = [end(two, Some(1), None), end(three, None, None)];
+    assert_eq!(say(&s, &let_go).iter().map(|p| p.settled).collect::<Vec<_>>(), [Frame(0)]);
 }

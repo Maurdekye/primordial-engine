@@ -70,15 +70,20 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
+    /// How many steps there are in a second.
+    pub fn rate(&self) -> pe_seams::SimRate {
+        self.world.rate()
+    }
+
     /// The domain's steps so far, those of earlier sessions too ([`World::steps`]).
     pub fn steps(&self) -> u64 {
         self.world.steps()
     }
 
     /// The cells that are here, each with everything smaller in it if so said: none in a world that is here whole, nor of the
-    /// largest ones, which are here everywhere.
+    /// largest ones, which are here everywhere. Of what is empty far around only what lies near somebody ([`World::known_cells`]).
     pub fn cells_here(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, bool)> + '_ {
-        self.world.here().entries().map(|(c, k)| (c, k.within))
+        self.world.known_cells(true).into_iter().map(|(c, k)| (c, k.within))
     }
 
     /// The things that lie in these cells, and with `true` in all smaller ones in them ([`World::things_in`]).
@@ -91,9 +96,62 @@ impl WorldSnapshot {
         self.world.here().is_all()
     }
 
+    /// Since when the whole domain is here though somebody else may know better of most of it ([`World::holds_all`]).
+    pub fn holds_all(&self) -> Option<Frame> {
+        self.world.holds_all()
+    }
+
+    /// Whether everybody has all of the domain, this machine now too. In a domain with a range nobody can say how much there is of
+    /// anything, not even whoever has every place: what is far from them may be old. Whatever counts, lists or deletes "all" of
+    /// something asks this, and not [`Self::is_part`], which is only about a whole world that is still arriving.
+    pub fn has_everything(&self) -> bool {
+        self.is_whole() && !self.world.has_ranges()
+    }
+
+    /// [`World::made_by`] at this frame: of what is here.
+    pub fn made_by(&self, maker: pe_core::MemberKey) -> crate::cleared::MadeBy {
+        self.world.made_by(maker)
+    }
+
+    /// Up to which step everything `maker` made is gone, if an admin has cleared it ([`crate::Input::Clear`]).
+    pub fn cleared(&self, maker: &pe_core::MemberKey) -> Option<u64> {
+        self.world.cleared().get(maker).copied()
+    }
+
+    /// [`World::trace_of`].
+    pub fn trace_of(&self, x: ObjectId) -> Option<crate::happened::Trace> {
+        self.world.trace_of(x)
+    }
+
     /// Whether a cell is here, and nothing in it only a guess (3.5a).
     pub fn has_cell(&self, cell: &pe_core::coords::CellKey) -> bool {
         self.world.here().has(cell) && !self.world.open().cells.contains_key(cell)
+    }
+
+    /// Whether a cell is here, right or not, and also where something in it is a guess. The largest ones always are, though nothing says since
+    /// when ([`Self::cell_since`]).
+    pub fn holds_cell(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.world.here().has(cell)
+    }
+
+    /// What a statement says of `cell` by itself, as it is here ([`pe_seams::Part::asked`]).
+    pub fn hash_alone(&self, cell: &pe_core::coords::CellKey) -> pe_core::Hash {
+        self.world.cells_now().hash_alone(cell)
+    }
+
+    /// The cells and cubes there are, for as many questions as there are ([`World::cells_now`]).
+    pub fn cells_now(&self) -> crate::walk::CellsNow<'_> {
+        self.world.cells_now()
+    }
+
+    /// Whether nothing here lies in `cube` on any smaller level.
+    pub fn nothing_smaller(&self, cube: &pe_core::coords::CellKey) -> bool {
+        self.world.cells_now().nothing_smaller(cube)
+    }
+
+    /// [`World::edits_in`].
+    pub fn edits_in(&self, cell: &pe_core::coords::CellKey, from: Frame) -> usize {
+        self.world.edits_in(cell, from)
     }
 
     /// Since when a cell that is here was right, whether it still is or not.
@@ -102,6 +160,63 @@ impl WorldSnapshot {
             crate::here::CellState::Whole { since } | crate::here::CellState::Started { since } => Some(since),
             crate::here::CellState::Coming => None,
         }
+    }
+
+    /// Whether what is here of a cell may differ from how it really is ([`World::is_old`]).
+    pub fn is_old(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.world.is_old(cell)
+    }
+
+    /// The same for a thing ([`World::is_old_thing`]).
+    pub fn is_old_thing(&self, x: ObjectId) -> bool {
+        self.world.is_old_thing(x)
+    }
+
+    /// As of which frame all of the domain is right here ([`World::is_all_right_as_of`]).
+    pub fn is_all_right_as_of(&self) -> Frame {
+        self.world.is_all_right_as_of()
+    }
+
+    /// Up to which frame a cell is right here ([`World::right_up_to`]).
+    pub fn right_up_to(&self, cell: &pe_core::coords::CellKey) -> Frame {
+        self.world.right_up_to(cell)
+    }
+
+    /// Whether a thing isn't where it is here any more, and nobody has said where it is ([`World::is_astray`]).
+    pub fn is_astray(&self, x: ObjectId) -> bool {
+        self.world.is_astray(x)
+    }
+
+    /// The old places that a guess here rests on, each with the frame up to which it has to be right ([`World::wants_newest`]).
+    pub fn wants_newest(&self) -> &std::collections::BTreeMap<pe_core::coords::CellKey, pe_core::Frame> {
+        self.world.wants_newest()
+    }
+
+    /// Up to where all that each of the others had is in ([`World::words`]).
+    pub fn words(&self) -> &std::collections::BTreeMap<pe_core::MemberKey, pe_core::Frame> {
+        self.world.words()
+    }
+
+    /// The cells of a range that hold anything here. It costs those, whatever else there is.
+    pub fn held_in(&self, range: &pe_seams::presence::Range) -> Vec<pe_core::coords::CellKey> {
+        self.world.cells_that_hold(&|c| range.meets(c), &|c| range.holds(c)).into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// The places that `me` is in, of which only somebody whom nobody hears could say how they are, and who of `heard` is there as well: each with the frame since when both are.
+    /// It costs what the places hold that `me` is in.
+    pub fn shared_unheard(
+        &self,
+        me: &pe_core::MemberKey,
+        heard: &[pe_core::MemberKey],
+    ) -> Vec<(pe_core::coords::CellKey, pe_core::MemberKey, pe_core::Frame)> {
+        let there = self.world.presences();
+        let Some(range) = there.range(me).filter(|_| self.world.holds_all().is_some()) else { return Vec::new() };
+        let mut out = Vec::new();
+        for c in self.held_in(range).into_iter().filter(|c| self.world.is_unheard(c)) {
+            let both = |m: &pe_core::MemberKey| Some((c, *m, there.present(me, &c)?.max(there.present(m, &c)?)));
+            out.extend(heard.iter().filter(|m| *m != me).filter_map(both));
+        }
+        out
     }
 
     /// What lies in each of these cells, hashed ([`World::hash_of_each`]).
@@ -158,6 +273,36 @@ impl WorldSnapshot {
         self.world.here()
     }
 
+    /// What everybody said of settling ([`World::stands`]).
+    pub fn stands(&self) -> &std::collections::BTreeMap<pe_core::MemberKey, crate::stands::Said> {
+        self.world.stands()
+    }
+
+    /// [`World::anew`].
+    pub fn anew(&self) -> Option<&crate::stands::Anew> {
+        self.world.anew()
+    }
+
+    /// [`World::puts_as_here`].
+    pub fn puts_as_here(&self, all: &[(ObjectId, bool)]) -> (Vec<ObjectId>, Option<crate::edit::Transaction>) {
+        self.world.puts_as_here(all)
+    }
+
+    /// [`World::hangs_from`].
+    pub fn hangs_from(&self, by: &pe_core::MemberKey, who: &pe_core::MemberKey) -> Option<Frame> {
+        self.world.hangs_from(by, who)
+    }
+
+    /// [`World::lacks_of`].
+    pub fn lacks_of(&self, me: &pe_core::MemberKey) -> Vec<pe_seams::statement::Lack> {
+        self.world.lacks_of(me)
+    }
+
+    /// Whether `who`, a member, has said nowhere yet that they are there, and since when they have been a member then.
+    pub fn joins_since(&self, who: &pe_core::MemberKey) -> Option<Frame> {
+        self.world.is_long_in_joining(who, Frame(u64::MAX)).then(|| self.world.came(who))
+    }
+
     /// Whether `id` is here, gone, or neither for all this machine knows.
     pub fn find(&self, id: ObjectId) -> crate::here::Found {
         self.world.find(id)
@@ -178,6 +323,16 @@ impl WorldSnapshot {
     /// What of it is a guess.
     pub fn open(&self) -> &crate::open::Open {
         self.world.open()
+    }
+
+    /// Since when `reader` is told that `id` isn't found ([`World::not_found`]).
+    pub fn not_found(&self, reader: ObjectId, id: ObjectId) -> Option<Frame> {
+        self.world.not_found(reader, id)
+    }
+
+    /// What was signed lately as not found ([`World::signed_answers`]).
+    pub fn signed_answers(&self) -> &std::collections::BTreeSet<crate::sought::Answer> {
+        self.world.signed_answers()
     }
 
     /// The cells that began so ([`World::starts`]).
@@ -209,6 +364,16 @@ impl WorldSnapshot {
     /// Where a member who arrives now stands ([`World::join_spawn`]); in a part of a world by what is here.
     pub fn join_spawn(&self) -> pe_seams::Pos {
         self.world.join_spawn()
+    }
+
+    /// [`World::says_of_arriving`] at this frame.
+    pub fn says_of_arriving(&self, who: pe_core::MemberKey) -> String {
+        self.world.says_of_arriving(who)
+    }
+
+    /// [`World::may_come_in_at`] at this frame.
+    pub fn may_come_in_at(&self, who: &pe_core::MemberKey, place: pe_seams::Pos) -> bool {
+        self.world.may_come_in_at(who, place)
     }
 
     /// The modules table's current rows at this frame (6.6): each script's active version.
@@ -305,6 +470,16 @@ impl WorldSnapshot {
         &self.store
     }
 
+    /// [`World::has_ranges`] at this frame.
+    pub fn has_ranges(&self) -> bool {
+        self.world.has_ranges()
+    }
+
+    /// [`World::limits_by_cell`] at this frame.
+    pub fn limits_by_cell(&self) -> bool {
+        self.world.limits_by_cell()
+    }
+
     /// [`World::is_part`] at this frame.
     pub fn is_part(&self) -> bool {
         self.world.is_part()
@@ -313,6 +488,27 @@ impl WorldSnapshot {
     /// [`World::body_of`] at this frame.
     pub fn body_of(&self, member: pe_core::MemberKey) -> Option<ObjectId> {
         self.world.body_of(member)
+    }
+
+    /// `member`'s body of the visit that began when they were let in at `since`: the one of their newest arrival. One that is left of an earlier visit, in a
+    /// place that nobody has been in since, isn't theirs any more, and goes as soon as its place goes on. Nor is any while they are here only from that
+    /// earlier visit ([`Self::is_from_before`]).
+    pub fn body_of_this_visit(&self, member: pe_core::MemberKey, since: pe_core::Frame) -> Option<ObjectId> {
+        if self.is_from_before(member, since) {
+            return None;
+        }
+        self.world.arrivals().get(&member).map(|a| a.body).filter(|b| self.store.exists(*b))
+    }
+
+    /// Whether `member`, who was let in at `since`, is here from an earlier visit still: this world hasn't had the end of that one yet. It comes, since nobody is let in
+    /// who is in, but it may take long: nobody may have all that they did just before.
+    pub fn is_from_before(&self, member: pe_core::MemberKey, since: pe_core::Frame) -> bool {
+        self.member_since(member).is_some_and(|f| f < since)
+    }
+
+    /// The frame at which `member` became one, if they are.
+    pub fn member_since(&self, member: pe_core::MemberKey) -> Option<pe_core::Frame> {
+        self.world.gov.members().get(&member).map(|m| m.since)
     }
 
     /// Whether object `id` is switched off, itself or by something above it ([`crate::switch`]).
@@ -395,7 +591,13 @@ impl WorldSnapshot {
 
     /// A component's description by id, `None` if it isn't registered.
     pub fn component_desc(&self, c: ComponentId) -> Option<&ComponentDesc> {
-        self.store.registry().get(c)
+        use crate::components::ids::{ACCESS, SIM_RANGE};
+        static RANGE: std::sync::LazyLock<ComponentDesc> =
+            std::sync::LazyLock::new(<crate::components::SimRange as pe_sim::Component>::desc);
+        let known = self.store.registry();
+        // An edit registers it where the domain has settings ([`crate::components::SimRange`]).
+        let range = || (c == SIM_RANGE && known.get(ACCESS).is_some()).then(|| &*RANGE);
+        known.get(c).or_else(range)
     }
 
     /// The rows that can name a blob, kept to find later which of them differ ([`WorldSnapshot::blob_rows_changed`]).

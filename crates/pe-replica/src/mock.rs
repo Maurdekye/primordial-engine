@@ -254,7 +254,7 @@ impl pe_seams::Part for MockPart {
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
         Vec::new()
     }
-    fn knows(&self, _: ObjectId) -> bool {
+    fn knows(&self, _: &MemberKey, _: ObjectId) -> bool {
         false
     }
     fn cells(&self, _: &MemberKey, _: &MemberKey, _: &[pe_seams::Lack]) -> Vec<pe_seams::SharedCell> {
@@ -415,6 +415,8 @@ impl WorldModel for MockWorld {
 
     /// It has no scripts.
     fn report_touches(&mut self, _on: bool) {}
+    fn set_elsewhere(&mut self, _said: Option<std::sync::Arc<crate::logic::Elsewhere>>) {}
+    fn scripts_miss_nothing(&mut self) {}
 
     /// Two phases, the mock's stand-in for pe-world's hand-first order: a frame's inputs apply before its edits.
     fn phase(entry: &SignedEntry) -> Phase {

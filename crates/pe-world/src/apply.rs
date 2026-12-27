@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::coords::CellKey;
-use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId};
+use pe_core::{EntryRef, Frame, Hash, MemberKey, ObjectId, OfPlayer};
 use pe_seams::{Class, FieldPath, Note, Outcome, Reason, ScriptTook, SignedEntry, Version};
 use pe_sim::{ComponentId, Node, Place, RowVersion, Transform};
 
 use crate::components::{
     Active, Collider, File, Folder, Hand, Light, Material, OneThing, Playback, Player, Playlist, Protection, RigidBody,
-    SimSize, Sound, Standard, ids,
+    Separate, SimSize, Sound, Standard, ids,
 };
 use crate::edit::{
     Actor, AssetTarget, MAX_NEW_OBJECTS, OWN_CHECK, Op, Precondition, Row, Target, Transaction, content_hash, row_tag,
@@ -37,7 +37,12 @@ pub struct Footprint {
     pub created: Vec<ObjectId>,
     /// Those of `created` that a `Bring` made (7.8c), whether they were here before or not. What hung on one before was let go, so
     /// all there is below it now is what this edit put there.
+    ///
+    /// Also those that took the place of something with the same id ([`Self::pushed_out`]).
     pub brought: Vec<ObjectId>,
+    /// Those of `created` whose id something here had already, or its tombstone: that went first (2.1). Not `Bring`'s, which is meant to.
+    /// No honest edit does it.
+    pub pushed_out: Vec<ObjectId>,
     /// Deleted (every object of each deleted subtree), in op order.
     pub removed: Vec<ObjectId>,
     /// Rows written or removed by edits, in op order (an object and component may repeat).
@@ -83,6 +88,35 @@ impl Footprint {
         let of = self.created.iter().chain(&self.removed).chain(&self.hands).chain(&self.players).chain(&self.grabs);
         let of = of.chain(&self.regrouped).chain(&self.placed).chain(&self.touched).copied();
         of.chain(self.rows.iter().map(|r| r.0)).chain(self.reparented.iter().map(|r| r.0)).collect()
+    }
+
+    /// Whether it did no more than write rows, push, let go without a throw, or move its author's own body and hands: nothing was made or went, nothing
+    /// hangs elsewhere, and nobody took hold of anything or threw it.
+    pub(crate) fn only_wrote(&self) -> bool {
+        let Footprint {
+            created,
+            brought,
+            pushed_out,
+            removed,
+            rows: _,
+            reparented,
+            pushes: _,
+            hands: _,
+            players: _,
+            throws,
+            grabs,
+            regrouped,
+            rekey,
+            velocities,
+            placed,
+            touched: _,
+        } = self;
+        let ids = [created, brought, pushed_out, removed, grabs, regrouped, placed];
+        ids.iter().all(|of| of.is_empty())
+            && reparented.is_empty()
+            && throws.is_empty()
+            && rekey.is_none()
+            && velocities.is_empty()
     }
 }
 
@@ -131,8 +165,10 @@ impl Caps {
             Outcome::Refused {
                 reason:
                     r @ (Reason::TooManyShapes { .. }
+                    | Reason::TooManyShapesHere { .. }
                     | Reason::TooManyScripts { .. }
                     | Reason::GuestLimit { .. }
+                    | Reason::TooWide { .. }
                     | Reason::RekeyBlocked { .. }
                     | Reason::TooLarge { .. }),
                 ..
@@ -202,6 +238,8 @@ struct Cx<'a> {
     chain: pe_core::ChainId,
     seq: u64,
     ids: &'a [ObjectId],
+    /// A saved home's edit, made here and never sent ([`World::apply_unsent`]).
+    unsent: bool,
     frame: Frame,
     /// The transaction's `New` indices and the ids they took, and the same ids by themselves.
     new: BTreeMap<u32, ObjectId>,
@@ -275,6 +313,20 @@ fn invalid_field(c: ComponentId, field: u32) -> Reason {
 /// The transaction would create more than [`MAX_NEW_OBJECTS`].
 fn too_large() -> Reason {
     Reason::TooLarge { limit: MAX_NEW_OBJECTS as u32 }
+}
+
+/// The ids of the new objects `tx` makes ([`Op::Create`], [`Op::Copy`]), where they follow from the entry. No more than it may make:
+/// with more it is refused.
+fn ids_of(src: &Source, tx: &Transaction) -> BTreeSet<ObjectId> {
+    let new = tx.ops.iter().flat_map(|op| match *op {
+        Op::Create { new, .. } => u64::from(new)..u64::from(new) + 1,
+        Op::Copy { new, size, .. } => u64::from(new)..u64::from(new) + u64::from(size),
+        _ => 0..0,
+    });
+    let new = new.take(MAX_NEW_OBJECTS + 1).filter(|&k| k >= src.ids.len() as u64);
+    new.filter_map(|k| u32::try_from(k).ok())
+        .map(|k| ObjectId::created(src.line, src.author, src.chain, src.seq, k))
+        .collect()
 }
 
 /// Refuses the op if the transaction would then have created more than [`MAX_NEW_OBJECTS`].
@@ -414,6 +466,7 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
         ids::MATERIAL => read_pod::<Material>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::STANDARD => read_pod::<Standard>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         ids::ACTIVE => read_pod::<Active>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
+        ids::SIM_SIZE => read_pod::<SimSize>(bytes).ok_or_else(|| invalid_field(c, 0))?.invalid_field(),
         _ => None,
     };
     if let Some(field) = own {
@@ -427,6 +480,12 @@ pub(crate) fn row_rules(c: ComponentId, bytes: &[u8]) -> Result<(), Reason> {
     }
     if c == ids::ONE_THING {
         let f: OneThing = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
+        if f.flags != 0 {
+            return Err(invalid_field(c, 0));
+        }
+    }
+    if c == ids::SEPARATE {
+        let f: Separate = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
         if f.flags != 0 {
             return Err(invalid_field(c, 0));
         }
@@ -598,6 +657,11 @@ impl World {
         if attest && (tx.ops.len() != 1 || !tx.preconditions.is_empty()) {
             return Err((None, invalid()));
         }
+        // Where nobody has all of the world, what changes the scripts holds nothing else (7.9): by its bytes alone, so everybody
+        // refuses it alike. World logic's own drafts are made where all of it is.
+        if self.has_ranges() && !src.author.is_logic() && tx.mixes_scripts_and_objects() {
+            return Err((None, invalid()));
+        }
         // A script's removal stands alone too (7.9a).
         let removes = tx.ops.iter().any(|o| matches!(o, Op::RemoveScript { .. }));
         if removes && tx.ops.len() != 1 {
@@ -614,6 +678,14 @@ impl World {
             if self.role_of(src.author).is_none() || tx.ops.is_empty() || !tx.ops.iter().all(press) {
                 return Err((None, Reason::NoPermission));
             }
+        }
+        // That something isn't here can't be asked of what the edit makes itself: whoever has something with that id would say
+        // otherwise than who hasn't, and for the edit it is no miss.
+        let own = ids_of(src, tx);
+        let brought = |x: &ObjectId| tx.ops.iter().any(|o| matches!(o, Op::Bring { id, .. } if id == x));
+        let absent = |p: &Precondition| matches!(p, Precondition::Absent(x) if own.contains(x) || brought(x));
+        if tx.preconditions.iter().any(absent) {
+            return Err((None, invalid()));
         }
         for (i, p) in tx.preconditions.iter().enumerate() {
             self.check(i as u32, p).map_err(|r| (None, r))?;
@@ -667,6 +739,7 @@ impl World {
             chain: src.chain,
             seq: src.seq,
             ids: src.ids,
+            unsent: src.unsettled,
             frame,
             new: BTreeMap::new(),
             new_ids: BTreeSet::new(),
@@ -687,6 +760,8 @@ impl World {
         };
         let mut work = self.clone_recording();
         work.store.begin_node_log();
+        // Whoever really makes an id gets it. Before the first op, so that none finds what is only here.
+        work.make_way(own.iter().copied(), &mut cx.fp);
         for (i, op) in tx.ops.iter().enumerate() {
             let i = i as u32;
             work.op(&mut cx, i, op).map_err(|r| (Some(i), r))?;
@@ -778,6 +853,11 @@ impl World {
             if !work.store.iter::<crate::components::SimRange>().all(good) {
                 return Err((None, invalid()));
             }
+            // Where each has a part, nobody has the whole: every machine would take its own part for it.
+            let whole = pe_seams::presence::Reach::Everything;
+            if (self.in_parts() || self.sim_range() != whole) && work.sim_range() == whole {
+                return Err((None, invalid()));
+            }
         }
         // The hold on the scripts (`components::ScriptsHeld`): an admin's edit takes it off, and none puts it on.
         if work.store.registry().get(ids::SCRIPTS_HELD).is_some()
@@ -826,15 +906,36 @@ impl World {
         // that adds shapes. An edit that adds none (a delete, a colour, a move) passes even past it.
         // The limit is the world's after the edit (`shape_limit`), so one edit may raise it and add shapes together.
         // A merge's re-apply in W takes O's verdict on the cap instead ([`Caps`], `crate::putback`).
-        // In a part: fewer than there are, until the limit goes by cell.
+        // Where it goes by cell ([`World::limits_by_cell`]), it is for each one the edit adds a shape in. Then the count of
+        // all that is here only says whether any can be past it.
+        // In a part: fewer than there are, unless the limit goes by cell.
         let (had, count, max) = (self.store.count(ids::COLLIDER), work.store.count(ids::COLLIDER), work.shape_limit());
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        let mut full = (count > max && count > had).then(|| Reason::TooManyShapes { limit: n(max), count: n(count) });
+        if self.limits_by_cell() && full.is_some() {
+            let wrote =
+                cx.fp.rows.iter().filter(|r| r.1 == ids::COLLIDER).map(|r| r.0).chain(cx.created.iter().copied());
+            full = work.overfull_cell(self, wrote, max).map(|(had, now)| Reason::TooManyShapesHere {
+                limit: n(max),
+                had: n(had),
+                adds: n(now.saturating_sub(had)),
+            });
+        }
         match &self.caps {
-            Caps::Judge if count > max && count > had => {
-                let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
-                return Err((None, Reason::TooManyShapes { limit: n(max), count: n(count) }));
+            Caps::Judge => {
+                if let Some(reason) = full {
+                    return Err((None, reason));
+                }
             }
-            Caps::Judge | Caps::Exempt => {}
+            Caps::Exempt => {}
             Caps::Refuse(reason) => return Err((None, reason.clone())),
+        }
+        // How large things may be where everybody has only a part of the world (3.5). As above, a merge's re-apply takes the
+        // verdict O gave: what else touched the thing there may have made it larger.
+        if matches!(self.caps, Caps::Judge)
+            && let Some((object, limit)) = self.outgrows(&work, &cx.fp)
+        {
+            return Err((None, Reason::TooWide { object, limit }));
         }
         // What guests made (7.8a): the new objects are marked, and the counts follow. The limits are counts too, so a
         // merge's re-apply takes O's verdict on them.
@@ -1458,7 +1559,7 @@ impl World {
             // Unreachable: the commit registered every one of them, and registered ids are never removed.
             debug_assert!(new.is_some(), "a commit's components are registered");
             let new = new.ok_or((VoidKind::RekeyBlockedAtActivation, None))?;
-            let (r, moves) = self.rekey_plan(&old_components, &new, modes, author);
+            let (r, moves) = self.rekey_plan(&old_components, &new, modes, author, None);
             match self.judge_rekey(&r) {
                 Ok(()) => {}
                 Err(Reason::TooLarge { .. }) => return Err((VoidKind::RekeyTooLarge, None)),
@@ -1469,7 +1570,7 @@ impl World {
             let mut rows: Vec<_> = moves.iter().flat_map(crate::script::Move::rows).collect();
             let mut live: BTreeSet<ObjectId> = moves.iter().filter_map(crate::script::Move::live).collect();
             let mut w = self.clone();
-            for o in w.relist_off(&old_components, &new) {
+            for o in w.relist_off(&old_components, &new, None) {
                 w.touch(o, version);
                 rows.push((o, ids::ACTIVE));
                 live.insert(o);
@@ -1481,7 +1582,7 @@ impl World {
             moved.map_err(|_| (VoidKind::RekeyBlockedAtActivation, None))?;
             // The per-player tables move with the rows (logic.md 7.4), in the same step, and the new version's
             // declared modes become its components' component-wide rows.
-            let (pp, _) = self.rekey_per_player(&old_components, &new, modes);
+            let (pp, _) = self.rekey_per_player(&old_components, &new, modes, None);
             w.apply_per_player_rekey(pp);
             // The cycle pins move with the components too, so a player's pin outlives the commit (logic.md 3.5).
             let (pins, _) = self.rekey_pins(&old_components, &new);
@@ -1574,7 +1675,7 @@ impl World {
                 ids.sort();
                 // The re-key's limits now, so the author hears at once; they are judged again at `F`.
                 if let Some((_, old)) = &held {
-                    let (report, _) = self.rekey_plan(old, &reg, &cx.declared, cx.author);
+                    let (report, _) = self.rekey_plan(old, &reg, &cx.declared, cx.author, None);
                     self.judge_rekey(&report)?;
                 }
                 (ids, cx.declared.clone())
@@ -1670,7 +1771,7 @@ impl World {
         if same.is_none() {
             self.register_script(&asset, &v, &new, Kind::Shader)?;
             if let Some(h) = &had {
-                let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author);
+                let (report, _) = self.rekey_plan(&h.components, &new, &[], cx.author, None);
                 self.judge_rekey(&report)?;
             }
         }
@@ -1786,32 +1887,54 @@ impl World {
         by: (MemberKey, u32),
         rows: &[Row],
     ) -> Result<(), Reason> {
-        if !self.permits(cx.author, perm::ADMIN) {
+        if !self.permits(cx.author, perm::ADMIN) && !self.may_bring_since_anew(&cx.author) {
             return Err(Reason::NoPermission);
+        }
+        // By the ids alone, before anything that is here: where the player's hand or body isn't, or before they have come, nothing else
+        // shows it, and everybody has to say the same.
+        let under_body = matches!(parent, Target::Existing(p) if p.of_player() == Some(OfPlayer::Body));
+        if !crate::content::is_real(id) || under_body {
+            return Err(invalid());
         }
         within_cap(cx, 1)?;
         // That it isn't here is no miss: it may be anywhere.
         self.store.note_new(id);
-        if !crate::content::is_real(id) || self.placed_by_logic(id).is_some() {
-            return Err(invalid());
-        }
-        let mut fp = std::mem::take(&mut cx.fp);
-        self.take_called(std::iter::once(id), &mut fp);
-        cx.fp = fp;
+        // Its tombstone too: only here would it say that something hung on it.
+        self.clear_away(&[id], &mut cx.fp);
         cx.fp.brought.push(id);
-        // Its parts elsewhere were let go too, so how large it is follows from what it gets now.
-        if self.alone.contains_key(&id) {
-            Arc::make_mut(&mut self.alone).remove(&id);
-            Arc::make_mut(&mut self.open).sizes.remove(&id);
-        }
         self.make(cx, i, id, parent, index, by, rows)?;
-        // It may have been deleted here.
-        Arc::make_mut(&mut self.brought_back).insert(id);
-        if self.tombstones.contains_key(&id) {
-            Arc::make_mut(&mut self.tombstones).remove(&id);
-        }
         cx.undo.push(Op::Delete { id: Target::Existing(id) });
         Ok(())
+    }
+
+    /// What is here with one of `ids`, which an edit is about to make, goes first, alone, and what it left when it was deleted (2.1). Who
+    /// makes an id can be worked out before, so somebody may have put something else there, where not everybody sees it.
+    fn make_way(&mut self, ids: impl Iterator<Item = ObjectId>, fp: &mut Footprint) {
+        // That one isn't here is no miss: it is about to be made.
+        let ids = ids.inspect(|&x| self.store.note_new(x));
+        let taken: Vec<ObjectId> = ids.filter(|x| self.store.exists(*x) || self.tombstones.has(x)).collect();
+        if !taken.is_empty() {
+            self.clear_away(&taken, fp);
+            fp.brought.extend(&taken);
+            fp.pushed_out.extend(taken);
+        }
+    }
+
+    /// Takes out `ids`, each alone, for something new with the same id. What hung on one hangs nowhere then.
+    fn clear_away(&mut self, ids: &[ObjectId], fp: &mut Footprint) {
+        self.take_called(ids.iter().copied(), fp);
+        for id in ids {
+            // Its parts elsewhere were let go too, so how large it is follows from what it gets now.
+            if self.alone.contains_key(id) {
+                Arc::make_mut(&mut self.alone).remove(id);
+                Arc::make_mut(&mut self.open).sizes.remove(id);
+            }
+            if self.tombstones.has(id) {
+                Arc::make_mut(&mut self.tombstones).remove(id);
+            }
+        }
+        // The new one has no row of its body until the next cut.
+        Arc::make_mut(&mut self.brought_back).extend(ids);
     }
 
     /// The object `id` under `parent` with `rows`, for an op that makes it: who made it, and when ([`pe_sim::Node::made`]).
@@ -2028,12 +2151,16 @@ impl World {
         let t = Arc::make_mut(&mut self.tombstones);
         // Whoever deletes asks for the table's size ([`crate::tree::tombstones_record_len`]).
         t.keep_len(self.store.registry());
-        for (d, s) in stones {
-            if keep {
-                t.insert(d, s);
-            } else {
-                t.leave(d, crate::stones::Trace::of(&s));
+        if !keep {
+            let of: BTreeMap<ObjectId, &Tombstone> = stones.iter().map(|(d, s)| (*d, s)).collect();
+            for (d, s) in &stones {
+                let parent = s.parent.and_then(|p| of.get(&p).copied());
+                t.leave(*d, crate::stones::Trace::of(s, crate::stones::hangs(s, parent)));
             }
+            return;
+        }
+        for (d, s) in stones {
+            t.insert(d, s);
         }
     }
 
@@ -2583,9 +2710,21 @@ impl World {
         }
         if c == ids::PROTECTION {
             let p: Protection = read_pod(bytes).ok_or_else(|| invalid_field(c, 0))?;
-            self.check_protection_write(cx.author, id, Some(p.owner))?;
+            // What an admin brings back is protected as it was (7.8c): by who made it, and by nobody else.
+            let creator = self.store.node(id).creator;
+            match creating && cx.fp.brought.last() == Some(&id) {
+                // What a home was saved with is protected as it was, by whoever that is.
+                _ if creating && cx.unsent => {}
+                true if p.owner == creator => {}
+                true => return Err(Reason::Protected { owner: creator }),
+                false => self.check_protection_write(cx.author, id, Some(p.owner))?,
+            }
         }
         row_rules(c, bytes)?;
+        // A new object may come with more, as a copy from elsewhere does: it counts as the most there is (3.5).
+        if c == ids::SIM_SIZE && !creating && read_pod::<SimSize>(bytes).is_none_or(|z| z.metres > SimSize::MOST) {
+            return Err(invalid_field(c, 0));
+        }
         // A `Playback` is anchored at the entry's own frame, whatever anchor the author wrote (3.2).
         let anchored = (c == ids::PLAYBACK).then(|| anchored(cx.frame, bytes));
         let bytes = anchored.as_deref().unwrap_or(bytes);
@@ -3117,7 +3256,7 @@ pub(crate) fn node_version(n: &Node) -> Version {
     Version { entry: EntryRef(Hash(n.version_entry)), op: n.version_op }
 }
 
-fn read_pod<T: bytemuck::Pod>(b: &[u8]) -> Option<T> {
+pub(crate) fn read_pod<T: bytemuck::Pod>(b: &[u8]) -> Option<T> {
     (b.len() == size_of::<T>()).then(|| bytemuck::pod_read_unaligned(b))
 }
 

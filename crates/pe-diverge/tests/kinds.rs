@@ -128,6 +128,12 @@ impl WorldModel for Faulty {
     fn report_touches(&mut self, on: bool) {
         self.inner.report_touches(on)
     }
+    fn set_elsewhere(&mut self, said: Option<std::sync::Arc<pe_replica::logic::Elsewhere>>) {
+        self.inner.set_elsewhere(said)
+    }
+    fn scripts_miss_nothing(&mut self) {
+        self.inner.scripts_miss_nothing();
+    }
     fn logic_stage(&mut self, frame: Frame, stage: Stage, runner: &mut dyn ScriptRunner) -> LogicFx {
         self.inner.logic_stage(frame, stage, runner)
     }

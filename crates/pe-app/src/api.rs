@@ -63,13 +63,15 @@ pub fn snapshot_of(replica: &dyn Replica) -> Option<Arc<WorldSnapshot>> {
 pub struct ToSave {
     pub world: Arc<WorldSnapshot>,
     pub physics: Option<Arc<Keyframe>>,
+    /// Cells of it that others have newer: they aren't saved from here.
+    pub old: std::collections::BTreeSet<pe_seams::CellKey>,
 }
 
 /// The replica's present state for a save, if it is a pe-world replica ([`Replica::state_to_save`]).
 pub fn to_save_of(replica: &mut dyn Replica) -> Option<ToSave> {
     let s = replica.state_to_save()?;
     let physics = s.physics.and_then(|p| p.downcast::<Keyframe>().ok());
-    Some(ToSave { world: s.world.downcast::<WorldSnapshot>().ok()?, physics })
+    Some(ToSave { world: s.world.downcast::<WorldSnapshot>().ok()?, physics, old: Default::default() })
 }
 
 /// The replica's world at `Cv` as pe-world's snapshot (S2 v1.7's `agreed_snapshot`), if there is one.
@@ -164,6 +166,9 @@ pub struct ApiShared {
     answered: Condvar,
     /// Whether a save waits for the state ([`ApiShared::state_wanted`]), so that each tick reads only this.
     wanted: AtomicBool,
+    /// Whose things an admin here deletes in this whole domain, until the simulation signs it. In here and not in a slot of the
+    /// program: it mustn't reach another domain that the player goes to meanwhile.
+    clears: Mutex<Vec<MemberKey>>,
 }
 
 /// The saver's question for the domain's state, and the simulation's answer.
@@ -287,7 +292,30 @@ impl ApiShared {
             to_save: Mutex::default(),
             answered: Condvar::new(),
             wanted: AtomicBool::new(false),
+            clears: Mutex::default(),
         }
+    }
+
+    /// Has the simulation sign that all `who` made in this domain goes ([`crate::local::clear`]).
+    pub(crate) fn ask_clear(&self, who: MemberKey) {
+        let mut all = self.clears.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.contains(&who) {
+            all.push(who);
+        }
+    }
+
+    /// Has `sign` sign what [`Self::ask_clear`] was asked. What it doesn't take stays asked, until [`Self::drop_clear`] takes it back: so
+    /// whoever asked can tell what was sent from what wasn't.
+    pub(crate) fn sign_clears(&self, mut sign: impl FnMut(MemberKey) -> bool) {
+        self.clears.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| !sign(*k));
+    }
+
+    /// Takes back what nobody signed yet. Whether there was such a one.
+    pub(crate) fn drop_clear(&self, who: MemberKey) -> bool {
+        let mut all = self.clears.lock().unwrap_or_else(|e| e.into_inner());
+        let had = all.len();
+        all.retain(|k| *k != who);
+        all.len() < had
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {

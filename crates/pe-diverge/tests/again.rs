@@ -176,6 +176,7 @@ impl EntrySource for Source {
 }
 
 struct Machine {
+    /// Boxed: a few of these on the stack are more than a test's thread has.
     r: Box<ReplicaImpl<PeWorld>>,
     source: Source,
 }
@@ -192,6 +193,9 @@ impl Machine {
         w.settle_apart_anew();
         let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica").with_places();
         r.take_notes(true);
+        if r.world().world().shared_modules().next().is_some() {
+            r = r.with_runner(Box::new(scripts::Counts::default()));
+        }
         Machine { r: Box::new(r), source }
     }
 
@@ -330,7 +334,9 @@ fn state(r: &ReplicaImpl<PeWorld>, id: ObjectId) -> Option<impl std::fmt::Debug 
     let at = w.store().get::<Transform>(id).copied()?;
     let of = w.store();
     let rows = (of.get::<RigidBody>(id).copied(), of.get::<Collider>(id).copied(), of.get::<Playback>(id).copied());
-    Some((at, rows, ph.pose(id).ok(), ph.velocity(id).ok(), ph.is_awake(id).ok()))
+    let counted = scripts::number(of, scripts::component("Counts").id(), id);
+    // The count first, since only the beginning of this is printed.
+    Some((counted, at, rows, ph.pose(id).ok(), ph.velocity(id).ok(), ph.is_awake(id).ok()))
 }
 
 /// What the sorting asks for, from what a machine wrote down. The world is no world of parts, so who is where comes from here.
@@ -356,6 +362,8 @@ struct Tally {
     parts: usize,
     full: usize,
     stepped: u64,
+    /// Boxes of which it was asked what lies around them, and those for which that was looked up.
+    near: [u64; 2],
     /// Places of the other side's history that were asked for on the way.
     asked: usize,
     /// Things that were worked out and came out otherwise than on either side.
@@ -445,6 +453,22 @@ fn compare(
     how: How,
     tally: &mut Tally,
 ) -> Machines {
+    compare_at((MEET, &[]), seed, w, doings, present, slack, how, tally)
+}
+
+/// The same where they meet at this frame. Long after they parted a machine keeps few states: those up to [`MEET`] stay all the same, as in a game in which somebody is away, and of what comes after that the newest
+/// one at each of the frames that come with it.
+#[allow(clippy::too_many_arguments)]
+fn compare_at(
+    (meet, kept): (u64, &[u64]),
+    seed: u64,
+    w: &World,
+    doings: &[Vec<SignedEntry>; 2],
+    present: Option<[BTreeSet<CellKey>; 2]>,
+    slack: Option<f64>,
+    how: How,
+    tally: &mut Tally,
+) -> Machines {
     let (mut all, mut each) = (Source::default(), [Source::default(), Source::default()]);
     for (s, es) in doings.iter().enumerate() {
         es.iter().for_each(|e| {
@@ -457,10 +481,20 @@ fn compare(
     }
     let mut truth = Machine::new(w, all.clone());
     let mut sides = each.map(|e| Machine::new(w, e));
-    truth.to(MEET);
-    sides.iter_mut().for_each(|m| m.to(MEET));
+    truth.to(meet);
+    let states = sides.each_mut().map(|m| {
+        let of = |m: &Machine| m.r.past().expect("notes and states").states;
+        m.to(MEET.min(meet));
+        let mut states = of(m);
+        for f in kept {
+            m.to(*f);
+            states.extend(of(m).pop_last());
+        }
+        m.to(meet);
+        states
+    });
     if let Some(slack) = slack {
-        sides.iter_mut().for_each(|m| m.r.notes_mut().expect("taken").fold(Frame(MEET - 20), slack));
+        sides.iter_mut().for_each(|m| m.r.notes_mut().expect("taken").fold(Frame(meet - 20), slack));
     }
 
     let notes = [0, 1].map(|s| match &present {
@@ -474,7 +508,7 @@ fn compare(
     let mut right = BTreeMap::new();
     for (&c, v) in &verdicts {
         match v {
-            Verdict::Same | Verdict::Join => {}
+            Verdict::Same => {}
             Verdict::From(s) => drop(right.insert(c, usize::from(*s == Side::B))),
             Verdict::Again { from, .. } => drop(cells.insert(c, *from)),
         }
@@ -492,11 +526,17 @@ fn compare(
         None
     } else {
         tally.again += 1;
-        let mut past = [0, 1].map(|s| sides[s].r.past().expect("notes and states"));
+        let mut past = [0, 1].map(|s| {
+            let mut past = sides[s].r.past().expect("notes and states");
+            if meet > MEET {
+                past.states = states[s].clone();
+            }
+            past
+        });
         let (own, theirs) = (past[0].clone(), past[1].clone());
         // What a request for these places from this frame on brings.
         let give = |cubes: &[(CellKey, bool)], from: Frame| {
-            let part = theirs.part(cubes, from, Frame(MEET), Pos::ORIGIN, &|_, _, _| true).expect("from so far back");
+            let part = theirs.part(cubes, from, Frame(meet), Pos::ORIGIN, &|_, _, _| true).expect("from so far back");
             PastPart::from_bytes(&part.to_bytes().expect("physics with bytes"), &own).expect("as it was sent")
         };
         let over = how == How::Asking;
@@ -521,7 +561,7 @@ fn compare(
                 let mut a = sides[0].r.all_again(about, past, &BTreeSet::new());
                 // A few frames at a time, as beside a game.
                 let ran = loop {
-                    match a.run(Frame(MEET), 100) {
+                    match a.run(Frame(meet), 100) {
                         Ok(false) => {}
                         Err(Failed::Lacks) if asks => {
                             let part = ask(a.lacks().expect("one runs"));
@@ -535,8 +575,9 @@ fn compare(
             How::Whole | How::Asking => {
                 let of = (about.cells.clone(), right.clone(), all.entries.clone());
                 sides[0].r.again(Frame(APART), &of.0, of.1, past, of.2).and_then(|mut a| {
+                    a.compares_what_is_near();
                     loop {
-                        match a.run(Frame(MEET), u64::MAX) {
+                        match a.run(Frame(meet), u64::MAX) {
                             Err(Failed::Lacks) if asks => {}
                             done => break done,
                         }
@@ -577,6 +618,7 @@ fn compare(
     tally.full += worked.iter().filter(|(_, w)| !w.arrival.ids.is_empty()).count();
     tally.stepped += worked.iter().map(|(a, _)| a.counts.stepped).sum::<u64>();
     for (a, _) in &worked {
+        tally.near = [tally.near[0] + a.counts.boxes, tally.near[1] + a.counts.looked_up];
         let joined = a.joined();
         let differs = |x: &&ObjectId| sides.iter().any(|m| state(&m.r, **x) != state(&truth.r, **x));
         tally.joined += joined.len();
@@ -663,6 +705,15 @@ fn compare(
         if found {
             continue;
         }
+        // In a place that neither side has to take over, and that isn't worked out, each side has it, if it has the place at all.
+        let place = truth.world().places().cell(x).filter(|c| !cells.contains_key(c) && !right.contains_key(c));
+        if let Some(c) = place.filter(|_| want.is_some()) {
+            for (s, m) in sides.iter().enumerate().filter(|(_, m)| m.world().here().has(&c)) {
+                if m.world().places().cell(x) != Some(c) {
+                    say(&format!("missing on side {s} in {c:?}, which nobody has to work out"), &of(&m.r, x));
+                }
+            }
+        }
         let mut anywhere = false;
         for (s, m) in sides.iter().enumerate() {
             let Some(c) = m.world().places().cell(x) else { continue };
@@ -706,6 +757,7 @@ fn run(worlds: std::ops::Range<u64>, slack: Option<f64>, how: How) -> Tally {
         parts,
         full,
         stepped,
+        near,
         asked,
         new,
         turned,
@@ -716,7 +768,7 @@ fn run(worlds: std::ops::Range<u64>, slack: Option<f64>, how: How) -> Tally {
     } = &tally;
     println!(
         "slack {slack:?}: {worlds} worlds, {again} with something to work out, {taken} cells taken over; {joined} things joined, {changed} of them changed, \
-         {back} times back, {parts} small worlds, {full} with something in them, {stepped} frames stepped, {asked} places asked for, {new} came out as on neither side; {turned} actions judged otherwise, {clears} that clear away; failed {failed:?}; {} wrong",
+         {back} times back, {parts} small worlds, {full} with something in them, {stepped} frames stepped, {near:?} boxes asked about and looked up, {asked} places asked for, {new} came out as on neither side; {turned} actions judged otherwise, {clears} that clear away; failed {failed:?}; {} wrong",
         wrong.len()
     );
     tally
@@ -724,19 +776,24 @@ fn run(worlds: std::ops::Range<u64>, slack: Option<f64>, how: How) -> Tally {
 
 #[path = "again/by_hand.rs"]
 mod by_hand;
+#[path = "again/scripts.rs"]
+mod scripts;
 #[path = "again/wakes.rs"]
 mod wakes;
 #[path = "again/without.rs"]
 mod without;
 
-/// Red with any one line of the rules left out (`35-working-cells-out.md`, sections 2 and 3).
+/// Red with any one line of the rules left out (`35-working-cells-out.md`, sections 2 and 3). What lies near something is the same as if nothing of it were kept, and what rests isn't looked up in each step
+/// (case 4: that took 6 of 8 ms of a step; red with it looked up each time).
 #[test]
 fn what_two_sides_did_apart_comes_out_as_if_they_had_never_been() {
     let tally = run(1..61, None, How::Whole);
     assert!(tally.wrong.is_empty(), "{}", tally.wrong.join("\n"));
     assert!(tally.failed.is_empty(), "{:?}", tally.failed);
-    assert!(tally.again > 20 && tally.taken > 20 && tally.new > 20 && tally.joined > 20);
+    // Fewer are taken over since a cell that was empty on both sides all the time isn't any more (14 of these worlds' cells are left).
+    assert!(tally.again > 20 && tally.taken > 10 && tally.new > 20 && tally.joined > 20);
     assert!(tally.turned > 10 && tally.clears > 10, "{} and {}", tally.turned, tally.clears);
+    assert!(tally.near[0] > 1000 && 4 * tally.near[1] < tally.near[0], "{:?}", tally.near);
 }
 
 /// However coarse the notes are, the same comes out: they only make more join.
@@ -776,6 +833,71 @@ fn without_a_state_from_before_nothing_is_worked_out() {
     let cells = [(cell(0, 0), Frame(20))].into();
     let got = m.r.again(Frame(APART), &cells, BTreeMap::new(), [past(), none], BTreeMap::new());
     assert_eq!(got.err(), Some(Failed::NoState));
+}
+
+/// (@chunks-reviewer) This machine has no state of a place from when the two parted, since its player only came there later. The other side has one, and that is as good
+/// where both have the same up to then. If the other one lacks something from before that ([`About::own_only`]), it is no beginning. Red with the
+/// other side's state taken all the same.
+#[test]
+fn a_state_that_lacks_something_is_no_beginning() {
+    let keys = TestKeys::new(3, 2);
+    let w = genesis(&keys, &mut Random::new(1), 1);
+    let mut m = Machine::new(&w, Source::default());
+    m.to(MEET);
+    let whole = m.r.past().expect("notes and states");
+    let part = |c: CellKey| {
+        let part = whole.part(&[(c, false)], Frame(APART), Frame(MEET), Pos::ORIGIN, &|_, _, _| true);
+        let bytes = part.expect("from before they parted").to_bytes().expect("physics with bytes");
+        let mut out = Past::default();
+        out.add(PastPart::from_bytes(&bytes, &whole).expect("as it was sent"), &whole).expect("they go together");
+        out
+    };
+    let (here, later) = (cell(0, 0), cell(3, 0));
+    let begin = |c: CellKey, alone: bool| {
+        let about = About::new(Frame(APART), [(c, Frame(APART))].into(), BTreeMap::new(), BTreeMap::new());
+        let about = if alone { about.own_only() } else { about };
+        m.r.again_about(about, [part(here), whole.clone()]).err()
+    };
+    assert_eq!([begin(here, false), begin(here, true), begin(later, false)], [None; 3]);
+    assert_eq!(begin(later, true), Some(Failed::NoState));
+}
+
+/// Nobody did anything for a while after the two parted, so the other side gives its history only from later on: from where the first place has to be
+/// worked out. This machine begins at its own state from before the parting all the same, and gets to the end. Red with a state asked for
+/// that both sides' notes reach back to: then there is none, however often it is tried.
+#[test]
+fn it_begins_before_the_other_side_s_history_does() {
+    let keys = TestKeys::new(3, 2);
+    let w = genesis(&keys, &mut Random::new(1), 1);
+    let mut m = Machine::new(&w, Source::default());
+    m.to(MEET);
+    let whole = m.r.past().expect("notes and states");
+    // From a state on that it kept: of long ago there are only a few.
+    let late = *whole.states.keys().find(|f| **f > Frame(APART)).expect("states since they parted");
+    let c = cell(0, 0);
+    let given = |cells: &[(CellKey, bool)], from: Frame| {
+        let part = whole.part(cells, from, Frame(MEET), Pos::ORIGIN, &|_, _, _| true).expect("it has all");
+        PastPart::from_bytes(&part.to_bytes().expect("physics with bytes"), &whole).expect("as it was sent")
+    };
+    let mut theirs = Past::default();
+    theirs.add(given(&[(c, false)], late), &whole).expect("they go together");
+    let first = whole.states.range(..=Frame(APART)).next_back().map(|(f, _)| *f).expect("a state from before");
+    assert!(theirs.notes.whole_from() > Frame(APART) && first <= Frame(APART), "it tests nothing");
+    let about = About::new(Frame(APART), [(c, late)].into(), BTreeMap::new(), m.source.entries.clone());
+    let mut again = m.r.again_about(about, [whole.clone(), theirs]).expect("a state of its own");
+    let there = (0..20).find_map(|_| match again.run(Frame(MEET), u64::MAX) {
+        Err(Failed::Lacks) => {
+            let lacks = again.lacks().clone();
+            for (side, places) in lacks.places.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+                let from = places.values().copied().min().expect("one at least");
+                let cells: Vec<(CellKey, bool)> = places.keys().copied().collect();
+                again.give(side, Some(given(&cells, from))).expect("they go together");
+            }
+            None
+        }
+        got => Some(got),
+    });
+    assert_eq!(there, Some(Ok(true)));
 }
 
 /// Of the other side's history only the places to work out come over the line at first, and then whatever the small world asks for;
@@ -818,6 +940,29 @@ fn a_history_with_a_gap_is_not_given() {
     assert!(first.0 < MEET && from(first.0).is_some(), "from {first:?} on it has all");
 }
 
+/// A state from before all that is noted is no use to begin with: nobody could say what happened since. The world's first state is one of
+/// those, and it is always there. Red where it is named: then each try comes to nothing, and nobody learns that the next one will too.
+#[test]
+fn a_state_from_before_all_that_is_noted_isnt_one_to_begin_with() {
+    use pe_seams::returning::Returns;
+    let keys = TestKeys::new(3, 2);
+    let w = genesis(&keys, &mut Random::new(5), 1);
+    let mut m = Machine::new(&w, Source::default());
+    m.r.take_notes(false);
+    m.to(APART + 100);
+    m.r.take_notes(true);
+    m.to(MEET);
+    let past = m.r.past().expect("notes and states");
+    assert!(past.states.range(..=Frame(APART)).next().is_some(), "it has states from before");
+    let (first, _) = past.states.range(past.notes.whole_from()..).next().expect("states since then");
+    let begins = |f: u64| m.r.kept_before(Frame(f));
+    assert_eq!([begins(APART), begins(first.0 - 1)], [None; 2]);
+    assert_eq!([begins(first.0), begins(first.0 + 1)], [Some(*first); 2]);
+    let said = m.r.kept_around(Frame(APART));
+    let noted = format!("it is noted from Some({}) on", past.notes.whole_from().0);
+    assert!(said.contains(&noted), "{said}");
+}
+
 /// Every state that comes over the line is what it was, to the bit, though what rests is in it once. What isn't here is named, and bytes
 /// that are cut short make nothing.
 #[test]
@@ -843,6 +988,9 @@ fn a_history_over_the_line_is_the_same() {
     assert_eq!((times, states > 5), (1, true), "the floor lies there all the time");
     let bytes = part.to_bytes().expect("physics with bytes");
     println!("{} bytes for {states} states of {} things", bytes.len(), part.steps[0].came.ids.len());
+    let read = PastPart::from_bytes(&bytes, &past).expect("as it was sent");
+    let places = |p: &PastPart| p.steps.iter().map(|s| s.came.cells.clone()).collect::<Vec<_>>();
+    assert_eq!(places(&read), places(&part), "of the same places, in the same order");
     let mut got = Past::default();
     got.add(PastPart::from_bytes(&bytes, &past).expect("as it was sent"), &past).expect("they go together");
     assert_eq!(got.states.len(), states);
@@ -877,4 +1025,41 @@ fn a_history_over_the_line_is_the_same() {
     // Not what the giver has, but had no part in.
     let nothing = past.part(&whole, first, Frame(MEET), Pos::ORIGIN, &|_, _, _| false).expect("from before");
     assert!(nothing.steps.iter().all(|s| s.came.cells.is_empty()));
+}
+
+/// (Case 4) What an answer says of thousands of places in which nothing changes costs next to nothing for each further state: it was 62 bytes for each place and state, some 33 MB in case 4, and
+/// sending that took longer than all else. What does change is told, in whatever order the places come, also of a place that isn't right for a while. Red with each state's places written out.
+#[test]
+fn places_that_stay_as_they_are_cost_next_to_nothing_in_an_answer() {
+    let keys = TestKeys::new(3, 2);
+    let mut r = Random::new(5);
+    let w = genesis(&keys, &mut r, 1);
+    let mut m = Machine::new(&w, Source::default());
+    m.to(MEET);
+    let past = m.r.past().expect("notes and states");
+    // Whoever is asked has them all. Every seventh is no part of the answer in some of the states.
+    let asked = |n: i128| -> Vec<(CellKey, bool)> {
+        let mut all: Vec<_> =
+            (0..n).map(|i| (CellKey { level: 0, c: [1_000 + i % 61, i / 61, 7] }, i % 5 == 0)).collect();
+        all.sort_by_key(|(c, _)| (c.c[0] * 31 + c.c[1] * 17) % 101);
+        all
+    };
+    let had = |f: Frame, c: &CellKey, _: &_| (c.c[0] + c.c[1]) % 7 != 0 || !(f.0 / 8).is_multiple_of(3);
+    let mut sizes = Vec::new();
+    for (n, right) in [(10, true), (3_000, true), (3_000, false)] {
+        let right = |f: Frame, c: &CellKey, known: &pe_world::here::Known| right || had(f, c, known);
+        let part = past.part(&asked(n), Frame(APART), Frame(MEET), Pos::ORIGIN, &right).expect("from before");
+        let bytes = part.to_bytes().expect("physics with bytes");
+        let read = PastPart::from_bytes(&bytes, &past).expect("as it was sent");
+        let places = |p: &PastPart| p.steps.iter().map(|s| s.came.cells.clone()).collect::<Vec<_>>();
+        assert_eq!(places(&read), places(&part));
+        let named: Vec<usize> = places(&part).iter().map(Vec::len).collect();
+        println!("{n} places: {} bytes, {named:?} in the states", bytes.len());
+        sizes.push((bytes.len(), named));
+    }
+    let states = sizes[1].1.len();
+    assert!(states > 5 && sizes[1].1.iter().all(|n| *n == 3_000), "{:?}", sizes[1].1);
+    assert!(sizes[2].1.iter().collect::<BTreeSet<_>>().len() > 1, "it tests nothing: {:?}", sizes[2].1);
+    let more = sizes[1].0 - sizes[0].0;
+    assert!(more < 3_000 * 24, "{more} bytes for 3,000 places in {states} states");
 }
