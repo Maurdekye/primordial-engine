@@ -333,6 +333,10 @@ impl SimStore {
             }
         }
         self.columns.retain(|id, col| col.len() > 0 || registry.get(*id).is_some());
+        // An object's hash says how its components are described too.
+        if self.columns.keys().any(|&c| registry.get(c) != self.registry.get(c)) {
+            self.hashes = HashCache::default();
+        }
         self.registry = registry;
         Ok(())
     }
@@ -612,11 +616,15 @@ impl SimStore {
                 return Err(Error::InvalidValue { component: c.0, object: id, field: field.to_string() });
             }
         }
-        let had: Vec<ComponentId> =
-            self.columns.iter().filter(|(c, col)| **c != ComponentId::NODE && col.has(id)).map(|(c, _)| *c).collect();
-        for c in had {
-            self.drop_row(c, id);
+        // What isn't here has no rows.
+        if self.live(id) {
+            let had = self.columns.iter().filter(|(c, col)| **c != ComponentId::NODE && col.has(id));
+            let had: Vec<ComponentId> = had.map(|(c, _)| *c).collect();
+            for c in had {
+                self.drop_row(c, id);
+            }
         }
+        debug_assert!(self.columns.iter().all(|(c, col)| *c == ComponentId::NODE || !col.has(id)));
         self.put_row(ComponentId::NODE, id, bytemuck::bytes_of(node));
         self.log_node(id);
         for &(c, row, v) in rows {
@@ -692,6 +700,46 @@ impl SimStore {
             col.remove(id);
         }
         true
+    }
+
+    /// Each of `ids` becomes the object that `from` has, or goes if it has none: as [`SimStore::import_object`] and
+    /// [`SimStore::import_remove`] one after another, but a component that few objects have costs only these. Both must be of the same
+    /// registry, so every row of `from` is a valid one here.
+    pub fn import_from(&mut self, from: &SimStore, ids: &[ObjectId]) {
+        let (mut come, go): (Vec<ObjectId>, Vec<ObjectId>) = ids.iter().partition(|&&id| from.exists(id));
+        for id in go {
+            self.import_remove(id);
+        }
+        come.sort_unstable();
+        come.dedup();
+        for &id in come.iter().filter(|&&id| self.live(id)).collect::<Vec<_>>() {
+            let had = self.columns.iter_mut().filter(|(c, _)| **c != ComponentId::NODE);
+            had.for_each(|(_, col)| _ = col.remove(id));
+        }
+        for &id in &come {
+            let node = from.row_quiet(ComponentId::NODE, id).expect("it exists");
+            self.put_row(ComponentId::NODE, id, node);
+            self.log_node(id);
+        }
+        for (&c, theirs) in from.columns.iter().filter(|(c, _)| **c != ComponentId::NODE) {
+            let few = theirs.len() < come.len();
+            let of: Vec<ObjectId> = match few {
+                true => theirs.rows.keys().copied().filter(|x| come.binary_search(x).is_ok()).collect(),
+                false => come.iter().copied().filter(|&x| theirs.has(x)).collect(),
+            };
+            if of.is_empty() {
+                continue;
+            }
+            let col = self.columns.entry(c).or_insert_with(|| Column::new(theirs.size));
+            for id in of {
+                col.put(id, theirs.get(id).expect("it has the row"));
+                // What is new in a column has none yet.
+                let v = theirs.version(id);
+                if v != RowVersion::NONE {
+                    col.set_version(id, v);
+                }
+            }
+        }
     }
 
     /// An object's rows other than its `Node`, each with its version, in component id order: what

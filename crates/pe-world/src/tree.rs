@@ -79,8 +79,10 @@ pub mod table {
     pub const STARTED: u8 = 16;
     /// What happened to each object that an action has named (agreement.md 3b).
     pub const HAPPENED: u8 = 17;
-    /// Numbers that no table has yet. 18 is for what each object looked for and nobody had (3.5c).
-    pub const UNUSED: [u8; 1] = [18];
+    /// Numbers that no table has yet.
+    pub const UNUSED: [u8; 0] = [];
+    /// What each object looked for and nobody had (3.5c).
+    pub const SOUGHT: u8 = 18;
     /// The newest arrival of each member (8.2a).
     pub const ARRIVED: u8 = 19;
     /// Since which step each group has stood still ([`crate::still`]).
@@ -152,8 +154,8 @@ pub const TABLE_SIDES: [TableSide; table::COUNT] = [
     TableSide::NoObject,
     // HAPPENED: the object.
     TableSide::Object(key_object),
-    // 18, not in use yet.
-    TableSide::NoObject,
+    // SOUGHT: who looks ‖ for what.
+    TableSide::Object(key_object),
     // ARRIVED: a member. The body is in the value.
     TableSide::NoObject,
     // STOPS: the group's least member.
@@ -260,6 +262,7 @@ struct KeptTables {
     claims: Arc<BTreeMap<ObjectId, crate::world::Claim>>,
     happened: crate::happened::Traces,
     stops: crate::still::Stops,
+    sought: crate::sought::Sought,
     tombstones: Arc<crate::stones::Stones>,
     inputs: Arc<crate::input::InputTables>,
     per_player: Arc<crate::per_player::Tables>,
@@ -274,6 +277,7 @@ impl KeptTables {
             claims: w.claims.clone(),
             happened: w.happened.clone(),
             stops: w.stops.clone(),
+            sought: w.sought.clone(),
             tombstones: w.tombstones.clone(),
             inputs: w.inputs.clone(),
             per_player: w.per_player.clone(),
@@ -287,6 +291,7 @@ impl KeptTables {
             claims: &self.claims,
             happened: &self.happened,
             stops: &self.stops,
+            sought: &self.sought,
             tombstones: &self.tombstones,
             inputs: &self.inputs,
             per_player: &self.per_player,
@@ -330,6 +335,7 @@ struct ObjectTables<'a> {
     claims: &'a Arc<BTreeMap<ObjectId, crate::world::Claim>>,
     happened: &'a crate::happened::Traces,
     stops: &'a crate::still::Stops,
+    sought: &'a crate::sought::Sought,
     tombstones: &'a Arc<crate::stones::Stones>,
     inputs: &'a Arc<crate::input::InputTables>,
     per_player: &'a Arc<crate::per_player::Tables>,
@@ -379,6 +385,7 @@ impl ObjectTables<'_> {
             table::FEED => e = self.per_player.feed_entries_of(id),
             table::HAPPENED => e.extend(self.happened.get(&id).map(|t| trace_entry(id, t))),
             table::STOPS => e.extend(self.stops.get(&id).map(|s| stop_entry(id, s))),
+            table::SOUGHT => e.extend(self.sought.get(&id).into_iter().flat_map(|r| sought_entries(id, r))),
             STATICS | GROUPS => e.extend(self.bodies.entry(t, id)),
             _ => {}
         }
@@ -423,6 +430,11 @@ impl ObjectTables<'_> {
             table::STOPS => {
                 let mut out = Vec::new();
                 before.stops.diff(self.stops, |id, _, _| out.push(id));
+                out
+            }
+            table::SOUGHT => {
+                let mut out = Vec::new();
+                before.sought.diff(self.sought, |id, _, _| out.push(id));
                 out
             }
             STATICS | GROUPS => {
@@ -472,6 +484,10 @@ impl ObjectTables<'_> {
             }
             table::STOPS => {
                 let from = after.map_or_else(|| self.stops.iter(), |id| self.stops.iter_after(id));
+                from.map(|(&id, _)| id).take(most).collect()
+            }
+            table::SOUGHT => {
+                let from = after.map_or_else(|| self.sought.iter(), |id| self.sought.iter_after(id));
                 from.map(|(&id, _)| id).take(most).collect()
             }
             STATICS | GROUPS => Trie::ids_after(self.bodies.of(t), after, most),
@@ -525,6 +541,7 @@ impl ObjectTables<'_> {
             table::FEED => self.per_player.feed_entries(),
             table::HAPPENED => self.happened.iter().map(|(id, t)| trace_entry(*id, t)).collect(),
             table::STOPS => self.stops.iter().map(|(id, s)| stop_entry(*id, s)).collect(),
+            table::SOUGHT => self.sought.iter().flat_map(|(id, r)| sought_entries(*id, r)).collect(),
             STATICS | GROUPS => {
                 let ids = Trie::ids_after(self.bodies.of(t), None, usize::MAX);
                 ids.into_iter().filter_map(|id| self.bodies.entry(t, id)).collect()
@@ -707,6 +724,11 @@ fn stop_entry(id: ObjectId, s: &crate::still::Since) -> (Vec<u8>, Vec<u8>) {
     (id_be(id).to_vec(), s.0.to_le_bytes().to_vec())
 }
 
+/// The rows of [`table::SOUGHT`] of `id`: `it ‖ what it looked for`, and the frame since which that isn't found, u64.
+fn sought_entries(id: ObjectId, r: &BTreeMap<ObjectId, Frame>) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + '_ {
+    r.iter().map(move |(what, since)| ([id_be(id), id_be(*what)].concat(), since.0.to_le_bytes().to_vec()))
+}
+
 fn id_be(id: ObjectId) -> [u8; 16] {
     id.to_u128().to_be_bytes()
 }
@@ -790,9 +812,12 @@ pub(crate) fn desc_bytes(d: &ComponentDesc) -> Vec<u8> {
     b
 }
 
-/// The schema hash of a component description (6.6): `H("pe.schema" ‖ description bytes)`.
+/// The schema hash of a component description (6.6), made once for each: `H("pe.schema" ‖ description bytes)`.
 pub fn schema_hash(d: &ComponentDesc) -> Hash {
-    Hash::of("pe.schema", &desc_bytes(d))
+    let make = || Hash::of("pe.schema", &desc_bytes(d)).0;
+    let hash = d.hash_once(make);
+    debug_assert_eq!(hash, make(), "a description says what it said when it was hashed: {}", d.name());
+    Hash(hash)
 }
 
 /// A row's canonical bytes (6.3): the stored bytes, each `Pos` field replaced by its canonical encoding (4.5).
@@ -944,6 +969,9 @@ fn record_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Vec<u8>> {
     Some(b)
 }
 
+/// What [`World::hash_as_said`] is taken under.
+const AS_SAID: &str = "pe-world 2026-12-26 a thing as somebody said it is";
+
 /// An object's leaf hash in `store`, from its rows alone.
 pub(crate) fn leaf_in(store: &pe_sim::SimStore, id: ObjectId) -> Option<Hash> {
     record_in(store, id).map(|r| pe_seams::object_hash(&r))
@@ -953,6 +981,31 @@ impl World {
     /// An object's record (6.6), the preimage of its leaf hash; `None` if it does not exist.
     pub fn object_record(&self, id: ObjectId) -> Option<Vec<u8>> {
         record_in(&self.store, id)
+    }
+
+    /// A hash of what [`World::same_but_digest`] compares, also of something that isn't here: whether somebody says the same of `x` as before. It never leaves this machine.
+    pub(crate) fn hash_as_said(&self, x: ObjectId) -> Hash {
+        let mut b = Vec::new();
+        if self.store.exists(x) {
+            node_bytes(&mut b, &self.store.node(x));
+            for (c, row, v) in self.store.object_rows(x) {
+                b.extend_from_slice(&c.0.to_le_bytes());
+                version_bytes(&mut b, &v);
+                // The digest is written only where a root is taken, so the same state can come with it and without it.
+                match self.store.get::<BodyState>(x).filter(|_| c == ids::BODY_STATE) {
+                    Some(s) => lp(&mut b, bytemuck::bytes_of(&BodyState { digest: [0; 32], ..*s })),
+                    None => lp(&mut b, row),
+                }
+            }
+        }
+        for t in object_tables() {
+            for (key, value) in self.rows_naming(t, x) {
+                b.push(t);
+                lp(&mut b, &key);
+                lp(&mut b, &value);
+            }
+        }
+        Hash::of(AS_SAID, &b)
     }
 
     /// An object's leaf hash (6.3): `H("pe.obj" ‖ record)`. The cached one (6.4) if no write touched the object since
@@ -1035,6 +1088,7 @@ impl World {
             claims: &self.claims,
             happened: &self.happened,
             stops: &self.stops,
+            sought: &self.sought,
             tombstones: &self.tombstones,
             inputs: &self.inputs,
             per_player: &self.per_player,
@@ -1155,6 +1209,27 @@ impl World {
         &self.agree_settings
     }
 
+    /// Whether table `index` has no entries. It doesn't go over those tables that have a row for each of many objects, whom nobody
+    /// may have touched for long.
+    fn table_is_empty(&self, index: u8) -> bool {
+        match index {
+            table::HAPPENED | table::STOPS => self.object_tables().leaves_after(index, None, 1).is_empty(),
+            table::CALLED => self.called.is_empty(),
+            table::FREED => self.freed.is_empty(),
+            _ => self.table_entries(index).is_empty(),
+        }
+    }
+
+    /// The hash of one of the two tables that may be long though nothing changes in them ([`crate::dated`]): made once. `None` for any other.
+    fn dated_hash(&self, index: u8) -> Option<Hash> {
+        let make = || flat_hash("pe.table", index, &table_record(&self.table_entries(index)));
+        match index {
+            table::CALLED => Some(self.called.hash_by(make)),
+            table::FREED => Some(self.freed.hash_by(make)),
+            _ => None,
+        }
+    }
+
     /// The entries of world table `index` (6.6), in key order. An unknown index has none.
     pub fn table_entries(&self, index: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
         let mut e: Entries = Vec::new();
@@ -1194,6 +1269,7 @@ impl World {
             | table::HAND_PACKS
             | table::FEED
             | table::HAPPENED
+            | table::SOUGHT
             | table::STOPS => {
                 e = self.object_tables().rows(index);
             }
@@ -1265,8 +1341,7 @@ impl World {
 
     /// The things in these cells, and with `true` in every smaller one in them.
     pub(crate) fn in_cells(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
-        let tries = tries_of(self);
-        tries.cells.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.things_of(cell, *within))).collect()
+        self.cubes().things_in(cells)
     }
 
     /// The cells that hold anything and for which `holds`, each with what it holds, hashed, in order. It costs the cubes that
@@ -1276,13 +1351,7 @@ impl World {
         meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
         holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
     ) -> Vec<(pe_core::coords::CellKey, Hash)> {
-        let (tries, mut found) = (tries_of(self), Vec::new());
-        if let Some(c) = &tries.cells {
-            pe_seams::Cubes::each_in(c.cells.as_ref(), meets, holds, &mut found);
-        }
-        let mut out: Vec<_> = found.into_iter().map(|(cell, w)| (cell, w.hash)).collect();
-        out.sort_unstable();
-        out
+        self.cubes().that_hold(meets, holds)
     }
 
     /// What lies in each of `cells`, hashed; zeros where nothing does. It costs these cells and what they lie in, whatever else there is.
@@ -1301,19 +1370,9 @@ impl World {
         out
     }
 
-    /// Whether anything lies in this very cell, not only marks of what went.
-    pub(crate) fn holds_things(&self, cell: &pe_core::coords::CellKey) -> bool {
-        tries_of(self).cells.is_some_and(|c| c.holds_things(cell))
-    }
-
-    /// The first `most` cells in `cube`, or itself, that hold anything.
-    pub(crate) fn some_cells_in(&self, cube: &pe_core::coords::CellKey, most: usize) -> Vec<pe_core::coords::CellKey> {
-        tries_of(self).cells.map_or_else(Vec::new, |c| pe_seams::Cubes::cells_in(c.cells.as_ref(), cube, most))
-    }
-
-    /// Whether nothing here lies in `cell` on any smaller level.
-    pub fn nothing_smaller(&self, cell: &pe_core::coords::CellKey) -> bool {
-        tries_of(self).cells.is_none_or(|c| pe_seams::Cubes::nothing_smaller(c.cells.as_ref(), cell))
+    /// The cells there are now, for whoever asks many things of them.
+    pub(crate) fn cubes(&self) -> Filled {
+        Filled(tries_of(self).cells)
     }
 
     /// The objects that went in these cells, and with `true` in every smaller one in them, as far as their marks last.
@@ -1325,11 +1384,6 @@ impl World {
     /// The objects that went from no place, as far as their marks last.
     pub(crate) fn gone_from_nowhere(&self) -> Vec<ObjectId> {
         tries_of(self).cells.map(|c| c.gone_from_nowhere()).unwrap_or_default()
-    }
-
-    /// What `cell` holds, hashed (6.2a); `None` if there is nothing in it.
-    pub(crate) fn hash_of_cell(&self, cell: &pe_core::coords::CellKey) -> Option<Hash> {
-        tries_of(self).cells?.hash_of(cell)
     }
 
     /// [`Self::root_hash`] with every leaf and node of every trie made anew: the same root, for a check on the kept ones.
@@ -1568,11 +1622,106 @@ impl LastTree {
     }
 }
 
+/// The cells of a world that hold anything ([`World::cubes`]). Each question to the world itself first looks for what changed since
+/// the last one, and checks a few entries of the kept trees.
+#[derive(Clone)]
+pub(crate) struct Filled(Option<cells::Cells>);
+
+impl Filled {
+    fn cubes(&self) -> Option<&Arc<pe_seams::Cubes<cells::Within>>> {
+        self.0.as_ref()?.cells.as_ref()
+    }
+
+    /// As [`World::cells_that_hold`].
+    pub(crate) fn that_hold(
+        &self,
+        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+    ) -> Vec<(pe_core::coords::CellKey, Hash)> {
+        let mut found = Vec::new();
+        pe_seams::Cubes::each_in(self.cubes(), meets, holds, &mut found);
+        let mut out: Vec<_> = found.into_iter().map(|(cell, w)| (cell, w.hash)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Of the cells that [`Self::that_hold`] would name, those with the mark of something that went from them.
+    pub(crate) fn with_gone(
+        &self,
+        meets: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+        holds: &dyn Fn(&pe_core::coords::CellKey) -> bool,
+    ) -> Vec<pe_core::coords::CellKey> {
+        let mut found = Vec::new();
+        pe_seams::Cubes::each_in(self.cubes(), meets, holds, &mut found);
+        found.into_iter().filter(|(_, w)| w.has_gone()).map(|(cell, _)| cell).collect()
+    }
+
+    /// How many cells in `cube`, or itself, hold anything, counted up to `most`.
+    pub(crate) fn count_in(&self, cube: &pe_core::coords::CellKey, most: usize) -> usize {
+        pe_seams::Cubes::cells_in(self.cubes(), cube, most).len()
+    }
+
+    /// Whether nothing lies in `cell` on any smaller level.
+    pub(crate) fn nothing_smaller(&self, cell: &pe_core::coords::CellKey) -> bool {
+        pe_seams::Cubes::nothing_smaller(self.cubes(), cell)
+    }
+
+    /// As [`World::in_cells`].
+    pub(crate) fn things_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.0.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.things_of(cell, *within))).collect()
+    }
+
+    /// What lies in this very cell, and what went from it.
+    pub(crate) fn named_in(&self, cell: &pe_core::coords::CellKey) -> BTreeSet<ObjectId> {
+        let of = |c: &cells::Cells| c.things_of(cell, false).into_iter().chain(c.gone_of(cell, false)).collect();
+        self.0.as_ref().map(of).unwrap_or_default()
+    }
+
+    /// What `cell` holds, hashed (6.2a); `None` if there is nothing in it.
+    pub(crate) fn hash_of(&self, cell: &pe_core::coords::CellKey) -> Option<Hash> {
+        self.0.as_ref()?.hash_of(cell)
+    }
+
+    /// Whether anything lies in this very cell, not only marks of what went.
+    pub(crate) fn holds_things(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.0.as_ref().is_some_and(|c| c.holds_things(cell))
+    }
+
+    /// As [`World::gone_in`].
+    pub(crate) fn gone_in(&self, cells: &[(pe_core::coords::CellKey, bool)]) -> BTreeSet<ObjectId> {
+        self.0.iter().flat_map(|c| cells.iter().flat_map(|(cell, within)| c.gone_of(cell, *within))).collect()
+    }
+
+    /// Whether this very cell has the mark of something that went from it.
+    pub(crate) fn has_gone(&self, cell: &pe_core::coords::CellKey) -> bool {
+        self.0.as_ref().is_some_and(|c| c.has_gone(cell))
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local! {
+    static TAKEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has brought the tries of any world up to date. For tests.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub fn taken() -> u64 {
+    TAKEN.with(std::cell::Cell::get)
+}
+
 /// A world's canonical tries (6.2, 6.6), from the last ones built ([`LastTree`]): only objects and rows written since are
 /// looked at.
 fn tries_of(world: &World) -> Tries {
+    #[cfg(any(test, feature = "test-util"))]
+    TAKEN.with(|n| n.set(n.get() + 1));
     let Kept { last, mut round, off, .. } = world.last_tree.get();
-    let last = last.filter(|l| l.tries.cells.is_some() == world.by_cell);
+    // Nor from tries whose hashes say something else of a component than this world does.
+    let described = |l: &KeptTrie| {
+        let (had, has) = (l.store.registry(), world.store.registry());
+        Arc::ptr_eq(had, has) || had.iter().all(|d| has.get(d.id()).is_none_or(|now| now == d))
+    };
+    let last = last.filter(|l| l.tries.cells.is_some() == world.by_cell && described(l));
     let tries = match last {
         None if off => tries_from_rows(world),
         None => tries_anew(world, |id| world.object_hash(id)),
@@ -1686,7 +1835,7 @@ impl<'a> WorldTree<'a> {
             *trie = Trie::with(trie.as_ref(), &ids.into_iter().map(with).collect::<Vec<_>>());
         }
         let mut late = (table::ALWAYS as u8..table::COUNT as u8).rev();
-        let count = late.find(|&i| !world.table_entries(i).is_empty()).map_or(table::ALWAYS as u8, |i| i + 1);
+        let count = late.find(|&i| !world.table_is_empty(i)).map_or(table::ALWAYS as u8, |i| i + 1);
         let tables: Vec<Hash> = (0..count)
             .map(|i| {
                 if world.table_with_objects(i) {
@@ -1695,8 +1844,12 @@ impl<'a> WorldTree<'a> {
                 if let Some(at) = BY_OBJECT.iter().position(|&t| t == i) {
                     return table_tree_hash(i, tries.tables[at].as_ref());
                 }
+                let more = rows.iter().any(|r| r.table == i);
+                if let Some(hash) = (!more).then(|| world.dated_hash(i)).flatten() {
+                    return hash;
+                }
                 let entries = world.table_entries(i);
-                let entries = if rows.iter().any(|r| r.table == i) { with_rows(entries, i, rows) } else { entries };
+                let entries = if more { with_rows(entries, i, rows) } else { entries };
                 flat_hash("pe.table", i, &table_record(&entries))
             })
             .collect();
@@ -2008,6 +2161,7 @@ fn table_read(index: u8, key: &[u8]) -> Option<Read> {
         table::PUSH_WINDOWS => Read::Push(member(key)?),
         table::CLAIMS => Read::Claim(id(key)?),
         table::TOMBSTONES | table::HAPPENED | table::STOPS => Read::Exists(id(key)?),
+        table::SOUGHT if key.len() == 32 => Read::Exists(id(&key[..16])?),
         table::COOLDOWNS if key.len() == 48 => Read::Cooldown(member(&key[..32])?, id(&key[32..])?),
         table::HAND_PACKS => match key.len() {
             16 => Read::Pack(id(key)?, 0),
@@ -2096,6 +2250,7 @@ mod table_row_tests {
         Arc::make_mut(&mut w.tombstones).insert(o, stone);
         w.happened.insert(o, crate::happened::Trace(pe_seams::Short([n as u8; 16])));
         w.stops.insert(o, crate::still::Since(n));
+        w.sought.insert(o, Arc::new(BTreeMap::from([(on, Frame(n))])));
         let pp = Arc::make_mut(&mut w.per_player);
         let c = crate::components::ids::STANDARD;
         pp.modes.insert(
@@ -2261,6 +2416,51 @@ mod table_row_tests {
         assert_eq!(t.rows, vec![now]);
     }
 
+    /// The hash of a component's description is kept with it. A world that gets another registry, with another description of the
+    /// same component, has the records and the root of one that never had the first; so has one that goes back to the first, and a copy
+    /// with the first is left as it was. Red where a description keeps the hash of the one it was made from, where objects keep theirs
+    /// as the registry changes, and where the next tree is made from the last one all the same.
+    #[test]
+    fn another_description_has_another_hash() {
+        let (comp, x) = (ComponentId(0x5907_7E57), ObjectId::from_u128(0xD35C));
+        let plain =
+            || ComponentDesc::new(comp, "Spot", vec![pe_sim::FieldDesc::new("n", FieldKind::U32, 0, 1)]).unwrap();
+        let named =
+            || ComponentDesc::new(comp, "Spot", vec![pe_sim::FieldDesc::new("m", FieldKind::U32, 0, 1)]).unwrap();
+        let row = 7u32.to_le_bytes();
+        // As one that nobody asked yet.
+        let world = |d: ComponentDesc| {
+            let (mut w, _) = pit();
+            w.store.register(d).unwrap();
+            w.store.create(x).unwrap();
+            w.store.insert_raw(comp, x, &row).unwrap();
+            w
+        };
+        let says = |w: &World| (w.object_record(x).unwrap(), w.object_hash(x), w.root_hash(D));
+        let mut w = world(plain());
+        let first = says(&w);
+        assert_eq!(first, says(&world(plain())));
+        let had = w.clone();
+        let asked = w.store.registry().get(comp).unwrap().clone();
+        for d in [asked.with_default(&row).unwrap(), named(), named().with_default(&row).unwrap()] {
+            let anew = world(
+                ComponentDesc::new(comp, d.name(), d.fields().to_vec()).unwrap().with_default(&d.new_row()).unwrap(),
+            );
+            let others = anew.store.registry().iter().filter(|e| e.id() != comp).cloned();
+            let other = crate::import::registry_of(others.chain([d])).unwrap();
+            w.refresh_tree_cache();
+            w.store.set_registry(Arc::new(other)).unwrap();
+            assert_eq!(says(&w), says(&anew));
+            // In a world this small the check that goes round mends a wrong entry before it shows in the root.
+            assert_eq!(w.take_kept_check().wrong, 0, "a kept entry was wrong");
+            assert_ne!(says(&w).0, first.0);
+            assert_eq!(says(&had), first, "a copy with the first one");
+        }
+        w.refresh_tree_cache();
+        w.store.set_registry(had.store.registry().clone()).unwrap();
+        assert_eq!(says(&w), first, "back to the first one");
+    }
+
     /// Every table declares a side, and an object-keyed table's real keys name the object the read sets say.
     #[test]
     fn every_object_keyed_row_names_its_object() {
@@ -2291,6 +2491,7 @@ mod table_row_tests {
                 table::FIELD_MODES,
                 table::FEED,
                 table::HAPPENED,
+                table::SOUGHT,
                 table::STOPS
             ]
             .into_iter()
@@ -2317,8 +2518,8 @@ mod table_row_tests {
         let own = w.table_rows_of(&[a, c].into_iter().collect());
         assert_eq!(
             own.len(),
-            2 * 11,
-            "a row in each of seven object-keyed tables and four in the hand packs (a hand pack, a body-hand pack, a move, a ground), each object"
+            2 * 12,
+            "a row in each of eight object-keyed tables and four in the hand packs (a hand pack, a body-hand pack, a move, a ground), each object"
         );
         assert_eq!(w.root_hash_with_rows(D, &[], &own), r, "its own rows: the same root");
 

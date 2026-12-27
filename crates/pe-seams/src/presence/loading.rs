@@ -2,7 +2,7 @@
 //! and who else is where. The fetching itself is pe-diverge's.
 //!
 //! - **One cell more than the range is wanted, and two more are kept.** So nobody who goes back and forth at a border fetches
-//!   and drops.
+//!   and drops. Small ones stay with the larger one around them, as long as nobody else was there.
 //! - **Whoever is fast wants what lies ahead,** as far as they get in twice the time a cell takes to come, and less to the
 //!   sides.
 //! - **First comes the ground they stand on,** then what moves, then everything by its size over its distance: large things
@@ -11,7 +11,7 @@
 use pe_core::Offset;
 use pe_core::coords::{CellKey, Pos, cell_size};
 
-use super::{Presences, Reach, Trail};
+use super::{Presences, Reach, SMALL, Trail};
 use crate::ids::{Frame, MemberKey};
 
 /// The player, and all it takes to say what they need.
@@ -30,12 +30,15 @@ pub struct Loading<'a> {
     /// Around each large thing that this machine has and that moves far from here, how far it gets while a cell loads: from
     /// the lowest corner to the highest. What lies there and nobody is present to tell of is loaded too.
     pub far: &'a [(Pos, Pos)],
+    /// Cells wherever they are that are wanted each by itself, since a script here may ask for something in them. `true`: it has
+    /// asked and waits, so that one comes before what is only seen. The others come last.
+    pub alone: &'a [(CellKey, bool)],
 }
 
 /// What is within so many metres of an ordinary player comes first of all.
 pub const GROUND: f64 = 16.0;
 /// How many cells more than the range are wanted, and kept.
-const WANTED: i128 = 1;
+const WANTED: i128 = super::RING as i128;
 const KEPT: i128 = 2;
 
 /// Something that isn't here yet.
@@ -60,12 +63,53 @@ pub struct Whom {
 impl Loading<'_> {
     /// Whether `cube` is to be here, a cell or a cube with all in it. Smaller cells are only wanted where larger ones are.
     pub fn wants(&self, cube: &CellKey) -> bool {
-        self.within(cube, WANTED) || self.ahead(cube) || self.around_far(cube)
+        self.within(cube, WANTED) || self.ahead(cube) || self.around_far(cube) || self.is_alone(cube)
     }
 
-    /// Whether `cell`, which is here, stays.
+    /// Whether nothing further out than the ring is wanted: they stand still, and nothing of theirs moves far away.
+    pub fn only_around(&self) -> bool {
+        self.far.is_empty() && self.velocity.0.iter().all(|v| (v * 2.0 * self.takes).abs() < 0.01)
+    }
+
+    /// Whether `cell`, which is here, stays. One below [`SMALL`] outside the ring only [as long as it is right](Self::is_small_and_right): it doesn't
+    /// count there ([`Presences::counts`]), so nobody would find out that somebody else came by and changed something in it.
     pub fn keeps(&self, cell: &CellKey) -> bool {
-        self.within(cell, KEPT) || self.ahead(cell) || self.around_far(cell)
+        self.within(cell, if cell.level < SMALL { WANTED } else { KEPT })
+            || self.ahead(cell)
+            || self.around_far(cell)
+            || self.is_alone(cell)
+            || self.is_small_and_right(cell)
+    }
+
+    /// Small cells stay as long as the one of [`SMALL`] around them does, or the larger one that whoever is fast signs last: how small the cells are that a
+    /// player signs goes by their speed, so else all the small ones would go whenever somebody sets out, and where they stop nobody would have
+    /// them any more.
+    ///
+    /// **Only while nobody else has the cell of [`super::ORDINARY`] around them,** or gets it with their next step ([`super::RING`]): what this player kept and doesn't
+    /// sign, nobody tells the others of, and a crate in that cell that runs into it would lie elsewhere for them (@chunks-reviewer). And only as long as nobody else can
+    /// have changed anything there since this player had it.
+    fn is_small_and_right(&self, cell: &CellKey) -> bool {
+        let Some(centres) = self.presences.range(&self.who).and_then(|r| r.centres()) else { return false };
+        let level = SMALL.max(centres.floor());
+        if cell.level >= level {
+            return false;
+        }
+        let around = CellKey { level, c: cell.c.map(|c| c >> (level - cell.level)) };
+        let ordinary = level.max(super::ORDINARY);
+        let large = CellKey { level: ordinary, c: cell.c.map(|c| c >> (ordinary - cell.level)) };
+        let others = || self.presences.ranges().filter(|(m, _)| **m != self.who);
+        let theirs = others().any(|(_, r)| r.ring_since(&large).is_some())
+            || self.presences.holding(&large).any(|h| h.who != self.who);
+        if theirs || !self.within(&around, KEPT) {
+            return false;
+        }
+        // Whoever has never signed it has it from when the domain was there whole for everybody.
+        let had = self.trail.last_by(&self.who, cell, self.frame.next()).unwrap_or(Frame(0));
+        !self.trail.is_old(cell, &self.who, self.presences, (had, self.frame))
+    }
+
+    fn is_alone(&self, cube: &CellKey) -> bool {
+        self.alone.iter().any(|(c, _)| c == cube)
     }
 
     fn cells(&self) -> Option<i128> {
@@ -84,10 +128,11 @@ impl Loading<'_> {
         r.centre(cube.level).is_some_and(|c| (0..3).all(|a| (c.c[a] - cube.c[a]).abs() <= n + more))
     }
 
-    /// Whether they come near it while two cells load, one after the other. To the sides one cell less than the range counts.
+    /// Whether they come near it while two cells load, one after the other. To the sides one cell less than the range counts. None below [`SMALL`]: nobody
+    /// would say what changes there before it is in the ring. Of those, whoever passes them signs none that they are through in less than a second.
     fn ahead(&self, cube: &CellKey) -> bool {
         let (Some(n), Some(r)) = (self.cells(), self.presences.range(&self.who)) else { return true };
-        let (Some(edge), true) = (cell_size(cube.level), cube.level >= r.floor()) else { return false };
+        let (Some(edge), true) = (cell_size(cube.level), cube.level >= r.floor().max(SMALL)) else { return false };
         let way = self.velocity.0.map(|v| v * 2.0 * self.takes);
         let aside = (n - 1).max(1) as f64 * edge;
         let Some((lo, hi)) = from_here(self.at, cube) else { return false };
@@ -107,8 +152,13 @@ impl Loading<'_> {
         first <= last
     }
 
-    /// Whether a large thing of theirs that is far away comes to it, and nobody is there who tells of it.
+    /// Whether a large thing of theirs that is far away comes to it, and nobody is there who tells of it. Not to small cells in
+    /// nobody's ring ([`Presences::counts_to`]): a look is complete without those, nobody gives them and nothing stands in for them, so they would be
+    /// asked for for good.
     fn around_far(&self, cube: &CellKey) -> bool {
+        if !self.presences.counts_to(&self.who, cube) {
+            return false;
+        }
         let meets = |(lo, hi): &(Pos, Pos)| {
             let (Some(a), Some(b)) = (lo.cell(cube.level), hi.cell(cube.level)) else { return true };
             (0..3).all(|i| (a.c[i]..=b.c[i]).contains(&cube.c[i]))
@@ -126,6 +176,8 @@ impl Loading<'_> {
                 let rank = match cell_size(l.cube.level) {
                     _ if away <= GROUND => (0, away),
                     _ if l.moves && self.within(&l.cube, 0) => (1, away),
+                    _ if self.alone.contains(&(l.cube, true)) => (1, 0.0),
+                    _ if self.alone.contains(&(l.cube, false)) => (3, away),
                     // The one that looks largest first.
                     Some(edge) => (2, away / edge),
                     None => (2, 0.0),
@@ -141,7 +193,12 @@ impl Loading<'_> {
 
     /// Whether some of `cube` is what they stand on or could touch next.
     pub fn is_near(&self, cube: &CellKey) -> bool {
-        self.away(cube) <= GROUND
+        self.is_within(cube, GROUND)
+    }
+
+    /// Whether some of `cube` is no further from them than that.
+    pub fn is_within(&self, cube: &CellKey, metres: f64) -> bool {
+        self.away(cube) <= metres
     }
 
     /// How far it is to the nearest point of `cube`, metres.

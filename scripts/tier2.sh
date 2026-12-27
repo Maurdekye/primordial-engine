@@ -130,6 +130,10 @@ step() {  # name, then the command; its output is shown and kept in <out>/<name>
   local name=$1 t0 rc dt; shift
   t0=$(date +%s)
   echo "tier2: --- $name: $*"
+  # A debug test gets 8 MB of stack: some whole games don't fit into the 2 MB that a test has by itself, and one that runs over ends its
+  # program with all tests after it. It is 8 since `cargo test` compiles too, and the compiler, which has 8 by itself, goes by the same variable.
+  # In release they need under 1 MB and keep the 2, so that a real growth shows there.
+  case " $* " in *" --release "*) ;; " cargo test "*) local -x RUST_MIN_STACK=8388608 ;; esac
   "$@" 2>&1 | tee "$out/$name.log"
   rc=${PIPESTATUS[0]}
   if [ "$rc" = 0 ]; then bash scripts/tests_ran.sh "$out/$name.log" "$@" 2>&1 | tee -a "$out/$name.log"; rc=${PIPESTATUS[0]}; fi

@@ -7,10 +7,10 @@
 //!   slow line would read nothing else.
 //! - An act that was refused the first time says nothing the second: nothing changed for the player.
 //!
-//! **What goes over the whole world waits until it is all here** ([`NOT_ALL_HERE`]): what somebody made is counted and deleted, and
-//! an object kept with all that hangs under it, by what is here, and what isn't can't be told from what isn't there. So a part of
-//! a folder could be taken for all of it, and somebody's things far off would go with it, unseen (@engine-architect). A single
-//! thing deleted by hand goes as ever.
+//! **What goes over the whole world waits until it is all here** ([`NOT_ALL_HERE`]): what somebody made is counted and deleted
+//! by what is here, and what isn't can't be told from what isn't there. So somebody's things far off would stay, unseen
+//! (@engine-architect). A single thing deleted by hand goes as ever, and one is kept as soon as all of it is here
+//! (world-model.md 2.5).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -39,9 +39,23 @@ pub const PUT_BACK: &str = "This place arrived late, so you were put back.";
 pub const NOT_COUNTED: &str = "This place arrived late, and something you did there didn't count.";
 pub const NOT_ALL_HERE: &str = "More of this domain is still arriving. Try again once it's all here.";
 
-/// (@gnosarium-ux) The status line until the surroundings are there.
+/// (@gnosarium-ux) What is said until the surroundings are there.
+const LOADING: &str = "Loading what's around you…";
+
+/// The status line of a join until then.
 pub fn loading_status() -> String {
-    "Joining: loading what's around you…".into()
+    format!("Joining: {}", LOADING.replacen('L', "l", 1))
+}
+
+/// The same while the whole domain comes, of which so many bytes of so many are here: in steps of five percent, since each is written to the log too.
+pub fn loading_all_status((here, of): (usize, usize)) -> String {
+    let percent = (here * 20).checked_div(of).unwrap_or(0).min(20) * 5;
+    format!("Joining: loading the domain, {percent}%…")
+}
+
+/// And that of a player who is in and has had no body for a while, whatever the reason.
+pub fn no_body_status() -> String {
+    LOADING.into()
 }
 
 /// Since the surroundings are in.
@@ -264,6 +278,14 @@ impl Confirm {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn both_lines_say_the_same() {
+        assert_eq!(super::loading_status(), "Joining: loading what's around you…");
+        assert_eq!(super::no_body_status(), "Loading what's around you…");
+        let all = [(0, 400), (199, 400), (200, 400), (400, 400), (0, 0)].map(super::loading_all_status);
+        assert_eq!(all, [0, 45, 50, 100, 0].map(|n| format!("Joining: loading the domain, {n}%…")));
+    }
+
     use super::*;
     use pe_seams::{Offset, Reason};
 

@@ -368,7 +368,11 @@ for i in ${names[@]+"${!names[@]}"}; do
 $(printf '%s\n' "$stray" | head -5)"
   [ -z "${needs[i]}" ] || echo "tier1:   needs: ${needs[i]}"
   echo "tier1:   running: $cmd"
-  ${wrap[@]+"${wrap[@]}"} bash -c "$cmd" 2>&1 | tee "$out"; rc=${PIPESTATUS[0]}
+  # A debug test gets 8 MB of stack: some whole games don't fit into the 2 MB that a test has by itself, and one that runs over ends its
+  # program with all tests after it. It is 8 since `cargo test` compiles too, and the compiler, which has 8 by itself, goes by the same variable.
+  # In release they need under 1 MB and keep the 2, so that a real growth shows there.
+  stack=(); case " $cmd " in *" --release "*) ;; *"cargo test "*) stack=(env RUST_MIN_STACK=8388608) ;; esac
+  ${stack[@]+"${stack[@]}"} ${wrap[@]+"${wrap[@]}"} bash -c "$cmd" 2>&1 | tee "$out"; rc=${PIPESTATUS[0]}
   if [ "$rc" != 0 ]; then
     failed=$((failed + 1)); echo "tier1: ${names[i]}: FAIL (exit $rc)"
   elif [ -n "${expects[i]}" ] && ! grep -qE -- "${expects[i]}" "$out"; then

@@ -20,14 +20,14 @@ use crate::walk::ALL_FROM;
 use crate::world::perm;
 
 /// Why a place can't be taken from the file by itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unfit {
     /// One of its objects never had an id: no session has had the home open since it was put in. It has to be opened whole once.
     NoId,
     /// A script holds data in it, in the layout of another version than the one that runs. Nothing of it may get lost.
     Script,
-    /// The world refuses something in it.
-    Refused,
+    /// The world refuses something in it: what, and why.
+    Refused(String),
 }
 
 /// A place from the file, before time goes on there.
@@ -39,6 +39,8 @@ pub struct Place {
     pub piles: Vec<Rows>,
     /// The cells, and what is known of each: all of it, since frame 0 of `world`.
     pub cells: Vec<(CellKey, Known)>,
+    /// It takes the place of what the running world has in these cells, which is older.
+    pub replaces: bool,
 }
 
 impl Place {
@@ -120,17 +122,28 @@ impl Part {
         w.set_frame(Frame(0));
         // The pieces of a pile may lean on the floor.
         let scenery = now.with_all_below(home::scenery_ids().into_iter().filter(|x| now.store().exists(*x)));
-        w.put_in(now, &scenery).map_err(|_| Unfit::Refused)?;
+        w.put_in(now, &scenery).map_err(|e| Unfit::Refused(format!("the scenery: {e:?}")))?;
 
         let members = w.members.clone();
         w.set_member(MemberKey::LOGIC, perm::EDITOR);
         // Its own map comes last: until then it is a world like any, which what is put in is judged by.
         w.set_here(Here::default());
         let draft = home::placed_by(now.line, now.store().seed());
+        // What hangs on something has its place in the order there, which says at which step it was put there, and a world takes none of a later step than its own. In frame 0 that would refuse
+        // whatever this session hung somewhere (case 43), and with it every place, for all that was saved since the last table comes along with each.
+        let steps = w.steps_before();
+        w.set_steps_before(steps.max(content.steps_before()));
         let (placed, ids) = content.put_in(&mut w, Frame(0), pe_core::Pos::ORIGIN, &draft);
+        w.set_steps_before(steps);
         w.members = members;
         if !placed.whole() {
-            return Err(Unfit::Refused);
+            let what = |l: &crate::content::LeftOut| (ids.get(l.item as usize).copied(), l.why.clone());
+            let first: Vec<_> = placed.left.iter().take(3).map(what).collect();
+            let (left, all) = (placed.left.len(), content.items.len());
+            return Err(Unfit::Refused(format!(
+                "{left} of {all} objects, the first {first:?}; scripts {:?}",
+                placed.refused
+            )));
         }
         let descs: BTreeMap<_, ComponentDesc> = w.store().registry().iter().map(|d| (d.id(), d.clone())).collect();
         if scripts.rows.iter().any(|(_, c, row)| descs.get(c).is_none_or(|d| !row_fits(d, row))) {
@@ -152,7 +165,7 @@ impl Part {
         let there: BTreeSet<ObjectId> = w.store().objects().collect();
         let mut piles = home::content_piles(now.line, now.store().seed(), &content);
         piles.retain(|p| p.members.iter().chain(&p.on).all(|x| there.contains(x)));
-        Ok(Place { world: w, piles, cells })
+        Ok(Place { world: w, piles, cells, replaces: false })
     }
 
     /// What of it isn't in `w`, which was made of it: it had been called back, cleared or deleted after time stopped there. Not what was here
@@ -177,9 +190,9 @@ impl Part {
     /// back, and what was taken away since time stopped in its cell is gone. Later copies of a place are judged by the same rows.
     pub(crate) fn finish_whole(&self, w: &mut World) {
         if let Some(wide) = &self.state.wide {
-            w.called = std::sync::Arc::new(wide.called.clone());
+            w.called = wide.called.clone();
         }
-        w.freed = std::sync::Arc::new(self.state.freed.clone());
+        w.freed = self.state.freed.clone();
         let scenery = w.with_all_below(home::scenery_ids().into_iter().filter(|x| w.store().exists(*x)));
         self.clear(w, |x| scenery.contains(x));
     }
@@ -291,7 +304,7 @@ impl InPart {
     /// here.
     pub(crate) fn finish(&self, w: &mut World) {
         self.wide.put_into(w);
-        w.freed = std::sync::Arc::new(self.part.state.freed.clone());
+        w.freed = self.part.state.freed.clone();
         self.part.say_alone(w);
         let scenery = w.with_all_below(home::scenery_ids().into_iter().filter(|x| w.store().exists(*x)));
         self.part.clear(w, |x| scenery.contains(x));

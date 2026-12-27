@@ -59,7 +59,7 @@ fn begin() -> (Sender<WakePlace>, Receiver<Option<Sealed>>) {
     let (to, jobs) = channel::<WakePlace>();
     let (says, back) = channel();
     let run = move || {
-        crate::world::lower_priority();
+        crate::world::step_back();
         while let Ok(job) = jobs.recv() {
             if says.send(job()).is_err() {
                 break;

@@ -1498,7 +1498,8 @@ impl Source {
             Source::Browse(b) if b.ended.is_some() => b.ended.clone(),
             Source::Browse(b) => (!b.listed).then(|| format!("{} · asking for its objects…", b.label)),
             Source::Gone(note) => Some(note.clone()),
-            Source::Live(..) | Source::Builtins | Source::Away(..) => None,
+            Source::Live(_, snap) | Source::Away(_, _, snap) => (!snap.has_everything()).then(|| index::AROUND.into()),
+            Source::Builtins => None,
         }
     }
 }
@@ -1857,14 +1858,23 @@ fn scripts_note(piece: &Content) -> &'static str {
 
 /// What a line adds when a copy left materials behind because someone else protects them ([`Content::kept_back`]): what
 /// used them is plain grey in the copy.
+/// And when more may stand loose on the original than what came along ([`Content::loose_left`]).
 pub fn kept_back_note(piece: &Content) -> String {
+    let mut loose = String::new();
+    if piece.materials_away > 0 {
+        let (some, are) = if piece.materials_away == 1 { ("one", "isn't") } else { ("some", "aren't") };
+        loose += &format!(" ({some} of its materials {are} here, so that part is plain grey in your copy)");
+    }
+    if piece.loose_left {
+        loose += " (anything loose on it farther away isn't in your copy)";
+    }
     let what = match piece.kept_back.as_slice() {
-        [] => return String::new(),
+        [] => return loose,
         [k] if k.name.is_empty() => format!("one of its materials, protected by {}", crate::leave::player(k.owner)),
         [k] => format!("its material {}, protected by {}", k.name, crate::leave::player(k.owner)),
         all => format!("{} of its materials, protected by other players", all.len()),
     };
-    format!(" (without {what}, so that part is plain grey)")
+    format!(" (without {what}, so that part is plain grey){loose}")
 }
 
 /// Moves every top-level object of `content` that isn't over the court's clear ground (`courtyard::on_the_court`)
@@ -1885,8 +1895,9 @@ pub fn onto_the_court(content: &mut Content) -> usize {
 /// Why there is no copy of `name`, so that it can't be `done`.
 fn no_copy(name: &str, done: &str, e: &pe_world::content::ContentError) -> String {
     match e {
-        // Parts of it may be among what hasn't arrived (regions, step 2).
-        pe_world::content::ContentError::Part => crate::entering::NOT_ALL_HERE.into(),
+        // Of a domain of which only a part is loaded, or that is still arriving (world-model.md 2.5).
+        pe_world::content::ContentError::Part => format!("Not all of {name} is here. Go closer and try again."),
+        pe_world::content::ContentError::Guess => format!("{name} may still change. Try again in a moment."),
         e => format!("{name} can't be {done}: {e:?}"),
     }
 }

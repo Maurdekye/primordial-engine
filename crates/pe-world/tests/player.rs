@@ -305,6 +305,27 @@ fn leaving_removes_the_body_with_its_hands_and_a_rejoin_makes_a_new_one() {
     assert!(hands_of(&w, k).iter().all(|&h| w.store().parent(h) == Some(again)));
 }
 
+/// A body, its drawn shape and its hands are its player's, and so is what hangs on any of them, however far below. Nothing else is anybody's. Red with only the thing itself looked at.
+#[test]
+fn what_hangs_on_a_body_is_its_player_s() {
+    let keys = keys();
+    let mut w = plane();
+    let id = ObjectId::from_u128;
+    for k in [keys.key(0), keys.key(1)] {
+        let body = w.body_of(k).unwrap();
+        let mut theirs = hands_of(&w, k).to_vec();
+        theirs.extend([body, body_shape(&w, body)]);
+        assert_eq!(theirs.len(), 4);
+        assert!(theirs.iter().all(|x| w.on_whose_body(*x) == Some(k)), "{theirs:?}");
+    }
+    let (k, version) = (keys.key(1), pe_world::GENESIS);
+    let hand = hands_of(&w, k)[1];
+    for (x, on) in [(id(900), Some(hand)), (id(901), Some(id(900))), (id(902), None)] {
+        w.create(x, on, keys.key(0), version).unwrap();
+    }
+    assert_eq!([id(900), id(901), id(902), id(903)].map(|x| w.on_whose_body(x)), [Some(k), Some(k), None, None]);
+}
+
 /// Every object and table of `target`, and its config, as records.
 fn full_import(target: &World) -> CutImport {
     let t = target.tree(D);

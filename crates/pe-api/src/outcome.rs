@@ -25,6 +25,19 @@ use crate::edit::WorldEdit;
 use crate::resolve::Resolved;
 use crate::world::version_text;
 
+/// `n` with a comma between thousands.
+fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (k, d) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
 fn refusal(code: RefusalCode, op: Option<u32>, message: impl Into<String>) -> Refusal {
     Refusal {
         code,
@@ -267,7 +280,7 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
         }
         Reason::Unknown(o) => {
             // Only a machine that has the whole world can say that there is none.
-            let mut f = if snap.here().is_all() {
+            let mut f = if snap.here().is_all() || !pe_world::here::SOME_LACK_PARTS {
                 refusal(RefusalCode::NotFound, api_op, "No such object.")
             } else {
                 let (message, next) = crate::reach::says::ELSEWHERE;
@@ -287,6 +300,18 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
                 ..refusal(RefusalCode::OutOfRange, api_op, message)
             }
         }
+        Reason::TooWide { object, limit } => Refusal {
+            next: Some("Make it smaller, or build it of several things that don't belong together.".into()),
+            object: brief(snap, *object),
+            details: Some(json!({ "limit": limit })),
+            ..refusal(
+                RefusalCode::TooLarge,
+                api_op,
+                format!(
+                    "It would reach farther than {limit} m from its middle, the most this domain takes. Nothing was changed."
+                ),
+            )
+        },
         // What the API doesn't refuse before it is sent: the first light, mesh or script on a group, a floor made to move.
         Reason::MoreBelow => {
             let (message, next) = crate::reach::says::MORE_BELOW;
@@ -351,6 +376,23 @@ pub fn map_refusal(snap: &WorldSnapshot, e: &WorldEdit, op: Option<u32>, reason:
             let over = count.saturating_sub(*limit);
             let shapes = if over == 1 { "shape" } else { "shapes" };
             f.next = Some(format!("Delete at least {over} {shapes} first, or add that many fewer."));
+            f
+        }
+        // The same limit where it goes by cell. Where a cell's border runs can't be seen, so "close together" and "farther away".
+        Reason::TooManyShapesHere { limit, had, adds } => {
+            let mut f = refusal(
+                RefusalCode::TooLarge,
+                None,
+                format!(
+                    "This place already has {} of the {} shapes (things that collide) allowed close together, and this change would add {}. Nothing was changed.",
+                    grouped(*had),
+                    grouped(*limit),
+                    grouped(*adds)
+                ),
+            );
+            f.details = Some(json!({ "limit": limit, "had": had, "adds": adds }));
+            let over = had.saturating_add(*adds).saturating_sub(*limit);
+            f.next = Some(format!("Delete at least {} here, or build farther away.", grouped(over)));
             f
         }
         // logic.md 4.4: the most scripts a world has.
@@ -806,11 +848,13 @@ mod tests {
             (Reason::Invalid { field: None }, C::Invalid),
             (Reason::OutOfRange, C::Invalid),
             (Reason::TooFar { object: id(20) }, C::OutOfRange),
+            (Reason::TooWide { object: id(20), limit: 512 }, C::TooLarge),
             (Reason::MoreBelow, C::NotHere),
             (Reason::Cycle, C::Invalid),
             (Reason::TooDeep { object: id(20), limit: 64 }, C::Invalid),
             (Reason::TooLarge { limit: 1000 }, C::TooLarge),
             (Reason::TooManyShapes { limit: 520, count: 521 }, C::TooLarge),
+            (Reason::TooManyShapesHere { limit: 520, had: 519, adds: 2 }, C::TooLarge),
             (Reason::TooManyScripts { limit: 256 }, C::TooLarge),
             (Reason::ScriptsHeld, C::NotPermitted),
             (Reason::NotYours { object: id(20), maker: ALICE }, C::NotPermitted),
@@ -841,6 +885,29 @@ mod tests {
             assert!(!f.message.contains("  "), "{reason:?}: a run of spaces in {:?}", f.message);
             assert!(f.message.ends_with('.'), "{reason:?}: {:?}", f.message);
         }
+    }
+
+    /// Where the shape limit goes by cell (regions), the words speak of this place and never of the whole world.
+    #[test]
+    fn a_full_place_says_what_it_holds() {
+        let (snap, _) = world();
+        let tx = pe_world::edit::Transaction {
+            inline: vec![],
+            actor: pe_world::edit::Actor::Person,
+            label: None,
+            preconditions: vec![],
+            ops: vec![],
+            blobs: vec![],
+        };
+        let e = WorldEdit { tx, blobs: vec![], op_of: vec![], undo: false, replaced: vec![], notes: vec![] };
+        let f = map_refusal(&snap, &e, None, &Reason::TooManyShapesHere { limit: 52_000, had: 51_990, adds: 40 });
+        assert_eq!(f.code, RefusalCode::TooLarge);
+        assert_eq!(
+            f.message,
+            "This place already has 51,990 of the 52,000 shapes (things that collide) allowed close together, and this change would add 40. Nothing was changed."
+        );
+        assert_eq!(f.next.unwrap(), "Delete at least 30 here, or build farther away.");
+        assert_eq!([0, 999, 1_000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
     }
 
     #[test]

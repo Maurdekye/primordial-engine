@@ -60,7 +60,7 @@ impl Way {
 
 /// The simulation's transport, with everything counted that passes.
 pub struct Counted {
-    inner: Box<dyn Transport + Send>,
+    inner: crate::through::Through,
     by: BTreeMap<PeerId, [Way; 2]>,
 }
 
@@ -69,7 +69,12 @@ const IN: usize = 1;
 
 impl Counted {
     pub fn new(inner: Box<dyn Transport + Send>) -> Counted {
-        Counted { inner, by: BTreeMap::new() }
+        Counted { inner: crate::through::Through::new(inner), by: BTreeMap::new() }
+    }
+
+    /// The layer below that finds a way to whoever has no link to this member. It isn't counted by itself: each message is, as one to or from whom it is for.
+    pub fn through(&mut self) -> &mut crate::through::Through {
+        &mut self.inner
     }
 
     fn count(&mut self, peer: PeerId, way: usize, lane: Lane, bytes: &[u8]) {
