@@ -348,8 +348,10 @@ fn ids_do_not_depend_on_order() {
     let y = [created(&apply(&mut w2, &eb).0), created(&apply(&mut w2, &ea).0)];
     assert_eq!((x[0][0], x[1][0]), (y[1][0], y[0][0]));
     assert!(w1.store().objects().eq(w2.store().objects()));
-    // Replaying an entry is an id collision: refused.
-    assert_eq!(refused(&apply(&mut w1, &ea).0), (Some(0), Reason::Exists(x[0][0])));
+    // Whoever really makes an id gets it (2.1): an entry applied once more makes the same object again, and there is one.
+    let (again, fp) = apply(&mut w1, &ea);
+    assert_eq!((created(&again), fp.pushed_out), (x[0].clone(), x[0].clone()));
+    assert!(w1.store().objects().eq(w2.store().objects()));
     // Two ops with one New index overlap.
     let dup = tx(vec![
         Op::Create { new: 3, parent: Target::Root, index: None, rows: vec![] },
@@ -1236,6 +1238,39 @@ fn an_edit_past_the_shape_limit_is_refused_whole() {
     assert_eq!(shapes_in(&f.w), max);
 }
 
+/// Where the limit goes by cell, an edit is refused for the cell it fills, with how many that had and how many more it would have,
+/// and shapes elsewhere count for nothing. Red if the refusal goes by all that is here.
+#[test]
+fn an_edit_past_a_cell_s_shape_limit_says_what_that_cell_has() {
+    let mut f = fx();
+    limited(&mut f);
+    assert!(!f.w.limits_by_cell(), "where everybody has everything");
+    pe_world::test_util::give_range(&mut f.w);
+    assert!(f.w.limits_by_cell());
+    shaped(&mut f, LIMIT - 1, 1.0);
+    shaped(&mut f, 5, 3_000.0);
+    let new = |i: u32, x: f64| Op::Create {
+        new: i,
+        parent: Target::Root,
+        index: None,
+        rows: vec![row(Transform::at(at(x))), row(sphere(0.06))],
+    };
+    let e = entry(&mut f.a, &tx(vec![new(0, 1.0), new(1, 1.0), new(2, 1.0), new(3, 3_000.0)]));
+    let before = state(&f.w);
+    let reason = Reason::TooManyShapesHere { limit: LIMIT as u32, had: LIMIT as u32 - 1, adds: 3 };
+    assert_eq!(f.w.dry_run(Frame(1), &e), Outcome::Refused { op: None, reason: reason.clone() });
+    assert_eq!(refused(&apply(&mut f.w, &e).0), (None, reason));
+    assert_eq!(state(&f.w), before);
+    let far = entry(&mut f.a, &tx(vec![new(0, 3_000.0), new(1, 1.0)]));
+    let made = created(&apply(&mut f.w, &far).0);
+    assert_eq!(made.len(), 2, "one here fits, and any there");
+    // Past a lowered limit, one shape for another still goes, with one more far away.
+    let id = ObjectId::from_u128(9_999);
+    f.w.set_limits(id, pe_world::components::Limits { max_shapes: 100 }).expect("its limits");
+    let swap = entry(&mut f.a, &tx(vec![Op::Delete { id: Target::Existing(made[1]) }, new(0, 1.0), new(1, 3_000.0)]));
+    assert!(matches!(apply(&mut f.w, &swap).0, Outcome::Applied { .. }), "no more here than there were");
+}
+
 /// A merge's re-apply in W takes O's verdict on the shape limit (`Caps`; @coordinator-opus's ruling A, 11-28): an
 /// entry O applied isn't refused by the cap in W, even at the limit, and one O refused on it is refused in W with O's
 /// reason, even under the limit. Only that one entry: the next is judged by the world again.
@@ -1614,6 +1649,50 @@ fn with_settings() -> (Fx, ObjectId) {
     f.w.create(id, None, f.keys.key(0), pe_world::GENESIS).expect("the settings object");
     f.w.set_access(id, pe_world::components::Access::default()).expect("its access row");
     (f, id)
+}
+
+/// (Regions) An admin sets how far things are there, also where nothing said so before; nobody else, and no number there is
+/// none for. Once not everybody has everything it never goes back to all of it, by whatever edit: each machine would take its part
+/// for the whole. The widest range stands for that, also when the domain opens the next time. Red with the setting checked as
+/// any other number.
+#[test]
+fn a_range_is_an_admin_s_and_never_goes_back_to_all_of_it() {
+    use pe_seams::presence::Reach;
+    use pe_world::components::{SimRange, ids};
+    let (mut f, id) = with_settings();
+    let set = |cells| Op::SetRow { id: Target::Existing(id), row: row(SimRange { cells, largest: 0 }) };
+    let no = (None, Reason::Invalid { field: None });
+    assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(2)]))).0), (None, Reason::NoPermission));
+    let mut act = |w: &mut World, ops| apply(w, &entry(&mut f.a, &tx(ops))).0;
+    assert_eq!(refused(&act(&mut f.w, vec![set(9)])), no);
+    // All of it is what it has already.
+    assert!(matches!(act(&mut f.w, vec![set(0)]), Outcome::Applied { .. }));
+    assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Everything, 0));
+    for (n, next) in [(2, 2), (4, 4), (2, 2), (SimRange::WIDEST, SimRange::WIDEST), (3, 3)] {
+        assert!(matches!(act(&mut f.w, vec![set(n)]), Outcome::Applied { .. }), "{n}");
+        assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Cells(n as u8), next));
+        // Before the frame is over, and after it.
+        for over in [false, true] {
+            if over {
+                f.w.end_frame(Frame(1));
+                assert!(f.w.in_parts());
+            }
+            let field = Op::SetField {
+                id: Target::Existing(id),
+                component: ids::SIM_RANGE,
+                instance: 0,
+                field: 0,
+                value: vec![0; 4],
+            };
+            // With another tag it names a row that isn't there, and does nothing.
+            let tag = f.w.snapshot(Frame(1)).row_tag_of(id, ids::SIM_RANGE).expect("a row");
+            let away = Op::RemoveRow { id: Target::Existing(id), component: ids::SIM_RANGE, instance: 0, tag };
+            for back in [set(0), field, away] {
+                assert_eq!(refused(&act(&mut f.w, vec![back.clone()])), no, "{n}, {over}: {back:?}");
+            }
+            assert_eq!(f.w.sim_range(), Reach::Cells(n as u8));
+        }
+    }
 }
 
 /// (The Private item; the user's 12-16 rulings) An admin's edit turns Private on, and its apply puts every member of

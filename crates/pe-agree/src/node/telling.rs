@@ -5,17 +5,20 @@
 //! **Somebody it can't reach directly** hears it through whoever passes this member's messages on to them
 //! ([`Wire::RelayFor`]): it goes to everybody then, and each hands on what is for somebody they do that for.
 //!
+//! **What is told anew counts only once all of it is here** ([`Pieces`]). It takes the place of all that was told before, so whatever a part that is still on its way names would be taken back for a moment,
+//! and be put in again: all since then was stepped twice more for each time, without end (case 44, `l44-753c`). And messages may overtake each other.
+//!
 //! Off without statements ([`super::NodeConfig::state_every`]): they are what shows that nothing told got lost.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use pe_seams::acting::{ActAt, ActsThere, AskActs};
-use pe_seams::told::{AboutActs, Carries, Heard, MAX_ASKED, MAX_STATE, MAX_TOLD, State, Told};
-use pe_seams::{FaultKind, Frame, Hash, HostTime, Lane, MemberKey, Outgoing, PeerId};
+use pe_seams::told::{AboutActs, Carries, Heard, MAX_ASKED, MAX_SOUGHT, MAX_STATE, MAX_TOLD, Seen, State, Told};
+use pe_seams::{FaultKind, Frame, Hash, HostTime, Lane, MemberKey, ObjectId, Outgoing, PeerId};
 
 use super::{ChainKey, Fault, Node};
-use crate::codec::{self, MAX_FETCH, Wire};
+use crate::codec::{self, MAX_FETCH, MAX_PARTS, Part, Wire};
 
 /// About as much goes into one message, in bytes, unless one state is larger by itself.
 const ABOUT: usize = 64 << 10;
@@ -35,6 +38,81 @@ pub(super) struct Telling {
     budget: BTreeMap<MemberKey, (u64, i64)>,
     /// Messages past the budget, dropped.
     pub(super) dropped: u64,
+    /// What each teller tells this member anew, as long as parts of it are missing.
+    pieces: BTreeMap<MemberKey, Pieces>,
+    /// The number of what this member told anew last.
+    anew: Option<u32>,
+}
+
+/// Of so many that a teller tells anew at the same time parts are kept, and so many that are done are remembered.
+const AT_ONCE: usize = 4;
+
+#[derive(Default)]
+struct Pieces {
+    /// Those with parts missing, the one that began first in front.
+    open: Vec<Pieced>,
+    /// The numbers of those that went in last: what of them comes a second time is nothing new.
+    done: Vec<u32>,
+}
+
+struct Pieced {
+    id: u32,
+    parts: BTreeMap<u32, Vec<Told>>,
+    /// What they told by itself since the first part came. It may be newer than what all of it says, or not be in it at all.
+    since: Vec<Told>,
+}
+
+impl Pieces {
+    /// One part more. All of it if that was the last one: then those that began before it are out of date.
+    fn take(&mut self, p: Part, told: Vec<Told>) -> Option<Vec<Told>> {
+        if self.done.contains(&p.id) {
+            return None;
+        }
+        let at = self.open.iter().position(|o| o.id == p.id).unwrap_or_else(|| {
+            if self.open.len() == AT_ONCE {
+                self.open.remove(0);
+            }
+            self.open.push(Pieced { id: p.id, parts: BTreeMap::new(), since: Vec::new() });
+            self.open.len() - 1
+        });
+        self.open[at].parts.entry(p.nr).or_insert(told);
+        if self.open[at].parts.len() < p.of as usize {
+            self.stay_small();
+            return None;
+        }
+        let all = self.open.drain(..=at).next_back()?;
+        self.is_done(p.id);
+        let mut out = BTreeMap::new();
+        for t in all.parts.into_values().flatten().chain(all.since) {
+            if !t.apart {
+                out.remove(&(t.at, t.what, true));
+            }
+            out.insert((t.at, t.what, t.apart), t);
+        }
+        Some(out.into_values().collect())
+    }
+
+    /// What they told by itself counts at once, and once more after all of it: that may have been put together before.
+    fn told_since(&mut self, told: &[Told]) {
+        self.open.iter_mut().for_each(|o| o.since.extend(told.iter().cloned()));
+        self.stay_small();
+    }
+
+    /// Nobody makes this member keep more than they may send at once. What is thrown away is told once more as something lost.
+    fn stay_small(&mut self) {
+        let of = |o: &Pieced| o.parts.values().map(|t| weight(t)).sum::<u64>() + weight(&o.since);
+        let mut all: u64 = self.open.iter().map(of).sum();
+        while all > BURST {
+            all -= of(&self.open.remove(0));
+        }
+    }
+
+    fn is_done(&mut self, id: u32) {
+        if self.done.len() == AT_ONCE {
+            self.done.remove(0);
+        }
+        self.done.push(id);
+    }
 }
 
 impl Telling {
@@ -95,9 +173,17 @@ impl Node {
         if parts.is_empty() && anew.is_some() {
             parts.push(Vec::new());
         }
-        // Only the first part replaces what was told before.
-        for (told, anew) in parts.into_iter().zip(std::iter::once(anew).chain(std::iter::repeat(None))) {
-            let w = Wire::Told { teller: self.me, to, anew, told };
+        let of = parts.len() as u32;
+        // With more parts than anybody takes only the first one takes the place of what was told before.
+        let id = (anew.is_some() && (2..=MAX_PARTS).contains(&of)).then(|| {
+            // Another one in the next game too.
+            let id = self.telling.anew.map_or(self.now.0 as u32, |last| last.wrapping_add(1));
+            self.telling.anew = Some(id);
+            id
+        });
+        for (nr, told) in (0..).zip(parts) {
+            let part = id.map(|id| Part { id, nr, of });
+            let w = Wire::Told { teller: self.me, to, anew: anew.filter(|_| id.is_some() || nr == 0), part, told };
             if self.link_silent(&to) {
                 self.send_all(Lane::Protocol, &w, &[]);
             } else {
@@ -123,6 +209,27 @@ impl Node {
         }
     }
 
+    /// Asks `of` where they last saw `ids`.
+    pub fn ask_where(&mut self, of: MemberKey, ids: &[ObjectId]) {
+        for some in ids.chunks(MAX_SOUGHT) {
+            let bytes = Bytes::from(codec::encode(&Wire::Sought(some.to_vec())));
+            self.out.push(Outgoing { to: of, lane: Lane::Protocol, bytes });
+        }
+    }
+
+    /// Answers [`Heard::Sought`].
+    pub fn say_where(&mut self, to: MemberKey, all: Vec<(ObjectId, Option<Seen>)>) {
+        for some in all.chunks(MAX_SOUGHT) {
+            let bytes = Bytes::from(codec::encode(&Wire::Seen(some.to_vec())));
+            self.out.push(Outgoing { to, lane: Lane::Protocol, bytes });
+        }
+    }
+
+    /// The other members whose link to this one isn't silent.
+    pub fn reached(&self) -> BTreeSet<MemberKey> {
+        self.cfg.members.iter().copied().filter(|m| *m != self.me && !self.link_silent(m)).collect()
+    }
+
     /// What came in since the last call, in the order it came.
     pub fn take_heard(&mut self) -> Vec<Heard> {
         std::mem::take(&mut self.telling.heard)
@@ -132,7 +239,7 @@ impl Node {
         &mut self,
         from: PeerId,
         (teller, to): (MemberKey, MemberKey),
-        anew: Option<Frame>,
+        (anew, part): (Option<Frame>, Option<Part>),
         told: Vec<Told>,
         at: HostTime,
     ) -> Result<(), Fault> {
@@ -141,7 +248,7 @@ impl Node {
             // For somebody who hears its teller only through this member.
             let passes = from == teller && self.relay_subs.get(&teller).is_some_and(|s| s.contains(&to));
             if passes && self.telling.may_send(from, weight(&told), at.0) {
-                let bytes = Bytes::from(codec::encode(&Wire::Told { teller, to, anew, told }));
+                let bytes = Bytes::from(codec::encode(&Wire::Told { teller, to, anew, part, told }));
                 self.out.push(Outgoing { to, lane: Lane::Protocol, bytes });
             }
             return Ok(());
@@ -149,7 +256,16 @@ impl Node {
         // From itself, or from whom this member asked to pass its messages on: nobody else speaks for it.
         let may = from == teller || self.relay_asks.get(&teller).is_some_and(|r| r.peer == from);
         if may && teller != self.me && self.telling.may_send(from, weight(&told), at.0) {
-            self.telling.heard.push(Heard::Told { teller, anew, told });
+            let told = match part {
+                Some(p) => self.telling.pieces.entry(teller).or_default().take(p, told),
+                None => {
+                    self.telling.pieces.entry(teller).or_default().told_since(&told);
+                    Some(told)
+                }
+            };
+            if let Some(told) = told {
+                self.telling.heard.push(Heard::Told { teller, anew, told });
+            }
         }
         Ok(())
     }
@@ -172,6 +288,28 @@ impl Node {
         Ok(())
     }
 
+    /// It costs them the question and the answer.
+    pub(super) fn take_sought(&mut self, from: PeerId, ids: Vec<ObjectId>, at: HostTime) -> Result<(), Fault> {
+        self.tells_here(from)?;
+        if self.telling.may_send(from, ids.len() as u64 * EACH, at.0) {
+            self.telling.heard.push(Heard::Sought { by: from, ids });
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_seen(
+        &mut self,
+        from: PeerId,
+        all: Vec<(ObjectId, Option<Seen>)>,
+        at: HostTime,
+    ) -> Result<(), Fault> {
+        self.tells_here(from)?;
+        if self.telling.may_send(from, all.len() as u64 * EACH, at.0) {
+            self.telling.heard.push(Heard::Seen { from, all });
+        }
+        Ok(())
+    }
+
     /// A question costs its sender what the longest answer weighs, and an answer what it names: each entry is looked up here.
     pub(super) fn take_about_acts(&mut self, from: PeerId, what: AboutActs, at: HostTime) -> Result<(), Fault> {
         self.tells_here(from)?;
@@ -185,7 +323,7 @@ impl Node {
         Ok(())
     }
 
-    fn send_one(&mut self, to: MemberKey, w: &Wire) {
+    pub(super) fn send_one(&mut self, to: MemberKey, w: &Wire) {
         self.out.push(Outgoing { to, lane: Lane::Protocol, bytes: Bytes::from(codec::encode(w)) });
     }
 
@@ -218,12 +356,28 @@ impl Carries for Node {
         Node::send_states(self, to, states);
     }
 
+    fn ask_where(&mut self, of: MemberKey, ids: &[ObjectId]) {
+        Node::ask_where(self, of, ids);
+    }
+
+    fn say_where(&mut self, to: MemberKey, all: Vec<(ObjectId, Option<Seen>)>) {
+        Node::say_where(self, to, all);
+    }
+
+    fn reached(&self) -> BTreeSet<MemberKey> {
+        Node::reached(self)
+    }
+
     fn take_heard(&mut self) -> Vec<Heard> {
         Node::take_heard(self)
     }
 
     fn untold(&self, before: Frame) -> Vec<MemberKey> {
         Node::untold(self, before)
+    }
+
+    fn told_right_to(&self, who: &MemberKey) -> Option<Frame> {
+        Node::told_right_to(self, who)
     }
 
     fn all_told_to(&self) -> Option<Frame> {
@@ -246,8 +400,20 @@ impl Carries for Node {
         self.has_at(&ChainKey { author: at.author, chain: at.chain }, at.seq)
     }
 
+    fn let_in_soon(&mut self, of: &MemberKey, most: u64, frames: (Frame, Frame)) {
+        Node::let_in_soon(self, of, most, frames);
+    }
+
+    fn waiting(&self, these: &[ActAt]) -> BTreeSet<ActAt> {
+        Node::waiting(self, these)
+    }
+
     fn send_act(&mut self, at: &ActAt, to: &[MemberKey]) {
         Node::send_act(self, at, to);
+    }
+
+    fn said_whom_below(&mut self, f: Frame) {
+        Node::said_whom_below(self, f);
     }
 
     fn fetch_acts(&mut self, of: MemberKey, first: ActAt, last: u64) {

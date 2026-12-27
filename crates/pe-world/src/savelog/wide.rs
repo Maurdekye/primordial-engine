@@ -138,7 +138,7 @@ impl Wide {
     /// Gives `w`, a part of the domain just made of its saved objects, what the whole of it has.
     pub fn put_into(&self, w: &mut World) {
         w.cleared = Arc::new(self.cleared.clone());
-        w.called = Arc::new(self.called.clone());
+        w.called = self.called.clone();
         w.guests = Arc::new(self.guests.clone());
     }
 
@@ -462,7 +462,7 @@ mod tests {
         guests.cubes.insert([1, -2, 3], Count { things: 1, parts: 1 });
         let w = Wide {
             cleared: [(MemberKey([9; 32]), 77)].into(),
-            called: [(ObjectId::from_u128(7), 78)].into(),
+            called: [(ObjectId::from_u128(7), (78, ()))].into(),
             guests,
             ground: [1.25, -0.3],
             arrival: Some(ObjectId::from_u128(1 << 90)),

@@ -87,15 +87,69 @@ fn where_both_were_from_the_first_thing_one_lacks() {
 }
 
 #[test]
-fn what_waits_on_both_sides_becomes_one_list() {
-    let ball = |n: u8| Noted { happened: vec![(cell(4), Frame(20), Hash([n; 32]))], ..Noted::default() };
-    assert_eq!(sorted(&ball(1), &ball(2)), [(4, Verdict::Join)].into());
+fn a_place_into_which_both_threw_something_is_worked_out() {
+    let thrown = |n: u8, at: u64| {
+        let hash = Hash([n; 32]);
+        Noted { happened: vec![(cell(4), Frame(at), hash)], now: [(cell(4), hash)].into(), ..Noted::default() }
+    };
+    let (ball, later) = (|n: u8| thrown(n, 20), thrown(2, 35));
+    assert_eq!(sorted(&ball(1), &ball(2)), [(4, again(20))].into());
+    assert_eq!(
+        [sorted(&ball(1), &later), sorted(&later, &ball(1))],
+        [[(4, again(20))].into(), [(4, again(20))].into()]
+    );
+    // It came into it before they parted, and both have the same: nothing to work out.
+    let has = |n: u8, now: u8| Noted { now: [(cell(4), Hash([now; 32]))].into(), ..ball(n) };
+    assert_eq!(sorted(&has(1, 9), &has(1, 9)), [(4, Verdict::Same)].into());
+    assert!(matches!(sorted(&has(1, 9), &has(1, 8))[&4], Verdict::Again { .. }), "they differ, and nothing says why");
     assert_eq!(sorted(&ball(1), &Noted::default()), [(4, Verdict::From(Side::A))].into());
     // Time ran there on the other side: from the frame the ball came in.
     let there = Noted { present: vec![(cell(4), span(10, None))], ..Noted::default() };
     assert_eq!(sorted(&ball(1), &there), [(4, again(10))].into(), "time stood on the one side from the start");
     let too = Noted { present: vec![(cell(4), span(10, None))], ..ball(1) };
     assert_eq!(sorted(&too, &there), [(4, again(20))].into());
+}
+
+/// (797) A pushed something from afar, where neither side ever was. It was refused and left its mark, which B gets by working the place out too: nobody can be asked for it. Not if somebody was there, who can give it, nor if A threw something in
+/// besides, which only A has, or has it only from there. Red with A's taken for right all the same.
+#[test]
+fn a_place_that_somebody_only_acted_in_from_afar_is_worked_out_on_both() {
+    let act = |at| (cell(4), Frame(at), Hash([1; 32]));
+    let acted = |at| (cell(4), key(1), span(at, at + 1));
+    let a = Noted { happened: vec![act(20), act(33)], acted: vec![acted(20), acted(33)], ..Noted::default() };
+    let nothing = Noted::default();
+    let marked = |a: &Noted, b: &Noted| sort(Frame(10), STRIP, [a, b])[&cell(4)];
+    assert_eq!([marked(&a, &nothing), marked(&nothing, &a)], [again(20); 2]);
+    assert_eq!(sort_without(Some(Rule::Marks), Frame(10), STRIP, [&a, &nothing])[&cell(4)], Verdict::From(Side::A));
+
+    let there = Noted { present: vec![(cell(4), span(10, 15))], ..a.clone() };
+    assert_eq!(marked(&there, &nothing), Verdict::From(Side::A), "who was there can give it");
+    let threw = Noted { happened: vec![act(20), act(33), (cell(4), Frame(25), Hash([2; 32]))], ..a.clone() };
+    assert_eq!(marked(&threw, &nothing), Verdict::From(Side::A), "a ball came in as well");
+    let came = Noted { lay: [(oid(7), vec![(Frame(20), Some(cell(4)))])].into(), ..a.clone() };
+    assert_eq!(marked(&came, &nothing), Verdict::From(Side::A), "in the same frame");
+    let left = Noted { lay_first: [(oid(7), (Frame(20), cell(4)))].into(), ..a };
+    assert_eq!(marked(&nothing, &left), Verdict::From(Side::B), "something left");
+}
+
+/// A was cut off beside a place that they had never loaded, and threw a ball into it. The others have that place, and something may lie there.
+/// So it is worked out from theirs with the ball, whether they noted anything of it or not, and nobody takes A's version of it for the right
+/// one. Red with the place's being missing not looked at: then A's counts, with nothing in it but the ball.
+#[test]
+fn a_place_that_whoever_threw_something_into_it_never_had_is_worked_out_from_the_others() {
+    let ball = Noted { happened: vec![(cell(4), Frame(20), Hash([1; 32]))], ..Noted::default() };
+    let a = Noted { lacks: [cell(4)].into(), ..ball.clone() };
+    let from = |base| Verdict::Again { from: Frame(20), base };
+    let sorted = |a: &Noted, b: &Noted| sort(Frame(10), STRIP, [a, b])[&cell(4)];
+    let nothing = Noted::default();
+    assert_eq!(sorted(&ball, &nothing), Verdict::From(Side::A), "they have it");
+    assert_eq!([sorted(&a, &nothing), sorted(&nothing, &a)], [from(Base::Real(Side::B)), from(Base::Real(Side::A))]);
+    // Each threw one, and the others have the place.
+    let theirs = Noted { happened: vec![(cell(4), Frame(35), Hash([2; 32]))], ..Noted::default() };
+    assert_eq!(sorted(&a, &theirs), from(Base::Real(Side::B)));
+    // Neither has it: there is nothing to work it out from but what the two threw.
+    let neither = Noted { lacks: [cell(4)].into(), ..theirs };
+    assert_eq!(sorted(&a, &neither), from(Base::Nobody));
 }
 
 /// A heap over a border, one side at each half: they were in both cells.
@@ -295,4 +349,116 @@ fn a_change_is_looked_up_at_every_level() {
     assert_eq!(of(100.0, 101.0), [(small, mine), (large, again(20))].into());
     assert_eq!(of(-1e9, 1e9), [(small, again(20)), (large, again(20))].into());
     assert_eq!(of(3e3, 4e3), [(small, mine), (large, mine)].into());
+}
+
+/// Every change with every cell it can touch, or a thing in it: as [`touched`] says it, one by one.
+fn touched_one_by_one(changed: &[&Change], ran: &BTreeMap<CellKey, Vec<Span>>, strip: f64) -> First {
+    let mut first = First::new();
+    for c in changed {
+        for (k, spans) in ran {
+            let edge = cell_size(k.level).expect("a level");
+            let out = Offset([strip + edge * REACHES_OUT; 3]);
+            let cell = |p: Option<Pos>| p.and_then(|p| p.cell(k.level)).map(|k| k.c);
+            let (lo, hi) = (cell(c.lo.checked_sub(out).ok()), cell(c.hi.checked_add(out).ok()));
+            let is = |a: usize| lo.is_none_or(|l| l[a] <= k.c[a]) && hi.is_none_or(|h| k.c[a] <= h[a]);
+            if (0..3).all(is)
+                && let Some(f) = spans.iter().filter_map(|s| s.at_or_after(c.from)).min()
+            {
+                earlier(&mut first, *k, f);
+            }
+        }
+    }
+    first
+}
+
+/// Numbers from a seed.
+fn numbers(mut seed: u64) -> impl FnMut(u64) -> u64 {
+    move |of| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) % of
+    }
+}
+
+/// Every place around somebody who walks `far` metres, on each level from 0.1 m up: that is what counts of them in a domain of which everybody has every place.
+fn around(levels: std::ops::RangeInclusive<i32>, far: i64) -> BTreeMap<CellKey, Vec<Span>> {
+    let mut ran = BTreeMap::new();
+    for at in (0..=far).map(pos) {
+        for c in levels.clone().filter_map(|l| at.cell(l)) {
+            for n in 0..125 {
+                let by = [n / 25 - 2, n / 5 % 5 - 2, n % 5 - 2];
+                let k = CellKey { level: c.level, c: [0, 1, 2].map(|a: usize| c.c[a] + by[a]) };
+                ran.entry(k).or_insert_with(|| vec![span(10, None)]);
+            }
+        }
+    }
+    ran
+}
+
+/// What the changes touch is the same as if each place were looked at with each of them.
+#[test]
+fn what_the_changes_touch_is_the_same_as_one_by_one() {
+    let mut some = 0;
+    for seed in 1..=300 {
+        let mut n = numbers(seed);
+        let at = |n: &mut dyn FnMut(u64) -> u64| {
+            let far = [3, 30, 300, 100_000][n(4) as usize];
+            let v = [0; 3].map(|_| (n(2 * far) as f64 - far as f64) / 3.0);
+            Pos::ORIGIN.checked_add(Offset(v)).expect("in range")
+        };
+        let mut ran: BTreeMap<CellKey, Vec<Span>> = BTreeMap::new();
+        for _ in 0..n(150) {
+            let Some(c) = at(&mut n).cell(n(30) as i32 - 13) else { continue };
+            let spans = ran.entry(c).or_default();
+            for _ in 0..=n(2) {
+                let from = n(60);
+                let to = (n(3) > 0).then(|| from + 1 + n(20));
+                add(spans, span(from, to));
+            }
+        }
+        let changes: Vec<Change> = (0..n(40))
+            .map(|i| {
+                let lo = at(&mut n);
+                let wide = [0.0, 0.5, 40.0][n(3) as usize];
+                let hi = lo.checked_add(Offset([wide; 3])).expect("in range");
+                Change { id: oid(i), from: Frame(n(80)), lo, hi }
+            })
+            .collect();
+        let mut changes: Vec<&Change> = changes.iter().collect();
+        changes.sort_by_key(|c| c.from);
+        let mut first = First::new();
+        touched(&changes, &ran, 0.3, &mut |c, f| assert!(earlier(&mut first, c, f), "each cell once"));
+        assert_eq!(first, touched_one_by_one(&changes, &ran, 0.3), "seed {seed}");
+        some += first.len();
+    }
+    assert!(some > 1_000, "it tests nothing: {some}");
+}
+
+/// Two players walk side by side for a minute, and each moves something in every frame: sorting their places takes a moment, though there are ten thousand of them. The game stands still for it. Red with each
+/// change looked at with each place it touches: seconds (case 33).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release only: it measures (run with --release)")]
+fn ten_thousand_places_are_sorted_in_a_moment() {
+    let ran = around(-13..=64, 60);
+    let side = |id: u64| {
+        let change = |f: u64| {
+            let x = Offset([f as f64 / 60.0, 1.0, 1.0]);
+            let lo = Pos::ORIGIN.checked_add(x).expect("in range");
+            let hi = lo.checked_add(Offset([0.5; 3])).expect("in range");
+            Change { id: oid(id), from: Frame(10 + f), lo, hi }
+        };
+        let present: Vec<(CellKey, Span)> = ran.iter().map(|(c, s)| (*c, s[0])).collect();
+        Noted {
+            now: ran.keys().map(|c| (*c, Hash([id as u8; 32]))).collect(),
+            present,
+            changed: (0..3_600).map(change).collect(),
+            ..Noted::default()
+        }
+    };
+    let (a, b) = (side(1), side(2));
+    let begun = std::time::Instant::now();
+    let sorted = sort(Frame(10), 0.3, [&a, &b]);
+    let took = begun.elapsed();
+    println!("{} places and twice 3,600 changes: {took:?}", sorted.len());
+    assert!(sorted.len() >= 9_000 && sorted.values().all(|v| matches!(v, Verdict::Again { .. })), "it tests nothing");
+    assert!(took < std::time::Duration::from_millis(500), "{took:?}");
 }

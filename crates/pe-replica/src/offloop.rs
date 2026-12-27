@@ -103,9 +103,9 @@ impl<W: WorldModel + Clone> OffLoop<W> {
         self.r.take_telling()
     }
 
-    /// It goes back to no state before `oldest`.
-    pub(crate) fn keep_near_from(&mut self, oldest: Frame) {
-        self.r.keep_near_from(oldest);
+    /// It goes back to no state before `oldest`. `has`: of which frames it has one that somebody else may go on from.
+    pub(crate) fn keep_near_from(&mut self, oldest: Frame, has: impl Fn(Frame) -> bool) {
+        self.r.keep_near_from(oldest, has);
     }
 
     /// A second copy at the same frame (`O` and `W` from one restore). Only between frames.

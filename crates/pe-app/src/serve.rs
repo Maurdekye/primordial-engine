@@ -23,7 +23,7 @@
 //!   `TooLarge` unsent.
 //! - **The cost** (@engine-architect's and @design-reviewer's Medium): a list reads each root's shape (its blob
 //!   references and protection) without copying a blob, and is reused for [`LIST_FRESH`]; only an `Object` copies, and
-//!   only once its shape fits. The worker runs below normal priority.
+//!   only once its shape fits. The worker steps back behind the game's threads ([`crate::world::step_back`]).
 //! - **A local trace** (condition 4): each copy served is noted in [`Log`] on this machine only, never in the world.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -35,6 +35,7 @@ use std::time::Duration;
 use pe_net::browse::{Ask, Body, Entry, MAX_COPY, MAX_LIST, Refused, Reply, Request};
 use pe_seams::{MemberKey, ObjectId, Pos};
 use pe_world::WorldSnapshot;
+use pe_world::content::ContentError;
 
 use crate::mydomain::{Glyph, Key, copy_blocked_by, live_items};
 
@@ -147,9 +148,12 @@ pub fn list(snap: &WorldSnapshot, exclude: &[ObjectId]) -> Vec<Entry> {
         .filter_map(|i| {
             let Key::Live(id) = i.key else { return None };
             // Its shape, read without copying a blob.
-            let shape = snap.content_shape(id).ok();
-            let protected = shape.as_ref().is_none_or(|s| s.protected);
-            let placeable = shape.as_ref().is_some_and(placeable);
+            let shape = snap.content_shape(id);
+            // One that isn't all here can be asked for: whoever asks reads why there is no copy.
+            let not_here = matches!(shape, Err(ContentError::Part | ContentError::Guess));
+            let shape = shape.ok();
+            let protected = !not_here && shape.as_ref().is_none_or(|s| s.protected);
+            let placeable = not_here || shape.as_ref().is_some_and(placeable);
             let cm = |m: f64| (m * 100.0).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
             Some(Entry {
                 id: id.to_u128(),
@@ -204,8 +208,7 @@ pub fn answer(
             // Its shape first, so nothing too large to place is copied at all.
             let shape = match snap.content_shape(id) {
                 Ok(shape) => shape,
-                // Not all of the domain is here: later (regions, step 2).
-                Err(pe_world::content::ContentError::Part) => return no(Refused::Busy),
+                Err(ContentError::Part | ContentError::Guess) => return no(Refused::NotHere),
                 Err(_) => return no(Refused::Unknown),
             };
             if !placeable(&shape) {
@@ -399,8 +402,7 @@ impl Serve {
         }
         let me = self.clone();
         let spawned = std::thread::Builder::new().name("pe-browse-serve".into()).spawn(move || {
-            // Below the simulation, render and network threads (a member may be in VR).
-            crate::world::lower_priority();
+            crate::world::step_back();
             // A list, reused for `LIST_FRESH`.
             let mut cached: Option<(std::time::Instant, Vec<Entry>)> = None;
             loop {
@@ -563,6 +565,42 @@ pub(crate) mod tests {
             let r = Request { ask: Ask::Object(free.to_u128()), ..r };
             assert_eq!(answer(&snap, &s, &c, on, SAM, &r, "Home"), (un.clone(), None), "{what}: copy");
         }
+    }
+
+    /// (Regions) A machine that has only a part of the domain says so when it is asked for something it hasn't got all of, and
+    /// its list lets it be asked for: it is neither too large nor protected. What it has all of, it gives. Red with "too busy",
+    /// which a game would go on asking after.
+    #[test]
+    fn what_isnt_all_here_is_refused_with_a_reason() {
+        use pe_sim::{Component, Transform};
+        use pe_world::components::{Collider, RigidBody};
+        use pe_world::edit::Row;
+        let mut b = pe_world::content::Builder::default();
+        fn row<T: Component>(v: T) -> Row {
+            Row { component: T::ID, instance: 0, bytes: bytemuck::bytes_of(&v).to_vec() }
+        }
+        let at = |x: f64| row(Transform::local([x, 1.0, 0.0]));
+        let solid = [row(Collider::default()), row(RigidBody::DYNAMIC_DEFAULT)];
+        let town = b.top(&[at(0.0)], "Town");
+        b.child(town, &[&[at(3.0)][..], &solid].concat(), "Lamp");
+        b.child(town, &[&[at(900.0)][..], &solid].concat(), "Far lamp");
+        b.top(&[&[at(6.0)][..], &solid].concat(), "Box");
+        let line = pe_seams::LineId(pe_seams::Hash(LINE));
+        let whole = pe_world::preset::home::home_on(line, 1, pe_world::BlobStore::default(), Pos::ORIGIN, &b.finish());
+        let whole = whole.unwrap().world;
+        let find = |n: &str| pe_world::preset::find(&whole, n).unwrap();
+        let mut p = whole.part([find("Lamp"), find("Box")]).unwrap();
+        // Above the largest cells: none is here.
+        p.set_here(pe_world::here::Here::only_from(65));
+        let snap = p.snapshot(pe_seams::Frame(0));
+        let c = ctx(&pe_world::preset::home::scenery_ids());
+        let ask = |n: &str| answer(&snap, &st(), &c, true, SAM, &req(Ask::Object(find(n).to_u128())), "H").0;
+        assert_eq!(ask("Town"), Body::Refused(Refused::NotHere));
+        assert!(matches!(ask("Box"), Body::Object(_)));
+        let mut flags: Vec<_> =
+            list(&snap, &c.exclude).into_iter().map(|e| (e.name, e.protected, e.placeable)).collect();
+        flags.sort();
+        assert_eq!(flags, [("Box".into(), false, true), ("Town".into(), false, true)]);
     }
 
     /// The list is the tab's: content roots without the scenery, each with its name, glyph and place, protected and

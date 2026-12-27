@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::coords::CellKey;
-use pe_seams::{ObjectId, Pos};
+use pe_seams::{FrameView, ObjectId, Pos};
 
 use crate::scene::LightItem;
 
@@ -17,6 +17,8 @@ use crate::scene::LightItem;
 /// wherever the player is, and nothing changes.
 #[derive(Clone, Debug)]
 pub struct Edge {
+    /// This machine has only a part of the world, so its things fade as they come and go with their place.
+    pub is_one: bool,
     /// Where the player is, as their range goes by.
     pub me: Pos,
     /// How many cells next to the player's are in range on every side: the world's setting.
@@ -31,11 +33,22 @@ pub struct Edge {
 
 impl Default for Edge {
     fn default() -> Self {
-        Edge { me: Pos::ORIGIN, around: 2, cells: Arc::default(), with_place: Arc::default() }
+        Edge { is_one: false, me: Pos::ORIGIN, around: 2, cells: Arc::default(), with_place: Arc::default() }
     }
 }
 
 impl Edge {
+    /// As the view has it.
+    pub fn of(view: &FrameView) -> Edge {
+        view.places.as_ref().map_or_else(Edge::default, |p| Edge {
+            is_one: true,
+            me: p.me,
+            around: p.around,
+            cells: p.cells.clone(),
+            with_place: p.with_place.clone(),
+        })
+    }
+
     /// How strong the light or sound of object `id` at `at` is, 0 to 1.
     pub fn strength(&self, id: ObjectId, at: Pos) -> f32 {
         self.cells.get(&id).map_or(1.0, |cell| strength(self.me, self.around, at, *cell))

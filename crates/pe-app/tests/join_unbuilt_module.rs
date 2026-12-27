@@ -125,13 +125,12 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
 }
 
 /// (@engine-architect's condition on the activations' forward) The same commit, but B can't build: its build service's
-/// folder can't be made, so its builds fail and the lamp's module never comes. A module that
-/// won't come is a divergence, not a stall (the user's rule: a build failure is a divergence): past `T_module` (about
-/// 23 s for the lamp) B signs its own roots again, its pairs with A and C go out of sync, and its player is told so.
-/// B never stays at "catching up".
+/// folder can't be made, so its builds fail and the lamp's module never comes. B's world differs from the others' from then on,
+/// and going over to theirs brings no module. So its player is told which script it is and what comes of it, and the
+/// session that agents read names it too.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release only: a debug pe-app can't keep M1's world in real time")]
-fn a_joiner_that_can_t_build_the_module_ends_out_of_sync_not_catching_up() {
+fn a_joiner_that_can_t_build_the_module_is_told_so() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("f5-nobuild-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the test's folder");
@@ -157,15 +156,10 @@ fn a_joiner_that_can_t_build_the_module_ends_out_of_sync_not_catching_up() {
 
     let parted = result(&dir, "parted", &mut [&mut a, &mut b, &mut c], until);
     println!("B: {admitted}\nB's session at the end: {}", parted["session"]);
-    let lines: Vec<String> = b_out.try_iter().collect();
-    for l in lines.iter().filter(|l| l.contains("out of sync") || l.contains("Out of sync") || l.contains("scripts")) {
-        println!("B said: {l}");
-    }
-    assert!(
-        lines.iter().any(|l| l.contains("Out of sync with")),
-        "B's player was never told its world parts from the others'\n{}",
-        logs(&dir)
-    );
+    // With no build service there is no failed build either, only a script that never comes.
+    let told = line_containing(&b_out, "your world differs from the others'", until, &dir);
+    println!("B said: {told}");
+    assert!(told.contains("Blink"), "it names the script: {told}");
 }
 
 /// The agents (module docs). Run on its own, without `PE_DEMO_ROLE`, it does nothing.
@@ -254,20 +248,18 @@ async fn observer() -> Value {
     json!({"lamp": lamp, "samples": samples, "session": session})
 }
 
-/// B without a build service: once all three are here, until its pairs with the two others read desynced (its own
-/// view, session_info's `members[].sync`), and that no member stays catching up. Its session then.
+/// B without a build service: once all three are here, until its session names a script that doesn't run on it. Its session
+/// then.
 async fn parted() -> Value {
     let c = connect().await;
     let until = Instant::now() + Duration::from_secs(120);
     loop {
         let s = call(&c, "session_info", json!({})).await.expect("session_info");
-        let members = s["members"].as_array().cloned().unwrap_or_default();
-        let here = members.iter().filter(|m| m["here"] == true).count();
-        let desynced = members.iter().filter(|m| m["sync"]["state"] == "desynced").count();
-        if here == 3 && desynced == 2 {
+        let here = s["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["here"] == true).count());
+        if here == 3 && s["scripts_not_running"].as_array().is_some_and(|all| !all.is_empty()) {
             return json!({"session": s});
         }
-        assert!(Instant::now() < until, "B's pairs never went out of sync with both others: {s}");
+        assert!(Instant::now() < until, "B's session never named the script that it lacks: {s}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

@@ -33,7 +33,7 @@ use pe_world::script::{AssetId, IdleScript, Kind, ModuleRow};
 #[cfg(feature = "logic")]
 mod runner;
 #[cfg(feature = "logic")]
-pub use runner::{Described, LogicRunner, ModuleInbox, Other, local_host, others, physics_fields};
+pub use runner::{Asked, Described, LogicRunner, ModuleInbox, Other, local_host, others, physics_fields};
 
 /// One script a logic stage runs: its row of the world's modules table (world-model.md 5.4 and 7.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +91,48 @@ pub struct StageWorld<'a> {
     pub members: &'a pe_world::MemberList,
     /// Whether the outcome names what each script touched and read ([`crate::world::WorldModel::report_touches`]).
     pub touches: bool,
+    /// In a part of a world whose players tell each other what their scripts did: what others said. The outcome then has what
+    /// ran here ([`StageOutcome::runs`]).
+    pub elsewhere: Option<&'a Elsewhere>,
+}
+
+/// What others say of runs that this machine may not be able to do ([`crate::replica::ReplicaImpl::tell_others`]; logic.md 3.6b).
+pub struct Elsewhere {
+    pub runs: pe_world::ran::Afar,
+    /// Whether somebody tells this machine every run on an object that it can't do itself.
+    pub spoken_for: SpokenFor,
+    /// What is here only as it was.
+    pub others: Option<std::sync::Arc<dyn pe_world::stage_part::Others>>,
+    /// For what time stands still in this step: no script runs there.
+    pub stands: Option<std::sync::Arc<pe_world::still::Standing>>,
+    /// Whether what runs here is to be told. Not in a world that is stepped by itself: that only knows what stands.
+    pub tells: bool,
+}
+
+impl std::fmt::Debug for Elsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Elsewhere").field("runs", &self.runs).finish_non_exhaustive()
+    }
+}
+
+/// [`Elsewhere::spoken_for`].
+pub type SpokenFor = Box<dyn Fn(ObjectId) -> bool + Send + Sync>;
+
+/// What scripts ran in a stage, for others ([`pe_world::ran`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ran {
+    /// What each run did that asked for more than its own rows, or did something to more than those. None of what is a guess.
+    pub runs: BTreeMap<pe_world::ran::RunOf, pe_world::ran::Outcome>,
+    /// What came here of calls that a run elsewhere made, by where each is in its run.
+    pub onward: BTreeMap<(pe_world::ran::RunOf, pe_world::ran::Way), Vec<pe_world::ran::Called>>,
+    /// On which object a run asked for what that isn't here, also where somebody said what it did.
+    pub lacks: BTreeSet<(ObjectId, ObjectId)>,
+    /// How much of what others said did something it may not.
+    pub refused: u32,
+    /// How much of it differs from the same run here, which counts.
+    pub differs: u32,
+    /// How much more a run may have cost without anything going otherwise in its cell, if the limits go by cell.
+    pub room: Option<u64>,
 }
 
 /// What of a world has components that a script may name by their owner (logic.md 7.5): the modules table, local rows too,
@@ -142,6 +184,8 @@ pub struct StageOutcome {
     /// Scripts that did not run: the runner holds no module with the row's hash, or it would not bind under the row's
     /// ids. A build fault on this machine (logic.md 6.2, 3).
     pub missing: Vec<AssetId>,
+    /// With [`StageWorld::elsewhere`].
+    pub ran: Ran,
 }
 
 /// A script runner, injected into the replica (module doc).
@@ -183,6 +227,11 @@ pub trait ScriptRunner: Send {
     fn no_room(&self) -> std::collections::BTreeMap<AssetId, String> {
         std::collections::BTreeMap::new()
     }
+    /// The scripts it runs that can ask for something of what their objects name: each one's tag and its own components. The
+    /// default has none.
+    fn asking(&self) -> Vec<(ComponentId, Vec<ComponentId>)> {
+        Vec::new()
+    }
     /// What its order was computed from, for the commit's preview (logic.md 3.5). Empty by default.
     fn order_inputs(&self) -> std::sync::Arc<pe_seams::replica::OrderInputs> {
         std::sync::Arc::default()
@@ -213,6 +262,10 @@ pub trait ScriptRunner: Send {
         let _ = module;
         false
     }
+    /// Asks this machine's build service for the module of `row`, a shared script's in the world of an off-loop copy, whose
+    /// sources are in `blobs`: said before the copy waits for it ([`ScriptRunner::wait_loaded`]). The running world may not
+    /// have the script yet, and the build service goes by that one alone. The default has no build service to ask.
+    fn ask_for(&self, _asset: AssetId, _row: &ModuleRow, _blobs: &pe_world::BlobStore) {}
     /// How long [`ScriptRunner::wait_loaded`] has waited in all: this machine's, for a progress line. The default never
     /// waits.
     fn waited(&self) -> std::time::Duration {
@@ -311,6 +364,7 @@ fn run_fixture_stage(
         modules: None,
         members: &Default::default(),
         touches: true,
+        elsewhere: None,
     };
     r.run_stage(stage, &fx.scripts, store, &world)
 }

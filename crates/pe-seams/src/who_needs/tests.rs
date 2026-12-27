@@ -87,7 +87,7 @@ fn a_ball_that_rolls_near_is_told_once_before_it_is_in_range() {
     for x in 60..=170 {
         let (was, now) =
             (thing(SMALL, [f64::from(x - 1), 1.0, 1.0], 13.0), thing(SMALL, [f64::from(x), 1.0, 1.0], 13.0));
-        let t = told([&by; 2], [From::Bunch(&was)], &now);
+        let t = told([&by; 2], [From::Bunch(&was)], &now, false);
         if !t.is_empty() {
             heard.push((x, t));
         }
@@ -111,11 +111,11 @@ fn whoever_has_only_the_ship_is_told_of_what_it_is_about_to_meet() {
     );
     // The crate comes near the ship, or the ship near the crate: either way they are one bunch from here on.
     let loaded = both(&ship, &crate_);
-    assert_eq!(told([&by; 2], [From::Bunch(&ship), From::Bunch(&crate_)], &loaded), ps(&[1]));
-    assert_eq!(told([&by; 2], [From::Bunch(&loaded)], &loaded), Players::NONE);
+    assert_eq!(told([&by; 2], [From::Bunch(&ship), From::Bunch(&crate_)], &loaded, false), ps(&[1]));
+    assert_eq!(told([&by; 2], [From::Bunch(&loaded)], &loaded, false), Players::NONE);
     // Then the stone above the crate.
     let all = both(&loaded, &stone);
-    assert_eq!(told([&by; 2], [From::Bunch(&loaded), From::Bunch(&stone)], &all), ps(&[1]));
+    assert_eq!(told([&by; 2], [From::Bunch(&loaded), From::Bunch(&stone)], &all, false), ps(&[1]));
 }
 
 /// A rock in the sea, fixed and small, ahead of the ship: whoever has only the ship is told of it as the ship comes near, once,
@@ -126,9 +126,9 @@ fn a_fixed_thing_near_what_moves_is_told_to_whoever_needs_the_mover() {
     let by = Around { n: 2, at: vec![at(10.0, 1.0, 1.0), at(500.0, 1.0, 1.0)] };
     let ship = thing(LARGE, [10.0, 0.0, 0.0], 1.0);
     let cell = at(40.0, 0.0, 0.0).cell(SMALL).unwrap();
-    assert_eq!(told([&by; 2], [From::Fixed { cell, by: None }], &ship), ps(&[1]));
+    assert_eq!(told([&by; 2], [From::Fixed { cell, by: None }], &ship, false), ps(&[1]));
     assert_eq!(
-        told([&by; 2], [From::Fixed { cell, by: Some(&ship) }], &ship),
+        told([&by; 2], [From::Fixed { cell, by: Some(&ship) }], &ship, false),
         Players::NONE,
         "near it a frame ago already"
     );
@@ -142,11 +142,11 @@ fn what_one_walks_up_to_or_an_action_made_is_not_told() {
     let by = |x: f64| Around { n: 2, at: vec![at(100.0, 1.0, 1.0), at(x, 1.0, 1.0)] };
     assert_eq!(now.needed(&by(400.0)), ps(&[0]));
     assert_eq!(now.needed(&by(180.0)), ps(&[0, 1]));
-    assert_eq!(told([&by(180.0); 2], [From::Bunch(&was)], &now), Players::NONE);
-    assert_eq!(told([&by(180.0); 2], [From::Action], &now), Players::NONE);
+    assert_eq!(told([&by(180.0); 2], [From::Bunch(&was)], &now, false), Players::NONE);
+    assert_eq!(told([&by(180.0); 2], [From::Action], &now, false), Players::NONE);
     // Something a script made: whoever has the maker made it too, the other one is told.
     let far = thing(SMALL, [20.0, 1.0, 1.0], 13.0);
-    assert_eq!(told([&by(180.0); 2], [From::Bunch(&far)], &now), ps(&[1]));
+    assert_eq!(told([&by(180.0); 2], [From::Bunch(&far)], &now, false), ps(&[1]));
 }
 
 struct Everywhere;
@@ -175,7 +175,7 @@ impl Present for Everywhere {
 #[test]
 fn in_a_world_without_ranges_nothing_is_told_or_looked_up() {
     let b = thing(SMALL, [0.0; 3], 13.0);
-    assert_eq!(told([&Everywhere; 2], [From::Bunch(&b)], &b), Players::NONE);
+    assert_eq!(told([&Everywhere; 2], [From::Bunch(&b)], &b, false), Players::NONE);
 }
 
 /// Three machines with a part each beside one with everything, in a toy world: things of two sizes on a line, which move, bump
@@ -359,14 +359,14 @@ fn toy(seed: u64, rule: Rule) -> (u32, u32) {
             let now = bunch_of(&whole, &ids);
             for i in &ids {
                 let from = was.iter().find(|w| w.0.contains(i)).unwrap();
-                told_now.push((*i, told([&by; 2], [From::Bunch(&from.1)], &now)));
+                told_now.push((*i, told([&by; 2], [From::Bunch(&from.1)], &now, false)));
             }
             for f in beside(&whole, &ids).into_iter().filter(|_| rule != Rule::NoFixed) {
                 let cell = pos_of(whole[&f].x).cell(level(&whole[&f])).unwrap();
                 let mut lack = Players::ALL;
                 let near: Vec<&Bunch> = was.iter().filter(|w| w.2.contains(&f)).map(|w| &w.1).collect();
                 for b in near.iter().map(|b| Some(*b)).chain([None]) {
-                    lack = lack & told([&by; 2], [From::Fixed { cell, by: b }], &now);
+                    lack = lack & told([&by; 2], [From::Fixed { cell, by: b }], &now, false);
                 }
                 told_now.push((f, lack));
             }
@@ -387,6 +387,55 @@ fn toy(seed: u64, rule: Rule) -> (u32, u32) {
         }
     }
     (wrong, tells)
+}
+
+/// Everybody holds the whole domain, so where nobody is, everybody is told, however far away they are: once as a ball comes there, once as it stands, and
+/// again as something takes it along there and as that is over. Nobody but whoever is near is told in between. Whoever comes near while it runs is told, for they have it as
+/// it was. Red if only those who have the place beside their range are told, and if what runs there counts as had.
+#[test]
+fn everybody_is_told_what_comes_where_nobody_is() {
+    use crate::presence::{Centres, Reach};
+    let keys = [1u8, 2, 3].map(|k| MemberKey([k; 32]));
+    let mut now = Presences::default();
+    now.set_reach(Reach::Cells(1), [], Frame(0));
+    let mut roll = Roll::default();
+    let signs = |now: &mut Presences, who: usize, x: f64, f: u64| {
+        let centres = Centres::of(at(x, 1.0, 1.0), SMALL).expect("a level there is");
+        now.sign(keys[who], centres, true, Frame(f), 60).expect("in reach");
+    };
+    // The first one's cells end at 64 m. The other two are far away, by themselves.
+    [16.0, 1_000.0, 5_000.0].into_iter().enumerate().for_each(|(who, x)| signs(&mut now, who, x, 5));
+    assert!(roll.take_in(&now));
+    let by = Signed { now: &now, roll: &roll, since: None };
+    let ball = |x: f64| thing(SMALL, [x, 1.0, 1.0], 13.0);
+    let (inside, out, on) = (ball(63.0), ball(65.0), ball(65.5));
+    let (none, far) = (Players::NONE, ps(&[1, 2]));
+    assert_eq!((inside.needed(&by), out.needed(&by), out.near(&by)), (ps(&[0]), ps(&[0, 1, 2]), ps(&[0])));
+    // It rolls out, and it stands at once, or it goes on together with what is still inside.
+    assert_eq!(told([&by; 2], [From::Ran(&inside, none)], &out, false), far);
+    assert_eq!(told([&by; 2], [From::Ran(&inside, none)], &out, true), far);
+    assert_eq!(told([&by; 2], [From::Ran(&out, none)], &on, true), none, "they know that it runs");
+    assert_eq!(told([&by; 2], [From::Ran(&on, none)], &on, false), far, "it stands");
+    assert_eq!(told([&by; 2], [From::Kept(&on, none)], &on, false), none);
+    // Something hits it.
+    assert_eq!(told([&by; 2], [From::Kept(&on, none), From::Ran(&inside, none)], &on, true), far);
+    // The third one jumps there while it runs, and while it stands.
+    let mut then = now.clone();
+    signs(&mut then, 2, 130.0, 200);
+    let by = Signed { now: &then, roll: &roll, since: None };
+    let near = ball(90.0);
+    assert!(near.near(&by).has(2) && !near.near(&by).has(1));
+    let long = Signed { since: Some(Frame(100)), ..by };
+    let hears = |was| told([&by, &long], [was], &near, true);
+    assert!(hears(From::Ran(&near, none)).has(2), "what ran there without them");
+    // Since when somebody has been anywhere counts, not since when they have been there.
+    assert_eq!(
+        (
+            then.range(&keys[2]).map(crate::presence::Range::told_since),
+            by.in_gap(&at(300.0, 1.0, 1.0).cell(SMALL).unwrap())
+        ),
+        (Some(Frame(5)), ps(&[0, 1, 2]))
+    );
 }
 
 /// By what players signed: who is in range of a cell, on every level, and since when; whose state goes over the line; and each
@@ -434,9 +483,9 @@ fn the_signed_presences_answer_by_a_roll_that_keeps_its_places() {
     assert!(old.in_cells(&all).has(p[0]), "one of these they had before");
     // A ball in that further cell: whoever has it long enough isn't told, the one it is new to is.
     let ball = thing(SMALL, [104.0, 1.0, 1.0], 1.0);
-    assert!(told([&new, &old], [From::Bunch(&ball)], &ball).has(p[0]));
-    assert!(!told([&new, &new], [From::Bunch(&ball)], &ball).has(p[0]));
-    assert!(!told([&new, &old], [From::Kept(&ball, ps(&[p[0]]))], &ball).has(p[0]), "only once");
+    assert!(told([&new, &old], [From::Bunch(&ball)], &ball, false).has(p[0]));
+    assert!(!told([&new, &new], [From::Bunch(&ball)], &ball, false).has(p[0]));
+    assert!(!told([&new, &old], [From::Kept(&ball, ps(&[p[0]]))], &ball, false).has(p[0]), "only once");
     // Whoever is linked to a cell elsewhere has it too, that one alone, and from then on.
     let mut linked = now.clone();
     linked.link(keys[2], &[cell], Frame(30), 60).expect("in reach");

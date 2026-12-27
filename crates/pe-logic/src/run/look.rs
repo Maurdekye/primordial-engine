@@ -7,11 +7,13 @@
 //! - **How it follows the world:** by comparing the rows it was made from with those of the store that asks
 //!   ([`pe_sim::KeptRows`]). So it is right for any state: after a rollback, a restore, or a background swap, whichever
 //!   of the two runners goes on. A machine with nothing to compare with looks at every object, once.
+//! - **Where time stands still it looks at nothing** ([`Look::leave_what_stands`]): what may be due there waits, and costs nothing until somebody comes.
 //! - **A few objects are compared in every look,** going round ([`Look::compare`]), in released games too: a self-check
 //!   that steps the world again looks through the same memory, so it could leave out the same object. At the first one
 //!   left out, the memory is given up for good.
 
 use pe_sim::{KeptRows, Node};
+use pe_world::still::Standing;
 
 use super::*;
 
@@ -36,6 +38,14 @@ pub(super) struct Look {
     readers: BTreeMap<ObjectId, BTreeSet<ObjectId>>,
     /// The bound objects it may be due on. On the others it is at rest.
     pub(super) unsure: BTreeSet<ObjectId>,
+    /// Those it may be due on, but for which time stood still when they were last asked about, and by what that was said ([`Look::leave_what_stands`]). It isn't looked whether it is.
+    stood: BTreeSet<ObjectId>,
+    stood_by: Option<Arc<Standing>>,
+    /// Those of them for which that has to be looked at still, for a system that waits for a change: one that it never saw gets its first mark all the same, or what changes
+    /// there until somebody comes would be lost. They stay until that mark is there: a system isn't always run after its look, since the budget may be used up.
+    pub(super) new: BTreeSet<ObjectId>,
+    /// What was signed as not found at the last look.
+    sought: pe_world::stage_part::SoughtThen,
     /// The last object compared, of the world's and of its own.
     compared: Option<ObjectId>,
     recalled: Option<ObjectId>,
@@ -49,6 +59,7 @@ pub(super) struct Look {
 impl Look {
     /// Brings it to `store`'s state, in which `out` are out of play, for system `plan` of a script whose marks are in `marks`,
     /// and in `stops` those of where it is stopped (3.6). Returns how many objects it went over.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn follow(
         &mut self,
         plan: &Plan,
@@ -57,6 +68,7 @@ impl Look {
         store: &SimStore,
         out: &Arc<Out>,
         per_player: Option<&Arc<dyn PerPlayer>>,
+        part: Option<&part::Partly>,
     ) -> u64 {
         let mut tables: BTreeSet<ComponentId> = plan.here.join.iter().copied().chain([marks]).chain(stops).collect();
         // What an object has listed as off.
@@ -103,6 +115,10 @@ impl Look {
                 }
             }
         }
+        let sought = part.map(|p| p.sought()).unwrap_or_default();
+        let told = sought.since(&self.sought).into_iter().filter(|o| self.objects.binary_search(o).is_ok());
+        self.unsure.extend(told);
+        self.sought = sought;
         let tables: Vec<ComponentId> = tables.into_iter().collect();
         let rows = store.keep_columns(&tables);
         self.seen = Some(Seen { rows, out: Arc::clone(out), published: per_player.cloned() });
@@ -111,6 +127,51 @@ impl Look {
             self.spoiled = true;
         }
         steps
+    }
+
+    /// Takes those for which time stands still, as `stands` says, out of the ones to look at, and those back in for which it runs again. They stay due for as long as that takes. After loading that is
+    /// every object that lies where nobody is, and at rest none of them costs anything: only those are asked about again that may run by now ([`Standing::since`]), and all of them only as somebody comes
+    /// or goes. Returns how many it asked about.
+    pub(super) fn leave_what_stands(&mut self, stands: Option<&Arc<Standing>>, store: &SimStore) -> u64 {
+        let was = self.stood_by.take();
+        let Some(now) = stands else {
+            self.new.clear();
+            self.unsure.append(&mut self.stood);
+            return 0;
+        };
+        if !self.stood.is_empty() {
+            match was.and_then(|was| now.since(&was)) {
+                None => self.unsure.append(&mut self.stood),
+                Some(all) => {
+                    let mut all: Vec<ObjectId> = all.to_vec();
+                    while let Some(x) = all.pop() {
+                        self.unsure.extend(self.stood.take(&x));
+                        all.extend(store.children(x));
+                    }
+                }
+            }
+        }
+        let asked = self.unsure.len() as u64;
+        for &x in &self.unsure {
+            if now.stands(x) {
+                self.stood.insert(x);
+                self.new.insert(x);
+            } else {
+                // One of these that somebody changed meanwhile.
+                self.stood.remove(&x);
+                self.new.remove(&x);
+            }
+        }
+        let stood = &self.stood;
+        self.unsure.retain(|x| !stood.contains(x));
+        debug_assert!(stood.iter().all(|x| now.stands(*x)), "time runs again for one that is still left out");
+        self.stood_by = Some(Arc::clone(now));
+        asked - self.unsure.len() as u64
+    }
+
+    /// Whether it may be due on `x`, as far as it knows.
+    fn is_unsure(&self, x: &ObjectId) -> bool {
+        self.unsure.contains(x) || self.stood.contains(x)
     }
 
     /// Compares the next few objects of the world, going round: that it has those bound, and that `rests` holds for one it
@@ -143,7 +204,7 @@ impl Look {
             n += 1;
             self.compared = Some(x);
             let (bound, known) = (bound(x), self.objects.binary_search(&x).is_ok());
-            if bound != known || bound && !self.unsure.contains(&x) && !rests(x) {
+            if bound != known || bound && !self.is_unsure(&x) && !rests(x) {
                 self.given_up = true;
                 return (n, true);
             }
@@ -178,6 +239,8 @@ impl Look {
                 self.readers.remove(&t);
             }
         }
+        self.stood.remove(&x);
+        self.new.remove(&x);
         let bound = plan.here.has(store, x) && !out.contains_key(&x);
         match (self.objects.binary_search(&x), bound) {
             (Err(at), true) => self.objects.insert(at, x),
@@ -226,7 +289,7 @@ impl Look {
             return;
         }
         assert_eq!(self.objects, here.objects(store, out, &mut 0), "a system's look has other objects than the world");
-        for &o in self.objects.iter().filter(|o| !self.unsure.contains(o)) {
+        for &o in self.objects.iter().filter(|o| !self.is_unsure(o)) {
             assert!(rests(o), "a system's look left out {o:?}, on which it is due");
         }
     }

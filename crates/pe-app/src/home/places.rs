@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,7 +24,7 @@ use pe_world::savelog::{FromFar, Note, Past, Told, Until};
 
 use super::Job;
 use super::growing::{FarWrote, Running};
-use crate::walking::{Elsewhere, Lost, Step};
+use crate::walking::{Elsewhere, Lost, Step, Stood};
 
 /// Whether a cell is one of those that come with a cube asked for with all in it.
 pub type Holds = Arc<dyn Fn(&CellKey) -> bool + Send + Sync>;
@@ -35,7 +36,7 @@ pub struct Ask {
     /// Cubes, each alone or with every smaller cell in it that `holds` says yes to.
     pub cells: Vec<(CellKey, bool)>,
     pub holds: Holds,
-    /// Which of the cells that come with them stay out: somebody else has them, or nobody is there yet.
+    /// Which of the cells that come with them stay out: somebody else has them, or they are asked for otherwise.
     pub leave: Holds,
     /// The world as it runs: who is in it, its settings and its scripts.
     pub now: Arc<WorldSnapshot>,
@@ -57,8 +58,37 @@ pub struct Stored {
 
 pub struct Answer {
     pub id: u64,
-    /// Why it can't be had, for the console.
-    pub place: Result<Stored, String>,
+    pub place: Result<Stored, Unread>,
+}
+
+/// Why a place couldn't be read, for the console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unread {
+    pub why: String,
+    /// Reading it again won't help: something in the file is wrong. Otherwise another program may only have it open just now.
+    pub for_good: bool,
+    /// The file has no table of contents before the session's first save.
+    pub not_yet: bool,
+}
+
+impl Unread {
+    pub(super) fn now(why: impl ToString) -> Unread {
+        Unread { why: why.to_string(), for_good: false, not_yet: false }
+    }
+
+    pub(super) fn for_good(why: impl ToString) -> Unread {
+        Unread { for_good: true, ..Unread::now(why) }
+    }
+
+    pub(super) fn not_yet(why: impl ToString) -> Unread {
+        Unread { not_yet: true, ..Unread::now(why) }
+    }
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// Something for the far places that the file stores ([`crate::storing`]). Each is answered, in the order asked.
@@ -67,8 +97,8 @@ pub enum FarAsk {
     Differ { of: MemberKey, cells: Vec<CellIs> },
     /// Which cells the file has in the range of somebody, who has told of all theirs.
     Held { of: MemberKey, range: Box<Range> },
-    /// Cells to be written, once they are checked.
-    Write { id: u64, told: Vec<Told>, given: ForTheDisk },
+    /// Cells to be written, once they are checked. `asked`: the domain's step at which others had them newer than this machine.
+    Write { id: u64, told: Vec<Told>, given: ForTheDisk, asked: u64 },
 }
 
 pub enum FarAnswer {
@@ -104,28 +134,49 @@ impl AsTold {
     fn has(&self, cell: &CellKey, who: &MemberKey, f: Frame) -> bool {
         !self.not.contains(cell) && self.to.get(who).is_some_and(|to| f <= *to)
     }
+
+    /// The last frame at which somebody else had this cell and which the file has it from. `None` if it doesn't have what they did last, or
+    /// nobody has told of it.
+    fn as_of(&self, cell: &CellKey, trail: &Trail) -> Option<Frame> {
+        if self.not.contains(cell) {
+            return None;
+        }
+        self.to.iter().filter_map(|(m, to)| trail.last_by(m, cell, to.next())).max()
+    }
 }
 
 enum Work {
     Place(Ask),
     Far(FarAsk),
+    /// All of the home's files are to be kept as they are now.
+    PutAside,
 }
 
 /// What the saver knows for the other side.
 #[derive(Default)]
 pub(super) struct Shared {
-    /// The newest state of which all is in the file.
-    saved: Mutex<Option<Arc<WorldSnapshot>>>,
+    /// The newest state of which all is in the file, but for the cells that were left out.
+    saved: Mutex<Option<(Arc<WorldSnapshot>, BTreeSet<CellKey>)>>,
+    /// Places can be read from the file by themselves ([`Running::gives_places`]).
+    gives: std::sync::atomic::AtomicBool,
     /// Said since the last save.
     notes: Mutex<Vec<Note>>,
     /// The returns that the running world contains.
     past: Mutex<Past>,
+    /// How often something from others was written, and the copy of the home's files that was made last, with that number then.
+    from_others: std::sync::atomic::AtomicU64,
+    aside: Mutex<Option<(u64, PathBuf)>>,
 }
 
 impl Shared {
-    /// All of `snap` is in the file.
-    pub(super) fn is_saved(&self, snap: &Arc<WorldSnapshot>) {
-        *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = Some(snap.clone());
+    /// All of `snap` is in the file, but for these cells.
+    pub(super) fn is_saved(&self, snap: &Arc<WorldSnapshot>, but: &BTreeSet<CellKey>) {
+        *self.saved.lock().unwrap_or_else(PoisonError::into_inner) = Some((snap.clone(), but.clone()));
+    }
+
+    /// After whatever was written.
+    pub(super) fn gives(&self, r: &Running) {
+        self.gives.store(r.gives_places(), std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Those of them that a state of this step contains.
@@ -152,25 +203,28 @@ pub struct FileSide {
     asks: Sender<Work>,
     answers: Receiver<Answer>,
     far: Receiver<FarAnswer>,
+    aside: Receiver<Result<PathBuf, String>>,
     known: Arc<Mutex<AsTold>>,
 }
 
 impl FileSide {
     pub(super) fn start(job: Arc<Job>) -> io::Result<FileSide> {
         let ((asks, asked), (says, answers), (says_far, far)) = (channel::<Work>(), channel(), channel());
+        let (says_aside, aside) = channel();
         let j = job.clone();
         std::thread::Builder::new().name("pe-home-read".into()).spawn(move || {
             for work in asked {
                 let heard = match work {
                     Work::Place(ask) => says.send(Answer { id: ask.id, place: j.place(ask) }).is_ok(),
                     Work::Far(ask) => says_far.send(j.far(ask)).is_ok(),
+                    Work::PutAside => says_aside.send(j.put_aside()).is_ok(),
                 };
                 if !heard {
                     break;
                 }
             }
         })?;
-        Ok(FileSide { job, asks, answers, far, known: Default::default() })
+        Ok(FileSide { job, asks, answers, far, aside, known: Default::default() })
     }
 
     /// Asks for a place. The answer comes with [`FileSide::answers`], in the order asked.
@@ -181,6 +235,16 @@ impl FileSide {
 
     pub fn ask_far(&self, ask: FarAsk) {
         let _ = self.asks.send(Work::Far(ask));
+    }
+
+    /// Asks for a copy of all that the home has now, as its files are. Where it is, or why there is none, comes with
+    /// [`FileSide::aside`].
+    fn put_aside(&self) {
+        let _ = self.asks.send(Work::PutAside);
+    }
+
+    fn aside(&self) -> Option<Result<PathBuf, String>> {
+        self.aside.try_iter().last()
     }
 
     /// What the file has of others' places ([`AsTold`]).
@@ -202,9 +266,14 @@ impl FileSide {
         self.answers.try_iter().collect()
     }
 
-    /// The newest state of which all is in the file. `None`: nothing was saved yet.
-    pub fn saved(&self) -> Option<Arc<WorldSnapshot>> {
+    /// The newest state of which all is in the file, but for these cells, which others had newer. `None`: nothing was saved yet.
+    pub fn saved(&self) -> Option<(Arc<WorldSnapshot>, BTreeSet<CellKey>)> {
         self.job.file.saved.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Whether a place that is in the file can be read from it just now.
+    pub fn gives_places(&self) -> bool {
+        self.job.file.gives.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Says from when or until when time runs in some cells, for the next save.
@@ -219,7 +288,10 @@ impl Job {
         let with = |f: &mut dyn FnMut(&mut Running) -> Result<(), String>| -> Result<(), String> {
             let mut running = self.running().map_err(|e| e.to_string())?;
             self.hold.free().ok_or("another world is shown")?;
-            f(running.as_mut().ok_or("the home isn't open")?)
+            let r = running.as_mut().ok_or("the home isn't open")?;
+            let done = f(r);
+            self.file.gives(r);
+            done
         };
         match ask {
             FarAsk::Differ { of, cells } => {
@@ -239,13 +311,20 @@ impl Job {
                 });
                 FarAnswer::Held { of, cells: done.ok().map(|()| held) }
             }
-            FarAsk::Write { id, told, given } => {
+            FarAsk::Write { id, told, given, asked } => {
                 let write = || {
                     // Before the file is held: it takes the longest.
                     let given = given()?.downcast::<FromFar>().map_err(|_| "it isn't for the file")?;
                     let mut wrote = FarWrote::default();
                     with(&mut |r| {
-                        wrote = r.far(&self.store, &given, &told)?;
+                        // How old what this machine had is was said before, and not saved yet.
+                        r.note(&self.file.take_notes());
+                        let far = r.far(&self.store, &given, &told, asked);
+                        // One that failed may have written a part of it.
+                        if far.as_ref().map_or(true, |w| w.bytes > 0) {
+                            self.file.from_others.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        wrote = far?;
                         Ok(())
                     })?;
                     Ok(wrote)
@@ -255,17 +334,42 @@ impl Job {
         }
     }
 
-    fn place(&self, ask: Ask) -> Result<Stored, String> {
+    /// Nothing is written meanwhile. It costs a copy of the last file, and a name for each of the others, which never change. One copy does for
+    /// all that can't be read, until others' states are written again: only those are newer than what this machine has.
+    fn put_aside(&self) -> Result<PathBuf, String> {
+        let _running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let written = self.file.from_others.load(std::sync::atomic::Ordering::SeqCst);
+        let mut last = self.file.aside.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, at)) = last.as_ref().filter(|(then, at)| *then == written && at.is_dir()) {
+            return Ok(at.clone());
+        }
+        let at = self.store.keep_all().map_err(|e| e.to_string())?;
+        *last = Some((written, at.clone()));
+        Ok(at)
+    }
+
+    fn place(&self, ask: Ask) -> Result<Stored, Unread> {
         let Ask { cells, holds, leave, now, build, .. } = ask;
+        #[cfg(test)]
+        if self.refuses.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Unread::for_good("a test wants it so"));
+        }
         let mut saved = {
-            let mut running = self.running().map_err(|e| e.to_string())?;
-            let r = running.as_mut().ok_or("the home isn't open")?;
+            let mut running = self.running().map_err(Unread::now)?;
+            let r = running.as_mut().ok_or_else(|| Unread::now("the home isn't open"))?;
             r.place(&now, &cells, &*holds)?
         };
-        saved.cells.retain(|(c, _)| !leave(c));
+        // What is here already stays, right or not: one that others had newer is asked for alone, and takes the place of it.
+        let here = |c: &CellKey| !now.is_whole() && now.cell_since(c).is_some();
+        saved.cells.retain(|(c, _)| !leave(c) && (cells.contains(&(*c, false)) || !here(c)));
+        saved.replaces = saved.cells.iter().any(|(c, _)| here(c));
+        if saved.replaces {
+            // Each smaller cell there has an age of its own.
+            saved.cells.iter_mut().for_each(|(_, known)| known.within = false);
+        }
         let (cells, stopped) = (saved.cells.clone(), saved.world.steps());
         let hashes = saved.hashes();
-        let (place, awake) = build(Box::new(saved))?;
+        let (place, awake) = build(Box::new(saved)).map_err(Unread::for_good)?;
         Ok(Stored { cells, stopped, hashes, awake, place })
     }
 }
@@ -278,11 +382,37 @@ pub type Lose = Arc<dyn Fn(&CellKey, u64) -> bool + Send + Sync>;
 pub struct Which {
     pub holds: Holds,
     pub leave: Holds,
+    /// Whether somebody else was in a cell after this step of the domain, so that the file's copy isn't the last state of it.
     pub lost: Lose,
+    /// Nobody is there: it is put in as it stands, and not woken.
+    pub stands: bool,
+    /// For whom, and what of a cube they want: if it has to be read again, who was where is looked up anew.
+    pub whose: Option<(MemberKey, Arc<Zone>)>,
 }
 
-/// How long a cell that couldn't be read is left alone.
+/// The moment of [`Fetches::step`].
+pub struct Moment<'a> {
+    /// The replica's next to step.
+    pub frame: Frame,
+    pub now: HostTime,
+    /// A frame before which nobody can come anywhere any more: as of that one what stands goes in, so whoever comes wakes it.
+    pub as_of: Option<Frame>,
+    /// Whether somebody is present in a cell.
+    pub there: &'a dyn Fn(&CellKey) -> bool,
+}
+
+/// How long after each try a cell that couldn't be read is tried again: mostly another program had the file open for a moment. Until the last
+/// one has failed it counts as on its way.
+const READ_AGAIN: [Duration; 4] =
+    [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(4)];
+/// How soon again before the session's first save, which doesn't count as a try.
+const NOT_YET: Duration = Duration::from_secs(1);
+/// How long it is left alone after that.
 const LEFT_ALONE: Duration = Duration::from_secs(60);
+/// How long until it is tried again to put the home's files aside.
+const ASIDE_AGAIN: Duration = Duration::from_secs(60);
+/// How long a place that can't be put in standing is left until somebody comes to it.
+const NOT_STANDING: Duration = Duration::from_secs(30);
 /// How often a place is woken anew, since it came too late.
 const TRIES: u32 = 5;
 
@@ -291,12 +421,24 @@ pub struct Fetches {
     file: FileSide,
     under_way: BTreeMap<u64, UnderWay>,
     asked: u64,
+    /// Cells that couldn't be read, how often, and when they are asked for again.
+    again: Vec<(HostTime, (CellKey, bool), Which)>,
+    /// By the cell, and whether it was to stand there.
+    tries: BTreeMap<(CellKey, bool), usize>,
     /// Cells that couldn't be had, and until when they aren't asked for again.
     left_alone: BTreeMap<CellKey, HostTime>,
+    /// Those of them since [`Fetches::take_given_up`].
+    given_up: Vec<CellKey>,
     counts: FetchCounts,
     said: Vec<String>,
     /// Cells that came without their real state.
     starts: Vec<Start>,
+    /// Those of them where nobody is.
+    stood: Vec<Stood>,
+    /// Cells that can't be put in standing, and until when that isn't tried again.
+    not_standing: BTreeMap<CellKey, HostTime>,
+    /// All that came, each with all in it if so said.
+    came: Vec<(CellKey, bool)>,
     /// What isn't ready is waited for: on scripted time (tests).
     waits: bool,
 }
@@ -313,8 +455,7 @@ pub struct FetchCounts {
 
 struct UnderWay {
     cells: Vec<(CellKey, bool)>,
-    /// Whether somebody else was in a cell after this step of the domain, so that the file's copy isn't the last state of it.
-    lost: Lose,
+    which: Which,
     tries: u32,
     /// What came from the file, and the frame at which time goes on there. It counts as missed up to then.
     stored: Option<(Stored, Frame)>,
@@ -328,10 +469,16 @@ impl Fetches {
             file,
             under_way: BTreeMap::new(),
             asked: 0,
+            again: Vec::new(),
+            tries: BTreeMap::new(),
             left_alone: BTreeMap::new(),
+            given_up: Vec::new(),
             counts: FetchCounts::default(),
             said: Vec::new(),
             starts: Vec::new(),
+            stood: Vec::new(),
+            not_standing: BTreeMap::new(),
+            came: Vec::new(),
             waits: false,
         }
     }
@@ -356,6 +503,16 @@ impl Fetches {
         std::mem::take(&mut self.starts)
     }
 
+    /// The cells that came since the last call without their real state, for places where nobody is.
+    pub fn take_stood(&mut self) -> Vec<Stood> {
+        std::mem::take(&mut self.stood)
+    }
+
+    /// The cells that came since the last call, each with all in it if so said.
+    pub fn take_came(&mut self) -> Vec<(CellKey, bool)> {
+        std::mem::take(&mut self.came)
+    }
+
     pub fn file(&self) -> &FileSide {
         &self.file
     }
@@ -363,7 +520,24 @@ impl Fetches {
     /// Whether this cell is on its way, or a cube around it is with all that is wanted in it.
     pub fn is_coming(&self, cell: &CellKey) -> bool {
         let brings = |(c, within): &(CellKey, bool)| c == cell || *within && lies_in(cell, c);
-        self.under_way.values().any(|u| u.cells.iter().any(brings))
+        self.under_way.values().any(|u| u.cells.iter().any(brings)) || self.again.iter().any(|(_, c, _)| brings(c))
+    }
+
+    /// The same of what stands in it, or of what runs.
+    fn is_coming_so(&self, cell: &CellKey, stands: bool) -> bool {
+        let brings = |(c, within): &(CellKey, bool)| c == cell || *within && lies_in(cell, c);
+        self.under_way.values().any(|u| u.which.stands == stands && u.cells.iter().any(brings))
+            || self.again.iter().any(|(_, c, which)| which.stands == stands && brings(c))
+    }
+
+    /// Those that couldn't be read and are to be asked for once more now.
+    pub fn due(&mut self, now: HostTime) -> Vec<((CellKey, bool), Which)> {
+        self.again.extract_if(.., |(at, ..)| *at <= now).map(|(_, cube, which)| (cube, which)).collect()
+    }
+
+    /// The cells since the last call that can't be read, however often it was tried.
+    pub fn take_given_up(&mut self) -> Vec<CellKey> {
+        std::mem::take(&mut self.given_up)
     }
 
     /// Fetches a cube, alone or with all in it that `holds` says yes to, but for those that `leave` names. Whether it comes: not
@@ -371,7 +545,7 @@ impl Fetches {
     pub fn want(
         &mut self,
         cube: (CellKey, bool),
-        Which { holds, leave, lost }: Which,
+        which: Which,
         world: &Arc<WorldSnapshot>,
         replica: &mut dyn Places,
         now: HostTime,
@@ -380,17 +554,23 @@ impl Fetches {
         if self.left_alone.contains_key(&cube.0) {
             return false;
         }
-        if !self.is_coming(&cube.0) {
+        self.not_standing.retain(|_, until| now < *until);
+        if which.stands && self.not_standing.contains_key(&cube.0) {
+            return false;
+        }
+        if !self.is_coming_so(&cube.0, which.stands) {
             self.asked += 1;
             let (id, cells) = (self.asked, vec![cube]);
+            let (holds, leave) = (which.holds.clone(), which.leave.clone());
             self.file.ask(Ask { id, cells: cells.clone(), holds, leave, now: world.clone(), build: replica.builds() });
-            self.under_way.insert(id, UnderWay { cells, lost, tries: 0, stored: None, waking: None });
+            self.under_way.insert(id, UnderWay { cells, which, tries: 0, stored: None, waking: None });
         }
         true
     }
 
-    /// Takes in what is ready. `frame` is the replica's next to step.
-    pub fn step(&mut self, replica: &mut dyn Places, frame: Frame, now: HostTime) {
+    /// Takes in what is ready.
+    pub fn step(&mut self, replica: &mut dyn Places, m: &Moment<'_>) {
+        let (frame, now) = (m.frame, m.now);
         // Not only when something is wanted: nobody asks for a cell as long as it is said not to be here.
         self.left_alone.retain(|_, until| now < *until);
         let mut answers = self.file.answers();
@@ -400,7 +580,12 @@ impl Fetches {
         }
         for a in answers {
             let stored = match a.place {
-                Ok(stored) => stored,
+                Ok(stored) => {
+                    if let Some(u) = self.under_way.get(&a.id) {
+                        u.cells.iter().for_each(|(c, _)| _ = self.tries.remove(&(*c, u.which.stands)));
+                    }
+                    stored
+                }
                 Err(why) => {
                     self.fail(a.id, &why, now);
                     continue;
@@ -418,15 +603,50 @@ impl Fetches {
             }
             // Nobody else has this place, so the frame is this machine's to choose.
             let wakes = Frame(frame.0 + 1);
-            replica.keep_state(wakes);
+            if !u.which.stands {
+                replica.keep_state(wakes);
+            }
             u.stored = Some((stored, wakes));
         }
         let ids: Vec<u64> = self.under_way.keys().copied().collect();
         for id in ids {
-            if let Err(why) = self.bring(id, replica, frame) {
-                self.fail(id, why, now);
+            if self.under_way.get(&id).is_some_and(|u| u.which.stands) {
+                self.stand(id, replica, m);
+            } else if let Err(why) = self.bring(id, replica, frame) {
+                self.fail(id, &Unread::now(why), now);
             }
         }
+    }
+
+    /// A place where nobody is goes in as it stands. If somebody has come there meanwhile, it is asked for again, to be woken.
+    fn stand(&mut self, id: u64, replica: &mut dyn Places, m: &Moment<'_>) {
+        let Some(u) = self.under_way.get_mut(&id) else { return };
+        let (Some((stored, _)), Some(at)) = (&u.stored, m.as_of) else { return };
+        if stored.cells.iter().any(|(c, _)| (m.there)(c)) {
+            self.under_way.remove(&id);
+            return;
+        }
+        let real = |c: &CellKey| !(u.which.lost)(c, stored.stopped);
+        match replica.stands(&stored.place, at, &real).map(|place| replica.put_in(place)) {
+            Some(Ok(things)) => {
+                self.counts.places += 1;
+                self.counts.things += things as u64;
+                self.came.extend(stored.cells.iter().map(|(c, k)| (*c, k.within)));
+                self.stood.extend(stored.cells.iter().filter(|(c, _)| !real(c)).map(|(c, _)| Stood {
+                    cell: *c,
+                    hash: stored.hashes.get(c).copied().unwrap_or(Hash::ZERO),
+                    step: stored.stopped,
+                }));
+            }
+            Some(Err(NotPutIn::When)) if u.tries < TRIES => {
+                u.tries += 1;
+                return;
+            }
+            Some(Err(NotPutIn::Whole)) => {}
+            // It waits until somebody comes.
+            _ => self.not_standing.extend(u.cells.iter().map(|(c, _)| (*c, m.now.plus(NOT_STANDING)))),
+        }
+        self.under_way.remove(&id);
     }
 
     fn bring(&mut self, id: u64, replica: &mut dyn Places, frame: Frame) -> Result<(), &'static str> {
@@ -437,11 +657,15 @@ impl Fetches {
             if *wakes >= frame {
                 return Ok(());
             }
+            let since = frame.0.saturating_sub(wakes.0);
+            if since < u64::from(crate::walking::LEANS) && replica.waits_for(&stored.place, *wakes) {
+                return Ok(());
+            }
             match replica.wake(&stored.place, *wakes) {
                 Some(run) => {
                     let (says, woken) = channel();
                     let spawned = std::thread::Builder::new().name("pe-home-wake".into()).spawn(move || {
-                        crate::world::lower_priority();
+                        crate::world::step_back();
                         let _ = says.send(run());
                     });
                     spawned.map_err(|_| "no thread for it")?;
@@ -468,10 +692,13 @@ impl Fetches {
                 // From now on time runs there.
                 let runs = |(c, k): &(CellKey, Known)| Note::new(*c, Until::Last, k.within);
                 self.file.note(stored.cells.iter().map(runs));
-                self.starts.extend(stored.cells.iter().filter(|(c, _)| (u.lost)(c, stored.stopped)).map(|(c, _)| {
-                    let hash = stored.hashes.get(c).copied().unwrap_or(Hash::ZERO);
-                    Start::Copy { cell: *c, copy: Copied { hash, step: stored.stopped } }
-                }));
+                self.came.extend(stored.cells.iter().map(|(c, k)| (*c, k.within)));
+                self.starts.extend(stored.cells.iter().filter(|(c, _)| (u.which.lost)(c, stored.stopped)).map(
+                    |(c, _)| {
+                        let hash = stored.hashes.get(c).copied().unwrap_or(Hash::ZERO);
+                        Start::Copy { cell: *c, copy: Copied { hash, step: stored.stopped } }
+                    },
+                ));
                 self.under_way.remove(&id);
                 Ok(())
             }
@@ -487,10 +714,34 @@ impl Fetches {
         }
     }
 
-    fn fail(&mut self, id: u64, why: &str, now: HostTime) {
+    fn fail(&mut self, id: u64, why: &Unread, now: HostTime) {
         let Some(u) = self.under_way.remove(&id) else { return };
+        let mut over = false;
+        for cube in &u.cells {
+            let key = (cube.0, u.which.stands);
+            let tries = self.tries.entry(key).or_default();
+            match READ_AGAIN.get(*tries).filter(|_| !why.for_good) {
+                _ if why.not_yet => self.again.push((now.plus(NOT_YET), *cube, u.which.clone())),
+                Some(after) => {
+                    *tries += 1;
+                    self.again.push((now.plus(*after), *cube, u.which.clone()));
+                }
+                None => {
+                    self.tries.remove(&key);
+                    self.given_up.push(cube.0);
+                    over = true;
+                }
+            }
+        }
+        if !over {
+            return;
+        }
         self.counts.failed += 1;
-        self.said.push(format!("home: {} cells couldn't be fetched from the file: {why}", u.cells.len()));
+        let first = u.cells.first().map(|(c, _)| c);
+        self.said.push(format!(
+            "home: {} cells couldn't be fetched from the file, the first {first:?}: {why}",
+            u.cells.len()
+        ));
         self.left_alone.extend(u.cells.iter().map(|(c, _)| (*c, now.plus(LEFT_ALONE))));
     }
 }
@@ -529,26 +780,73 @@ pub(super) fn first_zone(at: Pos, cells: u32) -> Option<Zone> {
     Some(Zone { centres, cells: u8::try_from(cells).ok()?.saturating_add(crate::walking::WANTED) })
 }
 
-/// Whether the home's file gets a table of contents and gives places from it: only where `PE_HOME_TABLES=1` says so, for a trial.
+/// Whether the home's file gets a table of contents, and with it gives places and stores those of others: where members send each other only
+/// what concerns the other, or what friends do far from its owner would be in no file. `PE_HOME_TABLES` says otherwise, for a trial.
 pub fn is_on() -> bool {
-    std::env::var("PE_HOME_TABLES").is_ok_and(|v| v.trim() == "1")
+    match std::env::var("PE_HOME_TABLES").as_deref().map(str::trim) {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => crate::genesis::parts_only(),
+    }
+}
+
+/// Whether a place may go from memory once it is stored. Never where everybody holds the whole domain
+/// ([`pe_world::here::SOME_LACK_PARTS`] off): what went would be missing in the next save, so `PE_LET_GO=1` changes nothing there,
+/// and the log says so.
+pub fn lets_go() -> bool {
+    let asked = std::env::var("PE_LET_GO").is_ok_and(|v| v.trim() == "1");
+    if asked && !pe_world::here::SOME_LACK_PARTS {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            crate::err!("PE_LET_GO=1 is ignored: every player holds the whole domain, and no place goes from memory")
+        });
+        return false;
+    }
+    asked
 }
 
 /// Where the saver leaves its end of the file once it runs: the simulation starts before it.
-pub type Slot = Arc<Mutex<Option<FileSide>>>;
+pub type Slot = Arc<Mutex<Soon>>;
+
+#[derive(Default)]
+pub enum Soon {
+    #[default]
+    Waits,
+    Open(FileSide),
+    /// There will be none: the saver didn't start.
+    Never,
+}
 
 /// The file for a player who walks ([`crate::walking::Elsewhere`]).
 #[derive(Default)]
 pub struct FromFile {
     slot: Slot,
     fetches: Option<Fetches>,
+    /// There will be no file ([`Soon::Never`]): it has no place, and nothing is on its way from it.
+    none: bool,
+    /// Every place is in memory, as new as in the file or newer, but for these ([`Elsewhere::all_is_here`]): no other is read.
+    all_but: Option<Arc<[CellKey]>>,
     /// Asked for since the last tick.
     wanted: Vec<((CellKey, bool), Which)>,
     /// Cells that are here for others, and until when.
     for_them: BTreeMap<CellKey, HostTime>,
-    /// The newest saved state, and where it isn't as it is now.
-    saved: Option<(Arc<WorldSnapshot>, Unsaved)>,
+    /// The newest saved state, the cells that were left out of it, and where it isn't as it is now.
+    saved: Option<(Arc<WorldSnapshot>, BTreeSet<CellKey>, Unsaved)>,
+    /// Cells that can't be read: nothing is saved over them until the home's files were put aside.
+    unread: BTreeSet<CellKey>,
+    /// Since those were asked for: the cells that they are to have.
+    asked_aside: Option<BTreeSet<CellKey>>,
+    aside_again: Option<HostTime>,
+    told: Vec<&'static str>,
+    /// What was told, once a session each.
+    were_told: BTreeSet<&'static str>,
 }
+
+/// What the player is told once a place can't be read ([`FromFile::keep_unread`]).
+pub const KEPT_UNREAD: &str =
+    "A newer state of a place in your domain couldn't be read. It was kept in your domain's folder.";
+pub const NOT_KEPT: &str =
+    "A newer state of a place in your domain couldn't be read, nor copied. That place isn't saved for now.";
 
 impl FromFile {
     #[cfg(test)]
@@ -565,15 +863,37 @@ impl FromFile {
         self.fetches.as_ref().map(Fetches::counts).unwrap_or_default()
     }
 
+    /// Where somebody is, it is woken; where nobody is, but this player's range ends beside it, it stands. A cube may have both in it.
     fn fetch(&mut self, l: &Lost<'_>, who: MemberKey) {
+        let nobody = l.step.all.in_cell(&l.cell).next().is_none();
+        if !l.alone || !nobody {
+            self.fetch_so(l, who, false);
+        }
+        if l.alone && nobody || !l.alone && who == l.step.me && l.step.all.range(&who).is_some() {
+            self.fetch_so(l, who, true);
+        }
+    }
+
+    fn fetch_so(&mut self, l: &Lost<'_>, who: MemberKey, stands: bool) {
+        if self.none || !self.is_needed(&l.cell) {
+            return;
+        }
         let (zone, all, trail, present) = (l.zone.clone(), l.step.all.clone(), l.trail.clone(), l.present);
         // Asked for alone, everybody has said that they don't have it.
         let sure = l.alone.then_some(l.cell);
         let (me, steps_before) = (l.step.me, l.steps_before);
         let linked: Vec<MemberKey> = l.step.linked.iter().copied().filter(|m| !l.over.contains(m)).collect();
+        let all_but = self.all_but.clone();
         let leave = move |c: &CellKey| {
-            if all.in_cell(c).next().is_none() {
-                // Time stands still there: it comes once somebody is.
+            // Of a cube only what isn't in memory.
+            if !is_needed(all_but.as_deref(), c) {
+                return true;
+            }
+            if all.in_cell(c).next().is_none() != stands {
+                return true;
+            }
+            // Where nobody is this player has only what lies beside their range. Another one asks for just what they want.
+            if stands && who == me && all.range(&me).is_none_or(|r| r.ring_since(c).is_none()) {
                 return true;
             }
             let last = || trail.last_holding(c, Frame(present.0 + 1));
@@ -594,12 +914,88 @@ impl FromFile {
             let after = |(m, f): &(MemberKey, Frame)| *m != me && f.0 + steps_before > stopped && !has(m, *f);
             trail.last_holding(c, Frame(present.0 + 1)).iter().any(after)
         };
-        let which = Which { holds: Arc::new(holds), leave: Arc::new(leave), lost: Arc::new(lost) };
+        let whose = Some((who, Arc::new(l.zone.clone())));
+        let which = Which { holds: Arc::new(holds), leave: Arc::new(leave), lost: Arc::new(lost), stands, whose };
         self.wanted.push(((l.cell, !l.alone), which));
     }
 }
 
+/// Whether a cube may have to be read from the file, if all but these places are in memory ([`Elsewhere::all_is_here`]).
+fn is_needed(all_but: Option<&[CellKey]>, cube: &CellKey) -> bool {
+    all_but.is_none_or(|coming| coming.iter().any(|c| lies_in(c, cube)))
+}
+
+impl FromFile {
+    fn is_needed(&self, cube: &CellKey) -> bool {
+        is_needed(self.all_but.as_deref(), cube)
+    }
+
+    /// What can't be read is still in the file. Before anything is saved over it, all of it is put aside; if that fails, it is tried again.
+    fn keep_unread(&mut self, now: HostTime) {
+        let Some(f) = &mut self.fetches else { return };
+        self.unread.extend(f.take_given_up());
+        let mut tell = None;
+        if let Some(aside) = f.file().aside() {
+            let had = self.asked_aside.take().unwrap_or_default();
+            tell = Some(match aside {
+                Ok(at) => {
+                    f.said.push(format!(
+                        "home: {} cells can't be read; the home was kept as {}",
+                        had.len(),
+                        at.display()
+                    ));
+                    self.unread.retain(|c| !had.contains(c));
+                    KEPT_UNREAD
+                }
+                Err(why) => {
+                    f.said.push(format!("home: {} cells can't be read, and it can't be put aside: {why}", had.len()));
+                    self.aside_again = Some(now.plus(ASIDE_AGAIN));
+                    NOT_KEPT
+                }
+            });
+        }
+        if !self.unread.is_empty() && self.asked_aside.is_none() && self.aside_again.is_none_or(|t| now >= t) {
+            f.file().put_aside();
+            (self.asked_aside, self.aside_again) = (Some(self.unread.clone()), None);
+        }
+        self.told.extend(tell.filter(|line| self.were_told.insert(line)));
+    }
+
+    /// Whether the file is open by now, or never will be.
+    fn look_for_the_file(&mut self) {
+        if self.fetches.is_some() || self.none {
+            return;
+        }
+        match std::mem::take(&mut *self.slot.lock().unwrap_or_else(PoisonError::into_inner)) {
+            Soon::Waits => {}
+            Soon::Open(file) => self.fetches = Some(Fetches::new(file)),
+            Soon::Never => {
+                self.none = true;
+                self.wanted.clear();
+                self.for_them.clear();
+            }
+        }
+    }
+}
+
 impl Elsewhere for FromFile {
+    fn all_is_here(&mut self, coming: Option<Arc<[CellKey]>>) {
+        self.all_but = coming;
+        let needed = |c: &CellKey| is_needed(self.all_but.as_deref(), c);
+        self.wanted.retain(|((c, _), _)| needed(c));
+        self.for_them.retain(|c, _| needed(c));
+    }
+
+    fn forget_wanted(&mut self) {
+        self.wanted.clear();
+        self.for_them.clear();
+        if let Some(f) = &mut self.fetches {
+            // What the file still says of them finds nothing to go to.
+            f.under_way.clear();
+            f.again.clear();
+        }
+    }
+
     fn wanted(&mut self, want: &Lost<'_>) {
         self.fetch(want, want.step.me);
     }
@@ -615,7 +1011,11 @@ impl Elsewhere for FromFile {
 
     fn may_have(&self, cell: &CellKey) -> bool {
         // Before the saver has opened it, it may have any: what is asked for by then is fetched once it is there.
-        self.fetches.as_ref().is_none_or(|f| !f.left_alone.contains_key(cell))
+        !self.none && self.is_needed(cell) && self.fetches.as_ref().is_none_or(|f| !f.left_alone.contains_key(cell))
+    }
+
+    fn has_refused(&self, cell: &CellKey) -> bool {
+        self.fetches.as_ref().is_some_and(|f| f.left_alone.contains_key(cell))
     }
 
     fn is_coming(&self, cell: &CellKey) -> bool {
@@ -623,55 +1023,96 @@ impl Elsewhere for FromFile {
             || self.fetches.as_ref().is_some_and(|f| f.is_coming(cell))
     }
 
-    fn step(&mut self, s: &Step<'_>, replica: &mut dyn Replica) {
-        if self.fetches.is_none() {
-            let file = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            self.fetches = file.map(Fetches::new);
+    fn as_of(&self, cell: &CellKey, trail: &Trail) -> Option<Frame> {
+        let file = self.fetches.as_ref().filter(|_| self.may_have(cell))?.file();
+        file.known().as_of(cell, trail)
+    }
+
+    fn unread(&self) -> BTreeSet<CellKey> {
+        self.unread.clone()
+    }
+
+    fn take_told(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.told)
+    }
+
+    fn came(&mut self) -> Vec<(CellKey, bool)> {
+        self.fetches.as_mut().map(Fetches::take_came).unwrap_or_default()
+    }
+
+    fn step(&mut self, s: &Step<'_>, trail: Option<(&Trail, &BTreeSet<MemberKey>)>, replica: &mut dyn Replica) {
+        self.look_for_the_file();
+        self.keep_unread(s.now);
+        let present = replica.frame();
+        for ((cell, within), which) in self.fetches.as_mut().map(|f| f.due(s.now)).unwrap_or_default() {
+            // Somebody may have been there since it was asked for first.
+            match (trail, which.whose.clone()) {
+                (Some((trail, over)), Some((who, zone))) => {
+                    let steps_before = s.steps_before;
+                    let l = Lost { cell, alone: !within, zone: &zone, trail, step: s, present, steps_before, over };
+                    self.fetch_so(&l, who, which.stands);
+                }
+                _ => self.wanted.push(((cell, within), which)),
+            }
         }
         let Some(f) = &mut self.fetches else { return };
         let wanted = std::mem::take(&mut self.wanted);
         let world = (!wanted.is_empty()).then(|| crate::api::snapshot_of(&*replica)).flatten();
-        let frame = replica.frame();
+        let (frame, as_of) = (replica.frame(), replica.walks().and_then(|w| w.asks_as_of()));
         let Some(places) = replica.places() else { return };
         if let Some(world) = world {
             for (cube, which) in wanted {
                 f.want(cube, which, &world, places, s.now);
             }
         }
-        f.step(places, frame, s.now);
+        let there = |c: &CellKey| s.all.in_cell(c).next().is_some();
+        f.step(places, &Moment { frame, now: s.now, as_of, there: &there });
         self.for_them.retain(|_, until| s.now < *until);
     }
 
     fn look(&mut self, replica: &dyn Replica) {
         let saved = self.fetches.as_ref().and_then(|f| f.file().saved());
-        self.saved = saved.zip(crate::api::snapshot_of(replica)).map(|(saved, now)| {
+        self.saved = saved.zip(crate::api::snapshot_of(replica)).map(|((saved, but), now)| {
             let unsaved = now.unsaved(&saved);
-            (saved, unsaved)
+            (saved, but, unsaved)
         });
     }
 
     /// What nobody has touched since the last save is in the file as it is. Where nobody has been since then either, only
-    /// physics and scripts have gone on, and that counts for nothing: time stands still there from the save on. But what went
-    /// from one cell to another has to be saved in its new place first, or it would be in both, or in none.
+    /// physics and scripts have gone on, and that counts for nothing: time stands still there from the save on. Before the domain had a
+    /// range everybody was everywhere, so nothing is known of that time, and what changed in it waits for a save. And what went
+    /// from one cell to another has to be saved in its new place first, or it would be in both, or in none. A cell that was left out of
+    /// the save stays: it is in no file as it is here, and the file's copy is older or newer than that save, not from it.
+    /// And nothing goes while the file's table couldn't be written: nothing could be read from it again (@chunks-reviewer).
     fn may_go(&self, cube: &CellKey, s: &Step<'_>, trail: &Trail) -> bool {
-        let Some((saved, unsaved)) = &self.saved else { return false };
+        if !self.disk().is_some_and(FileSide::gives_places) {
+            return false;
+        }
+        let Some((saved, but, unsaved)) = &self.saved else { return false };
         let any = |of: &BTreeSet<CellKey>| of.iter().any(|c| lies_in(c, cube));
-        if any(&unsaved.crossed) || self.for_them.keys().any(|c| lies_in(c, cube) || lies_in(cube, c)) {
+        if any(but)
+            || any(&self.unread)
+            || any(&unsaved.crossed)
+            || self.for_them.keys().any(|c| lies_in(c, cube) || lies_in(cube, c))
+        {
             return false;
         }
         if !any(&unsaved.changed) {
             return true;
         }
-        let last = || trail.last_holding(cube, Frame(u64::MAX));
-        s.all.in_cell(cube).next().is_none() && last().iter().all(|(_, f)| *f < saved.frame())
+        s.all.in_cell(cube).next().is_none() && trail.had_by_nobody_since(cube, saved.frame())
     }
 
     fn starts(&mut self) -> Vec<Start> {
         self.fetches.as_mut().map(Fetches::take_starts).unwrap_or_default()
     }
 
+    fn stood(&mut self) -> Vec<Stood> {
+        self.fetches.as_mut().map(Fetches::take_stood).unwrap_or_default()
+    }
+
     fn went(&mut self, cells: &[(CellKey, bool)]) {
-        if let (Some(f), Some((saved, _))) = (&self.fetches, &self.saved) {
+        if let (Some(f), Some((saved, ..))) = (&self.fetches, &self.saved) {
             let until = Until::Step(saved.steps());
             f.file().note(cells.iter().map(|&(cell, within)| Note::new(cell, until, within)));
         }
@@ -702,12 +1143,48 @@ mod tests {
         assert!(!known.has(&cell(1), &b, Frame(9)));
     }
 
+    /// (The long run, batch 400) Of the places that are in memory the file is asked for none: 6,084 were asked for in half an hour, none of them could be read by itself, and for that the home was
+    /// copied, the player was told that a place couldn't be read, and those places were left out of the next save. But one that is on its way is in the file alone if whoever has it goes
+    /// (@chunks-reviewer): it is still asked for, also as part of a larger cube. Red with the file asked for all of them, and with it asked for none: then such a place would begin empty.
+    #[test]
+    fn only_places_on_their_way_are_read_from_the_file_while_all_others_are_here() {
+        use pe_seams::presence::ORDINARY;
+        let mut file = FromFile::new(Slot::default());
+        let at = |level, x| CellKey { level, c: [x, 0, 0] };
+        let (here, comes, around) = (at(ORDINARY, 1), at(ORDINARY, 4), at(ORDINARY + 1, 2));
+        let which = || {
+            let never = |_: &CellKey| false;
+            let lost: Lose = Arc::new(|_, _| false);
+            Which { holds: Arc::new(never), leave: Arc::new(never), lost, stands: false, whose: None }
+        };
+        [here, comes].into_iter().for_each(|c| file.wanted.push(((c, false), which())));
+        assert!([here, comes].iter().all(|c| file.may_have(c) && file.is_coming(c)));
+        file.all_is_here(Some(Arc::from([comes])));
+        assert!(!file.may_have(&here) && !file.is_coming(&here));
+        assert!(file.may_have(&comes) && file.is_coming(&comes) && file.may_have(&around));
+        file.all_is_here(Some(Arc::from([])));
+        assert!([here, comes, around].iter().all(|c| !file.may_have(c) && !file.is_coming(c)));
+        file.all_is_here(None);
+        assert!(file.may_have(&here), "a machine that lets places go reads them again");
+    }
+
     /// A session starts before its file is open. Red with a file that isn't there yet counted as one that has nothing: whoever starts
-    /// alone would begin every place empty that isn't here yet.
+    /// alone would begin every place empty that isn't here yet. If it can't be opened after all, it has nothing, and what was asked for isn't
+    /// coming (@chunks-reviewer): red with it waited for, since then such a place never begins.
     #[test]
     fn before_the_file_is_open_it_may_have_any_place() {
-        let file = FromFile::new(Slot::default());
+        let slot = Slot::default();
+        let mut file = FromFile::new(slot.clone());
         let cell = CellKey { level: pe_seams::presence::ORDINARY, c: [1, 2, 3] };
         assert!(file.may_have(&cell) && !file.is_coming(&cell));
+        let never = |_: &CellKey| false;
+        let lost: Lose = Arc::new(|_, _| false);
+        let which = Which { holds: Arc::new(never), leave: Arc::new(never), lost, stands: false, whose: None };
+        file.wanted.push(((cell, true), which));
+        file.look_for_the_file();
+        assert!(file.may_have(&cell) && file.is_coming(&cell));
+        *slot.lock().unwrap() = Soon::Never;
+        file.look_for_the_file();
+        assert!(!file.may_have(&cell) && !file.is_coming(&cell));
     }
 }

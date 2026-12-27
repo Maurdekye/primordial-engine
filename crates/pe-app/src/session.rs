@@ -117,8 +117,8 @@ pub struct Spec {
     /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
     pub input_delay: u8,
     /// (Regions) How far things are there in a world other than a home that this machine opens (`--range`, for tests), in
-    /// cells; 0 for all of it. A joiner has it with the world.
-    pub range: u32,
+    /// cells; 0 for all of it. `None`: as in any new domain ([`crate::genesis::new_range`]). A joiner has it with the world.
+    pub range: Option<u32>,
     /// `--check-replay`: the first session only (D5).
     pub check_replay: bool,
     /// MCP's options for this machine's member, if a transport is asked for (D4: restarted with each session).
@@ -415,6 +415,8 @@ pub struct StopReport {
     pub left_behind: Vec<&'static str>,
     pub leave: Option<sim::LeaveOutcome>,
     pub stats: Option<sim::SimStats>,
+    /// What the player reads if something of theirs had to be saved as they left ([`crate::left_apart`]).
+    pub told: Option<String>,
 }
 
 /// Why a session didn't start.
@@ -679,14 +681,8 @@ pub fn start_with(
             Err(e) => Err(e.to_string()),
         };
         let store = if crate::home::places::is_on() { store.with_tables() } else { store };
-        // In part only where this session goes on writing the file: a home that nothing saves stays as it is, whole.
-        let part = if lock.is_ok() && !spec.check_replay { store.load_part() } else { Ok(None) };
-        let loaded = match part {
-            Ok(Some(part)) => Ok(part),
-            Ok(None) if lock.is_ok() => store.load(),
-            Ok(None) => store.read(),
-            Err(e) => Err(e),
-        };
+        // Always whole, with a range too: everybody holds the whole domain, and only what is near is worked out.
+        let loaded = if lock.is_ok() { store.load() } else { store.read() };
         match loaded {
             Ok(crate::home::Loaded { content, settings, note, older_played, mended, before }) => {
                 crate::out!("home: {note} ({})", store.dir().display());
@@ -787,26 +783,23 @@ pub fn start_with(
                 display_delay_ms,
                 input_delay_frames: spec.input_delay,
                 home: content,
-                // (The Private item) Who may join the home, and its invited list, set by world logic at genesis.
-                home_access: home
-                    .as_ref()
-                    .map(|Home { settings: s, .. }| {
+                home_access: {
+                    let settings = home.as_ref().map(|h| &h.settings);
+                    if let Some(s) = settings {
                         let most = pe_world::components::MAX_INVITED;
                         if s.invited.len() >= most {
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
                         if s.range > 0 && !crate::genesis::states_parts() {
-                            crate::err!("home: it has a range, but this game states no parts: nobody can join (set PE_REGIONS=1)");
+                            crate::err!(
+                                "home: it has a range, but this game states no parts: nobody can join (PE_REGIONS=0 turned regions off)"
+                            );
                         }
-                        pe_world::preset::HomeAccess { hold_scripts, ..s.access() }
-                    })
-                    // Safe mode is invite only, as a new home is.
-                    .or_else(|| safe.then(|| crate::home::Settings::default().access()))
-                    .or_else(|| {
-                        let of = |range| pe_world::preset::HomeAccess { range, ..Default::default() };
-                        (spec.range > 0 && spec.preset != pe_world::preset::Preset::Home).then(|| of(spec.range))
-                    }),
+                    }
+                    let access = opens_with(settings, safe, spec.range, crate::genesis::new_range());
+                    access.map(|a| pe_world::preset::HomeAccess { hold_scripts, ..a })
+                },
                 // (Remembered domains) The home's lasting id; any other world starts here, with a fresh one.
                 domain: home.as_ref().and_then(|h| h.settings.domain),
             };
@@ -831,6 +824,7 @@ pub fn start_with(
                 .with_session_routing()
                 .with_local(s.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport(s.handle), Some(Box::new(s.hook)))
+                .with_ways_through(Arc::new(own_key(spec)), Arc::new(pe_net_crypto::identity::StrictVerifier))
                 .with_linked(s.linked)
                 .with_record_delays(&opened.genesis);
             let sim = diverge(sim, &spec.identity)?;
@@ -899,6 +893,7 @@ pub fn start_with(
                 .with_session_routing()
                 .with_local(cj.me, chain_nonce(), kept.hands.clone())
                 .with_transport(net::transport_with(cj.handle, cj.pending), Some(Box::new(cj.hook)))
+                .with_ways_through(Arc::new(own_key(spec)), Arc::new(pe_net_crypto::identity::StrictVerifier))
                 .with_linked(linked)
                 .with_record_delays(&cj.record);
             let sim = diverge(sim, &spec.identity)?.with_unsure_members(!cj.as_invited);
@@ -930,6 +925,7 @@ pub fn start_with(
         }
         _ => sim,
     };
+    let sim = if home.is_some() { sim.in_their_own_domain() } else { sim };
     // (Regions, step S) The home's own file gives the places nobody online has, once the saver has it.
     let from_file = crate::home::places::Slot::default();
     let from_home = home.is_some() && crate::home::places::is_on();
@@ -938,6 +934,7 @@ pub fn start_with(
     } else {
         sim
     };
+    let sim = if crate::home::places::lets_go() { sim.with_places_going() } else { sim };
     let me = sim.local_member();
     let label = match &home {
         Some(h) if version.is_some() => crate::home::versions::title(&h.settings),
@@ -1118,6 +1115,8 @@ pub fn start_with(
             crate::home::Saver::start(store, lock, shared, line, WORLD_SEED, content, browsable, who, own_reach)
                 .map_err(|e| e.to_string())
         });
+        // Unless the saver says otherwise, no place comes from the home's file.
+        let mut file = crate::home::places::Soon::Never;
         match saver {
             Ok(s) => {
                 if let Some(md) = &running.my_domain {
@@ -1125,7 +1124,7 @@ pub fn start_with(
                 }
                 if from_home {
                     match s.file() {
-                        Ok(f) => *from_file.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
+                        Ok(f) => file = crate::home::places::Soon::Open(f),
                         Err(e) => crate::err!("home: no thread to read places from its file: {e}"),
                     }
                 }
@@ -1140,6 +1139,7 @@ pub fn start_with(
                 }
             }
         }
+        *from_file.lock().unwrap_or_else(|e| e.into_inner()) = file;
     }
     #[cfg(test)]
     {
@@ -1246,8 +1246,14 @@ struct Redials {
 ///   its link closed before it got in ([`LINK_CLOSED`]);
 /// - as many players as can are joining already ([`crate::join::BUSY`]): after 1, 2, 4, then 8 s
 ///   ([`crate::join::BUSY_BACKOFF`]), and only then said (@coordinator-opus's ruling, 2026-12-21).
+///
+/// Never after a removal, however it is worded: a kick is no ban, so they would be back at once (@engine-architect).
 fn dial_again_by_address(failure: Option<&str>, redials: Redials) -> Option<(Duration, Redials)> {
     let f = failure?;
+    // Whoever was kicked is told so. After the welcome it reads as a closed link, too.
+    if f.contains(pe_net::lifecycle::REMOVED) {
+        return None;
+    }
     if f.contains(crate::join::BUSY) {
         let wait = crate::join::BUSY_BACKOFF.get(redials.busy as usize).copied()?;
         return Some((wait, Redials { busy: redials.busy + 1, ..redials }));
@@ -1255,6 +1261,12 @@ fn dial_again_by_address(failure: Option<&str>, redials: Redials) -> Option<(Dur
     (redials.changed < ADDRESS_REDIALS
         && (f.contains(STILL_COUNTED_MARK) || f.contains(LINK_CLOSED) || f.contains(PLAYER_LEFT)))
     .then_some((ADDRESS_REDIAL_AFTER, Redials { changed: redials.changed + 1, ..redials }))
+}
+
+/// Whether a join by address that failed with `e` dials again by itself.
+#[cfg(test)]
+pub(crate) fn dials_again(e: net::NetError) -> bool {
+    dial_again_by_address(Some(&format!("Couldn't join: {}", join_failure(e).0)), Redials::default()).is_some()
 }
 
 /// A failed join by address that dials again by itself: why it failed, the wait before the dial, and the count with it.
@@ -1326,6 +1338,11 @@ fn still_counted(refusal: &str) -> bool {
 /// or its game closed, so the line says what is true of each (@coordinator-opus's ruling, M3 A8 1h).
 fn counted_still() -> String {
     crate::join::STILL_COUNTED.to_string()
+}
+
+/// This player's member key.
+fn own_key(spec: &Spec) -> pe_net_crypto::identity::Identity {
+    pe_net_crypto::identity::Identity::from_seed(&spec.seed)
 }
 
 /// pe-diverge (app.md 3, step 5), with fault bundles beside the identity file.
@@ -1479,6 +1496,11 @@ impl Running {
     /// Who may lose touch with the others if this machine leaves its domain now ([`crate::unlinked`]).
     fn unlinked(&self) -> crate::unlinked::Unlinked {
         self.sim.as_ref().map(SimThread::unlinked).unwrap_or_default()
+    }
+
+    /// (Regions) Whether something its player should have around them is still on its way.
+    fn coming(&self) -> bool {
+        self.sim.as_ref().is_some_and(SimThread::coming)
     }
 
     /// Whether it is the home and changes made in it aren't being saved.
@@ -1707,8 +1729,9 @@ impl Running {
         }
         if let Some(sim) = self.sim.take() {
             let (leave, stats) = if self.networked {
-                let (outcome, stats) =
+                let (outcome, stats, told) =
                     sim.leave_and_stop_within(&mut |line| crate::out!("{line}"), cut_short, SIM_STOP);
+                report.told = told;
                 (Some(outcome), stats)
             } else {
                 (None, sim.stop_within(SIM_STOP))
@@ -1765,7 +1788,10 @@ fn rejoin_offer(
     end: crate::join::OwnEnd,
     last_join: &Option<(crate::address::Target, Option<MemberKey>)>,
 ) -> Option<(crate::address::Target, Option<MemberKey>)> {
-    (end == crate::join::OwnEnd::AdmissionVoid).then(|| last_join.clone()).flatten()
+    use crate::join::OwnEnd::{AdmissionVoid, Apart, ComesInAnew, FarBehind};
+    matches!(end, AdmissionVoid | Apart { .. } | FarBehind { .. } | ComesInAnew { .. })
+        .then(|| last_join.clone())
+        .flatten()
 }
 
 // ---- the manager (design d3 section 2) -------------------------------------------------------------------------
@@ -1902,6 +1928,8 @@ pub struct View {
     pub behind_s: Option<u32>,
     /// Who may lose touch with the others if this machine leaves the present domain now ([`crate::unlinked`]).
     pub unlinked: crate::unlinked::Unlinked,
+    /// (Regions) Whether something the player should have around them in the present domain is still on its way.
+    pub coming: bool,
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
@@ -2236,7 +2264,7 @@ fn manage(
         }
         let travels = matches!(w, Want::TravelAddress(..));
         let enters = travels || matches!(w, Want::EnterAddress(..));
-        let by_address = match &w {
+        let mut by_address = match &w {
             Want::JoinAddress(addr, pinned) => Some((addr.clone(), *pinned)),
             _ => None,
         };
@@ -2380,6 +2408,19 @@ fn manage(
                 End::JoinFailed => {
                     set_view(view, |v| v.failure = Some(format!("Couldn't join: {why}")));
                     Start::Open
+                }
+                // (Regions, step 4) They were apart from the others for too long ([`crate::way_out`]), and join them again by themselves.
+                // What couldn't be reached is offered, as after any end, and so is one that doesn't get in.
+                End::Removed(
+                    crate::join::OwnEnd::Apart { to, .. }
+                    | crate::join::OwnEnd::FarBehind { to, .. }
+                    | crate::join::OwnEnd::ComesInAnew { to },
+                ) if let Some((at, pinned, invite)) = back_to(to, current.as_ref()) => {
+                    let line = format!("{why} {}", crate::way_out::JOINS_AGAIN);
+                    set_view(view, |v| (v.failure, v.rejoin) = (Some(line), Some((at.clone(), pinned))));
+                    last_join = Some((at.clone(), pinned));
+                    by_address = Some((at, pinned));
+                    Start::Join(invite)
                 }
                 End::Removed(end) => {
                     let asked = current.as_ref().and_then(|r| r.asked.clone());
@@ -2597,6 +2638,7 @@ fn manage(
         }
         if let Some(r) = current.as_mut().filter(|r| matches!(r.role, Role::Joiner { .. })) {
             r.asked = last_join.clone();
+            set_view(view, |v| v.rejoin = None);
         }
         // A join by address the opener refused because its players changed meanwhile (another joiner admitted first,
         // or a member gone): dial again with the card as it is now, its builds kept in the cache (app.md 4.3).
@@ -2723,6 +2765,17 @@ fn resolve_target(
             })
         }
     }
+}
+
+/// (Regions, step 4) Where `r`'s player gets back into the session that they leave, with the invite: at `who`'s, in whose world they go on, by
+/// an address this machine knows of them. Else where they had joined it. Whoever let them in back then may be about to leave it themselves.
+fn back_to(who: MemberKey, r: Option<&Running>) -> Option<(crate::address::Target, Option<MemberKey>, Invite)> {
+    let r = r?;
+    let known = crate::recent::find(who).map(|p| p.known()).unwrap_or_default();
+    let theirs = known.into_iter().map(|a| (crate::address::Target::At(a), Some(who)));
+    let (first, last): (Vec<_>, Vec<_>) = r.asked.iter().cloned().partition(|(_, pinned)| *pinned == Some(who));
+    let mut all = first.into_iter().chain(theirs).chain(last);
+    all.find_map(|(at, pinned)| resolve_target(&at, pinned, r.me).ok().map(|(invite, ..)| (at, pinned, invite)))
 }
 
 /// (E2) How long an Enter waits for a domain whose world is in to reach its present. A machine that can't keep up with
@@ -3204,6 +3257,10 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     if view.lock().unwrap_or_else(|e| e.into_inner()).unlinked != unlinked {
         set_view(view, |v| v.unlinked = unlinked);
     }
+    let coming = current.is_some_and(Running::coming);
+    if view.lock().unwrap_or_else(|e| e.into_inner()).coming != coming {
+        set_view(view, |v| v.coming = coming);
+    }
     // It lasts as long as it is true, the menu open or closed.
     kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));
     let install = current.and_then(Running::install);
@@ -3468,6 +3525,9 @@ fn stop(r: Running, kept: &Kept, view: &Mutex<View>, cancel: &AtomicBool) -> Opt
     set_view(view, |v| v.step = Some(step));
     *kept.replies.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let report = r.stop(cancel);
+    if let Some(told) = report.told {
+        set_view(view, |v| v.failure = Some(told));
+    }
     if !report.left_behind.is_empty() {
         set_view(view, |v| {
             v.failure = Some(format!("The last session left work running: {}", report.left_behind.join(", ")))
@@ -3772,6 +3832,30 @@ mod behind_gate {
     }
 }
 
+/// What a domain that this machine opens starts with, set by world logic at genesis: how far things are there, and in a home, a saved
+/// version of one and safe mode's courtyard who may join and the invited list (the Private item). Every one has a range (the user: every
+/// domain has regions) while a new one's isn't 0, which it only is in a game without regions.
+///
+/// `home`: the settings of a home or a version of it. `asked`: `--range`, for a world that is no home.
+fn opens_with(
+    home: Option<&crate::home::Settings>,
+    safe: bool,
+    asked: Option<u32>,
+    new: u32,
+) -> Option<pe_world::preset::HomeAccess> {
+    if let Some(s) = home {
+        // Its own range, which a home has got as it was read.
+        return Some(s.access());
+    }
+    if safe {
+        // Invite only, as a new home is.
+        return Some(crate::home::Settings::default().with_range(new).access());
+    }
+    // The planes, the tower, the shipped domains, and the built-ins, which are nobody's home.
+    let range = asked.unwrap_or(new);
+    (range > 0).then(|| pe_world::preset::HomeAccess { range, only_range: true, ..Default::default() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3886,7 +3970,7 @@ mod tests {
             safe: false,
             display_delay: Duration::ZERO,
             input_delay: 0,
-            range: 0,
+            range: None,
             check_replay: false,
             mcp: None,
             agents: Default::default(),
@@ -4048,6 +4132,29 @@ mod tests {
         sandbox.stop(&AtomicBool::new(false));
         assert_eq!(std::fs::read(store.dir().join(crate::home::CONTENT)).unwrap(), before, "the home is untouched");
         let _ = std::fs::remove_dir_all(store.dir());
+    }
+
+    /// (Regions; the user: every domain has them) Whatever a game with regions opens has a range: a home and a version of it, also one saved
+    /// before there was any, safe mode's courtyard, the built-ins, and every other world. Who may join is as before in each. In a game without regions
+    /// only `--range` gives one. Red as it was: safe mode and the built-ins opened whole.
+    #[test]
+    fn whatever_opens_has_a_range() {
+        use pe_world::components::Who;
+        let near = 2;
+        let saved = |text: &str| crate::home::Settings::decode(text).with_range(near);
+        for (text, range) in [("", near), ("range = 0", near), ("range = 4", 4), ("range = 8", 8)] {
+            let a = opens_with(Some(&saved(text)), false, None, near).expect("a home's");
+            assert_eq!((a.range, a.only_range), (range, false), "{text:?}");
+        }
+        let safe = opens_with(None, true, None, near).expect("safe mode's");
+        assert_eq!((safe.range, safe.who, safe.only_range), (near, Who::Invited, false));
+        for (asked, range) in [(None, near), (Some(1), 1)] {
+            let a = opens_with(None, false, asked, near).expect("the built-ins', and any other world's");
+            assert_eq!((a.range, a.only_range), (range, true));
+        }
+        assert_eq!(opens_with(None, true, None, 0).expect("safe mode's").range, 0, "without regions");
+        assert_eq!(opens_with(None, false, None, 0), None, "without regions");
+        assert_eq!(opens_with(None, false, Some(2), 0).map(|a| a.range), Some(2));
     }
 
     /// A saved version opens as a session of its own: the domain's lasting id, its own name, Private, not the home. What is
@@ -6210,6 +6317,44 @@ mod tests {
         assert!(ask.ask(Want::TravelAddress(at.into(), Some(key))));
         assert!(until(LIVENESS, || ask.view().connected.iter().any(|c| c.joining)), "{:?}", ask.view());
         (ask.view().connected.iter().find(|c| c.joining).expect("just seen").id, go)
+    }
+
+    /// (Regions, step 4) B was apart from A for too long and is to go on in A's world: their game there ends, and joins A's again by itself, with a line that says why. Red with the player taken home
+    /// and only offered it.
+    #[test]
+    fn whoever_was_apart_for_too_long_joins_the_others_again() {
+        let _slot = crate::spawn::test_slot::opens_sessions();
+        let (a, a_key, at_a) = visible_opener(57, free_port());
+        // B is an admin there too: else their game ends by itself as A leaves, and it is up to chance whether what they are told below still finds it.
+        change_rules(&a, pe_seams::SetMatrix::Cell { row: pe_seams::Row::Stranger, role: pe_seams::ADMIN_ROLE });
+        let kept_b = kept();
+        let (m, _) = traveller(58, free_port(), &kept_b);
+        let ask = m.asker();
+        assert!(ask.ask(Want::JoinAddress(at_a.into(), Some(a_key))));
+        let in_a = || {
+            let v = ask.view();
+            v.step.is_none() && v.role == Some(Role::Joiner { opener: a_key })
+        };
+        assert!(until(LIVENESS, in_a), "{:?}", ask.view());
+        let (world, there) = (kept_b.slot.world(), 2);
+        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, to: a_key });
+        assert!(ask.ask(Want::Ended(there, end, crate::way_out::line(true))));
+        assert!(until(LIVENESS, || kept_b.slot.world() > world && in_a()), "{:?}", ask.view());
+        let said = ask.view().failure.unwrap_or_default();
+        assert!(
+            said.contains("saved in your own version under Domains") && said.ends_with(crate::way_out::JOINS_AGAIN),
+            "{said}"
+        );
+        assert!(until(LIVENESS, || players_at(at_a) == Some(2)), "A counts {:?}", players_at(at_a));
+        assert_eq!(ask.view().rejoin, None, "they are in, so nothing is offered");
+
+        // Nobody answers there any more: B is at home, reads the same, and can try again.
+        let _ = a.stop(&AtomicBool::new(false));
+        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, to: a_key });
+        assert!(ask.ask(Want::Ended(3, end, crate::way_out::line(true))));
+        assert!(until(LIVENESS, || ask.view().rejoin.is_some() && ask.view().step.is_none()), "{:?}", ask.view());
+        assert!(matches!(ask.view().role, Some(Role::Opener { .. })), "{:?}", ask.view());
+        m.quit();
     }
 
     /// (T1, @design-reviewer) B travels from A's domain to C's and at once on to D's. Before C's has taken it in for good, it is

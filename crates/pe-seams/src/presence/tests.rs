@@ -411,7 +411,19 @@ fn a_long_session_says_the_same_as_one_worked_out_anew() {
         }
     }
     waits.into_iter().for_each(|(_, (f, seq, e))| late.add(f, seq, e));
-    assert!(early.kept.len() < 60 && late.kept.len() < 60, "{} and {} states", early.kept.len(), late.kept.len());
+    // Or many at once, in any order, some of them again; and what has been named as somebody's last frame is there by then, or comes later.
+    let mut some = Trail::new(HZ, Frame(0), start());
+    let mut left = events.clone();
+    while !left.is_empty() {
+        let n = (1 + dice.roll(400) as usize).min(left.len());
+        let from = if dice.roll(3) == 0 { dice.roll((left.len() - n + 1) as u64) as usize } else { 0 };
+        let mut now: Vec<_> = left.drain(from..from + n).collect();
+        now.extend(now[..n / 5].to_vec());
+        now.sort_by_key(|(f, seq, _)| (f.0 * 7_919).wrapping_add(*seq) % 1_009);
+        some.add_all(now);
+    }
+    let kept = [&early, &late, &some].map(|t| t.kept.len());
+    assert!(kept.iter().all(|n| *n < 60), "{kept:?} states");
     let mut found = 0;
     for _ in 0..1_500 {
         let f = Frame(dice.roll(61_000));
@@ -420,12 +432,47 @@ fn a_long_session_says_the_same_as_one_worked_out_anew() {
         let ask = |t: &Trail| (t.last_in(&c, f), t.last_holding(&c, f), t.next_door(&c, from, f));
         found += u32::from(!ask(&early).0.is_empty());
         assert_eq!(ask(&late), ask(&early), "{c:?} before {f:?}");
+        assert_eq!(ask(&some), ask(&early), "many at once: {c:?} before {f:?}");
     }
     assert!((300..1_500).contains(&found), "{found}");
     for f in [1, 9_999, 20_480, 33_333, 60_000] {
         assert_eq!(late.at(Frame(f)), early.at(Frame(f)), "{f}");
+        assert_eq!(some.at(Frame(f)), early.at(Frame(f)), "many at once: {f}");
     }
+    // Gone along from one frame to the next it says the same as when it is asked for each.
+    let frames: std::collections::BTreeSet<Frame> = (0..200).map(|_| Frame(dice.roll(61_000))).collect();
+    let mut many = 0;
+    some.along(frames, |f, p| {
+        assert_eq!(*p, early.at(f), "along: {f:?}");
+        many += 1;
+    });
+    assert!(many > 150, "{many}");
     assert!((0..3).all(|m| late.stays[&who(m + 1)].len() == early.stays[&who(m + 1)].len()));
+    assert!((0..3).all(|m| some.stays[&who(m + 1)].len() == early.stays[&who(m + 1)].len()));
+}
+
+/// What it costs to hear late of somebody's last seconds, in a session in which others signed much since. Prints both ways.
+#[test]
+#[ignore = "it measures"]
+fn what_it_costs_to_hear_of_many_late() {
+    let signed = |m: u8, f: u64, i: u64| {
+        // Round a place of 40 m, so that they are in another cell all the time.
+        let way = |by: f64| (i as f64 * 0.05 + by).cos() * 20.0;
+        let at = [way(0.0), 1.0, way(1.6)];
+        let centres = Centres::of(pos(at), ORDINARY - 1).expect("a place");
+        (Frame(f), i, Event::Signed { who: who(m), centres, jumps: false })
+    };
+    let theirs: Vec<_> = (0..600).map(|i| signed(1, 15 * i + 1, i + 1)).collect();
+    let mut trail = Trail::new(HZ, Frame(0), start());
+    trail.add_all((0..600).map(|i| signed(2, 15 * i, i + 1)).chain(theirs[..500].to_vec()));
+    let (mut each, mut once) = (trail.clone(), trail);
+    let begun = std::time::Instant::now();
+    theirs[500..].iter().cloned().for_each(|(f, seq, e)| each.add(f, seq, e));
+    let one_by_one = begun.elapsed();
+    let begun = std::time::Instant::now();
+    once.add_all(theirs[500..].to_vec());
+    println!("100 entries that come late: {one_by_one:?} one by one, {:?} at once", begun.elapsed());
+    assert_eq!(once.at(Frame(9_000)), each.at(Frame(9_000)));
 }
 
 /// What one look at a session of hours takes, and what the trail holds: 7 players with 10,000 stays each, asked for places where
@@ -516,6 +563,8 @@ fn the_newest_cell_in_a_cube_is_found_without_looking_at_each() {
         p.sign(who(1), lagging(None, pos([x, -3.0, 2.0 * x]), ORDINARY - 1), true, at, HZ).expect("it counts");
         let r = p.range(&who(1)).expect("there");
         let cells: Vec<CellKey> = (ORDINARY - 1..=ORDINARY + 3).flat_map(|l| r.cells(l)).collect();
+        let zone = Zone { centres: r.centres().expect("somewhere").clone(), cells: 2 + RING };
+        let ring: Vec<CellKey> = (ORDINARY - 1..=ORDINARY + 3).flat_map(|l| zone.on(l)).collect();
         for _ in 0..600 {
             let level = ORDINARY - 2 + dice.roll(6) as i32;
             let size = cell_size(level).expect("a size");
@@ -525,11 +574,47 @@ fn the_newest_cell_in_a_cube_is_found_without_looking_at_each() {
             let newest = cells.iter().filter(lies_in).filter_map(|c| r.since(c)).max();
             assert_eq!(r.newest_in(&cube, true), newest, "{cube:?} at {at:?}");
             assert_eq!(r.newest_in(&cube, false), r.since(&cube));
+            let newest_ring = ring.iter().filter(lies_in).map(|c| r.ring_since(c).expect("in the ring")).max();
+            assert_eq!(r.ring_newest_in(&cube, true), newest_ring, "{cube:?} at {at:?}");
+            assert_eq!(r.ring_newest_in(&cube, false), r.ring_since(&cube));
             found.extend(newest);
         }
     }
     assert!(found.len() > 4, "{found:?}");
     assert_eq!(Range::everywhere(Frame(7)).newest_in(&cell(ORDINARY, [90, 0, 0]), true), Some(Frame(7)));
+}
+
+/// A player walks along x, a cell every hundred frames. Each cell comes into the ring first, then into range, then into the ring behind
+/// them, and is gone: since when they have had it in one or the other goes on through all of that, and begins anew after a break. The
+/// table's record has it too. Red with the ring counted only from where it is a ring, and with a break that is forgotten.
+#[test]
+fn since_when_a_cell_is_in_the_ring_goes_on_through_the_range() {
+    let mut p = Presences::default();
+    p.set_reach(Reach::Cells(1), [], Frame(0));
+    let mut stands = |x: i128, at: u64, jumps| {
+        let x = 32.0 * x as f64 + 16.0;
+        p.sign(who(1), Centres::of(pos([x, 1.0, 1.0]), ORDINARY).expect("a place"), jumps, Frame(at), HZ)
+            .expect("it counts");
+        let r = p.range(&who(1)).expect("there").clone();
+        assert_eq!(Range::decode(&r.encode()), Some(r.clone()));
+        let of = |x| (r.since(&cell(ORDINARY, [x, 0, 0])), r.ring_since(&cell(ORDINARY, [x, 0, 0])));
+        [of(5), of(9)].map(|(range, ring)| (range.map(|f| f.0), ring.map(|f| f.0)))
+    };
+    assert_eq!(stands(2, 100, true)[0], (None, None));
+    assert_eq!(stands(3, 200, false)[0], (None, Some(200)));
+    assert_eq!(stands(4, 300, false)[0], (Some(300), Some(200)));
+    assert_eq!(stands(6, 500, false)[0], (Some(300), Some(200)));
+    assert_eq!(stands(7, 600, false), [(None, Some(200)), (None, Some(600))]);
+    assert_eq!(stands(8, 700, false), [(None, None), (Some(700), Some(600))]);
+    assert_eq!(stands(7, 800, false), [(None, Some(800)), (None, Some(600))]);
+    // To the side of it the same goes for the other coordinates.
+    p.go_on(who(1), Frame(900));
+    let r = p.range(&who(1)).expect("there");
+    assert_eq!(r.ring_since(&cell(ORDINARY, [5, 2, -2])), Some(Frame(900)));
+    assert_eq!(
+        (r.ring_since(&cell(ORDINARY, [5, 3, 0])), Range::everywhere(Frame(7)).ring_since(&cell(ORDINARY, [90, 0, 0]))),
+        (None, Some(Frame(7)))
+    );
 }
 
 /// Nobody who signs where they are is anywhere they can't have got to, unless they say that they jumped; and that not twice
@@ -827,6 +912,7 @@ fn loading<'a>(p: &'a Presences, trail: &'a Trail, at: [f64; 3], velocity: [f64;
         presences: p,
         trail,
         far: &[],
+        alone: &[],
     }
 }
 
@@ -884,6 +970,40 @@ fn what_is_ahead_is_wanted_in_time() {
     assert!(had.iter().zip(before).filter(|(_, b)| *b).all(|(c, _)| l.keeps(c)), "one step on, and it is dropped");
 }
 
+/// (@engine-architect) Whoever sets out signs no small cells any more. Those that are here stay with the cell of 8 m around them, and so nothing is
+/// missing where they stop. But not while somebody else has the cell of 32 m around them, nor once somebody else has been in them, and not further away. Whoever was only beside them
+/// changes nothing: what came in from there was told to everybody. Red with
+/// small ones kept by what is signed alone, and with the others left out of it.
+#[test]
+fn small_cells_stay_while_somebody_walks() {
+    let (small, near, far) = ([16.5, 1.5, 16.5], [20.5, 1.5, 16.5], [80.5, 1.5, 16.5]);
+    let is = |at: [f64; 3]| pos(at).cell(ORDINARY - 7).expect("a cell of 25 cm");
+    let signed = |m: u8, at: [f64; 3], floor: i32| (who(m), Centres::of(pos(at), floor).expect("a place"));
+    // Somebody else: nobody; one far off; one who only runs past 60 m from there, without small cells of their own; and one who stood 4 m from there and
+    // went far off again.
+    let (off, past) = ([4000.0, 1.5, 16.5], [80.5, 1.5, 16.5]);
+    let cases = [
+        (vec![], [true, true, false]),
+        (vec![(90, signed(2, off, ORDINARY - 8))], [true, true, false]),
+        (vec![(90, signed(2, past, ORDINARY - 2))], [false; 3]),
+        (vec![(90, signed(2, near, ORDINARY - 8)), (1800, signed(2, off, ORDINARY - 8))], [true, false, false]),
+    ];
+    for (n, (others, keeps)) in cases.into_iter().enumerate() {
+        let mut p = Presences::default();
+        let mut trail = Trail::new(HZ, Frame(0), Presences::default());
+        p.set_reach(Reach::Cells(1), [], Frame(0));
+        trail.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(1), members: vec![] });
+        let mine = [(0, signed(1, small, ORDINARY - 8)), (60, signed(1, small, ORDINARY - 2))];
+        for (seq, (f, (who, centres))) in (1..).zip(mine.into_iter().chain(others)) {
+            p.sign(who, centres.clone(), f == 1800, Frame(f), HZ).expect("signed");
+            trail.add(Frame(f), seq, Event::Signed { who, centres, jumps: f == 1800 });
+        }
+        let l = loading(&p, &trail, small, [0.0, 0.0, 5.0], 2400);
+        assert!(!l.wants(&is(small)), "nothing small is asked for on the way");
+        assert_eq!([small, near, far].map(|at| l.keeps(&is(at))), keeps, "case {n}");
+    }
+}
+
 /// The ground first, then what moves, then large before small; what is out of reach is left out.
 #[test]
 fn the_ground_comes_first() {
@@ -921,7 +1041,12 @@ fn whoever_had_it_last_is_asked() {
     sign(3, 20, 16.0, false);
     sign(3, 100, 16.0 + 32.0 * 3.0, true);
     sign(4, 5, 16.0 + 32.0 * 40.0, false);
-    sign(1, 300, 16.0, false);
+    // Who asks: they sign cells down to 8 m. Whoever signs only larger ones doesn't ask for those of 8 m either.
+    trail.add(
+        Frame(300),
+        300,
+        Event::Signed { who: who(1), centres: Centres::of(pos([16.0; 3]), SMALL).unwrap(), jumps: false },
+    );
     let now = trail.at(Frame(300));
     let whom = loading(&now, &trail, [16.0; 3], [0.0; 3], 300).whom(&c);
     assert_eq!(whom, Whom { state: vec![who(2)], told: vec![who(2), who(3)] });
@@ -937,6 +1062,42 @@ fn whoever_had_it_last_is_asked() {
     let l = Loading { far: &ship, ..l };
     assert!(l.wants(&cell(ORDINARY, [157, 0, 0])) && l.keeps(&cell(ORDINARY, [157, 0, 0])));
     assert!(!l.wants(&cell(ORDINARY, [40, 0, 0])), "somebody is there and tells of it");
+    // Nothing small in nobody's ring: nobody gives that, and nothing stands in for it.
+    let of = |level: i32| pos([5_000.5, 0.5, 0.5]).cell(level).expect("a cell");
+    assert!(l.wants(&of(SMALL)) && !l.wants(&of(SMALL - 1)) && !l.keeps(&of(SMALL - 1)));
+    let linked = [(cell(ORDINARY, [40, 0, 0]), true), (cell(ORDINARY, [50, 0, 0]), false)];
+    let l = Loading { alone: &linked, ..l };
+    assert!(
+        linked.iter().all(|(c, _)| l.wants(c) && l.keeps(c)) && !l.wants(&cell(ORDINARY, [41, 0, 0])),
+        "those alone"
+    );
+    // What a script waits for comes after the ground and before what is seen, and what it may ask for one day comes last.
+    let all = [50, 2, 40, 0].map(|x| Lack { cube: cell(ORDINARY, [x, 0, 0]), moves: false });
+    let order: Vec<i128> = l.first(all).iter().map(|l| l.cube.c[0]).collect();
+    assert_eq!(order, [0, 40, 2, 50]);
+}
+
+/// A domain that was all there gets a range, and everybody signs where they are in the frame in which the trail begins: the time in which they were
+/// everywhere has no frame in it. So nobody counts as gone from a place since before that. Red with whoever isn't in the trail taken
+/// for never there: what they had changed since the last save would go from memory.
+#[test]
+fn before_the_trail_begins_nothing_is_known_of_anybody() {
+    let everywhere = || {
+        let mut p = Presences::of_everything([who(1), who(2)]);
+        p.set_reach(Reach::Cells(1), [who(1), who(2)], Frame(100));
+        p
+    };
+    for signed in [100, 104] {
+        let mut trail = Trail::new(HZ, Frame(100), everywhere());
+        for n in [1, 2] {
+            let e = Event::Signed { who: who(n), centres: centres([16.0; 3]), jumps: true };
+            trail.add(Frame(signed), 1, e);
+        }
+        let far = cell(ORDINARY, [50, 0, 0]);
+        let from = |f: u64| trail.had_by_nobody_since(&far, Frame(f));
+        assert_eq!([from(60), from(99), from(signed), from(200)], [false, false, true, true], "signed at {signed}");
+        assert!(!trail.had_by_nobody_since(&cell(ORDINARY, [0; 3]), Frame(200)), "they are there");
+    }
 }
 
 /// Each cell up to eight around has a number of its own, on every level from the smallest up, whatever the range is. The one

@@ -1782,6 +1782,7 @@ mod lamp {
                 modules: None,
                 members: &Default::default(),
                 touches: true,
+                elsewhere: None,
             };
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
@@ -2383,13 +2384,17 @@ mod lamp {
                 modules: None,
                 members: &members,
                 touches: true,
+                elsewhere: None,
             };
             let mut r = runner();
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world);
             assert!(pre.report.scripts.iter().any(|t| t.reads_other), "{:?}", pre.report.scripts);
             assert!(pre.report.faults.is_empty(), "{:?}", pre.report.faults);
             let post = r.run_stage(Stage::LogicPostPhysics, &fx.scripts, &mut store, &world);
-            assert_eq!(post.report.faults.len(), 1, "{:?}", post.report.faults);
+            // It stops on its object alone (3.6): step, fault and system are in the mark there.
+            let mark = store.get_raw(id_of(pe_world::script::STOPS_NAME), oid(SLY)).map(|row| row[8..12].to_vec());
+            let undeclared = pe_logic::runtime::Fault::Other(String::new()).code().map(|c| vec![c, 0, 0, 0]);
+            assert_eq!((post.report.faults.len(), mark), (0, undeclared), "{:?}", post.report);
         });
     }
 
@@ -2549,6 +2554,7 @@ mod lamp {
                 modules: None,
                 members: &nobody,
                 touches: true,
+                elsewhere: None,
             };
             assert!(inbox.load(b"not a module").is_err());
             let pre = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut store, &world(0));
@@ -2659,6 +2665,7 @@ mod lamp {
                 modules: None,
                 members: &Default::default(),
                 touches: true,
+                elsewhere: None,
             };
             let without: Vec<ScriptRow> = fx.scripts.iter().filter(|s| s.asset != asset()).cloned().collect();
             let mut stage = |scripts: &[ScriptRow]| {
@@ -2787,6 +2794,7 @@ mod lamp {
                 modules: None,
                 members: &Default::default(),
                 touches: true,
+                elsewhere: None,
             };
             let out = r.run_stage(Stage::LogicPrePhysics, &fx.scripts, &mut fx.store.clone(), &world);
             assert!(!r.holds(&d.module));
@@ -2853,6 +2861,7 @@ mod lamp {
                 modules: None,
                 members: &Default::default(),
                 touches: true,
+                elsewhere: None,
             };
             for stage in [Stage::LogicPrePhysics, Stage::LogicPostPhysics] {
                 let out = r.run_stage(stage, std::slice::from_ref(&row), &mut store, &world);

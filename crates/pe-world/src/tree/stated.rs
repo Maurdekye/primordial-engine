@@ -1,21 +1,23 @@
 //! What a machine states of its part of a world (agreement.md 3b, regions step 3d): the cells it shares with another member,
 //! each with its hash, and what is common to everybody.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pe_core::commit::Hasher;
 use pe_core::coords::{CellKey, MAX_LEVEL};
-use pe_core::{Hash, MemberKey, ObjectId};
+use pe_core::{Frame, Hash, MemberKey, ObjectId};
 use pe_seams::cubes::EVERYTHING;
 use pe_seams::presence::walking::CellAsk;
 use pe_seams::presence::{Presences, Range, Zone};
-use pe_seams::statement::{CellIs, Lack, Part, SharedCell, outermost, range_has_all};
+use pe_seams::statement::{CellIs, Guessed, Lack, Part, SharedCell, outermost, range_has_all};
 use pe_seams::{Cubes, Trie};
 
 use super::cells::Cells;
 use super::{table, table_record, tries_of};
-use crate::here::Here;
+use crate::here::{CellState, Here};
+use crate::leans::Leans;
+use crate::old::WasOld;
 use crate::open::Open;
 use crate::stones::Stones;
 use crate::walk::ALL_FROM;
@@ -63,7 +65,22 @@ pub struct Parts {
     presences: Presences,
     here: Here,
     open: Arc<Open>,
+    /// Those of them that are one only because they went by a copy.
+    leans: Leans,
+    /// What isn't where it is here any more ([`World::is_astray`]).
+    astray: Arc<BTreeMap<ObjectId, crate::far::Astray>>,
     stones: Arc<Stones>,
+    /// [`World::steps_before`].
+    before: u64,
+    /// What was only a copy; `None` in what is kept for looking back.
+    old: Option<WasOld>,
+    /// Where everybody holds the whole domain: what others had just told in that step.
+    told: Option<Arc<BTreeSet<ObjectId>>>,
+    /// Guesses for want of something that was done to them ([`World::were_changed_late`]).
+    late: Arc<BTreeSet<ObjectId>>,
+    /// Up to which frame all of the domain is right, and everybody's word ([`World::right_from`]).
+    all_right: Frame,
+    words: Arc<BTreeMap<MemberKey, Frame>>,
 }
 
 impl Part for Parts {
@@ -93,48 +110,56 @@ impl Part for Parts {
     }
 
     fn lacks(&self, me: &MemberKey) -> Vec<Lack> {
-        let Some(Has { range, links }) = self.has(me) else { return Vec::new() };
-        let has = |c: &CellKey| range.holds(c) || links.contains(c);
-        let guessed = self.open.cells.keys().filter(|c| has(c)).map(|&cell| Lack { cell, within: false });
-        let mut lacks: Vec<Lack> = guessed.collect();
-        // A place they are linked to is that one cell, without the smaller ones in it.
-        lacks.extend(links.iter().filter(|c| !self.here.has(c)).map(|&cell| Lack { cell, within: false }));
-        match self.here.all_from() {
-            None => {}
-            Some(_) if range.is_everywhere() => lacks.push(Lack { cell: EVERYTHING, within: true }),
-            Some(from) => {
-                // The cells that something smaller is here in.
-                let mut partly = BTreeSet::new();
-                for level in range.floor()..from {
-                    for cell in range.cells(level) {
-                        let (here, below) = (self.here.has(&cell), partly.contains(&cell));
-                        if here || below {
-                            partly.insert(CellKey { level: level + 1, c: cell.c.map(|c| c >> 1) });
-                        }
-                        if !here {
-                            lacks.push(Lack { cell, within: !below });
-                        }
-                    }
-                }
-            }
-        }
-        outermost(lacks)
+        self.has(me).map_or_else(Vec::new, |has| lacked(&has, &self.open, &self.here))
     }
 
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
         let places = &self.cells.places;
         let here = |x: &ObjectId| places.home(*x).map(|_| (*x, places.cell(*x)));
-        self.open.things.keys().filter_map(here).collect()
+        self.open.asked().filter_map(|x| here(&x)).collect()
     }
 
-    fn knows(&self, x: ObjectId) -> bool {
-        if self.open.things.contains_key(&x) {
+    fn leaning(&self) -> Vec<ObjectId> {
+        let here = |x: &ObjectId| self.cells.places.home(*x).is_some() && !self.open.silent.contains(x);
+        if self.told.is_none() {
+            return self.leans.keys().copied().filter(here).collect();
+        }
+        // Those that lean first: if not all can be named, those have always ended. One that is only a copy may end too, if it is the newest there is.
+        let ends = |x: &ObjectId| !self.leans.contains_key(x);
+        let first = self.leans.keys().copied().filter(here);
+        first.chain(self.open.things.keys().copied().filter(|x| here(x) && ends(x))).collect()
+    }
+
+    fn knows(&self, me: &MemberKey, x: ObjectId) -> bool {
+        // Whoever vouches for something that is only known to be elsewhere would keep whoever guesses where it is from ever being asked.
+        let is_astray = || self.astray.contains_key(&x) && self.cells.places.home(x).is_some();
+        if self.open.things.contains_key(&x) || is_astray() {
             return false;
         }
-        match self.cells.places.home(x) {
-            Some(_) => true,
-            None => self.here.is_all() || self.stones.get(&x).is_some(),
+        // Being present there isn't enough: what is only a copy here nobody would be told of, and the difference would never show (@chunks-reviewer).
+        !self.is_copy_or_left_one(x) && self.is_in_reach(me, x)
+    }
+
+    fn copy_of(&self, me: &MemberKey, x: ObjectId) -> Option<Frame> {
+        if self.open.things.contains_key(&x) || !self.is_copy_or_left_one(x) || !self.is_in_reach(me, x) {
+            return None;
         }
+        // Of what has gone from an old place nothing is here that could count.
+        let cell = self.cells.places.home(x).and_then(|_| self.cells.places.cell(x));
+        Some(cell.map_or(Frame(0), |c| self.right_up_to(&c)))
+    }
+
+    fn guesses(&self) -> Vec<(ObjectId, Option<Frame>)> {
+        if self.told.is_none() {
+            return Vec::new();
+        }
+        let here = |x: &ObjectId| self.cells.places.home(*x).is_some() && !self.open.silent.contains(x);
+        // Whoever was there all the while has all that others did there, but for what came too late.
+        let all_the_while = |x: ObjectId, since: Frame| {
+            !self.late.contains(&x) && self.old.as_ref().is_some_and(|o| o.followed(x, since))
+        };
+        let things = self.open.things.iter().filter(|(x, _)| here(x));
+        things.map(|(x, since)| (*x, Some(*since).filter(|since| !all_the_while(*x, *since)))).collect()
     }
 
     /// It costs the cells there are in both ranges, whatever lies in them and whatever there is elsewhere.
@@ -178,12 +203,31 @@ impl Part for Parts {
             cells.extend(guess.symmetric_difference(&t.guessed_cells()));
         }
         cells.retain(|c| c.level <= MAX_LEVEL && self.here.has(c));
-        let is = |cell: &CellKey| CellIs {
-            cell: *cell,
-            hash: Cubes::get(self.cells.cells.as_ref(), cell).map_or(Hash::ZERO, |w| w.hash),
-            sure: !guess.contains(cell),
-        };
-        cells.iter().map(is).collect()
+        self.as_they_are(&cells, &guess)
+    }
+
+    fn cells_as_they_are(&self, cells: &BTreeSet<CellKey>) -> Vec<CellIs> {
+        self.as_they_are(cells, &self.guessed_cells())
+    }
+
+    /// Without the map of what is here: while somebody walks each state has another. The rest it shares with the states around it.
+    fn for_looking_back(&self) -> Option<Arc<dyn Part>> {
+        Some(Arc::new(Parts {
+            here: Here::default(),
+            leans: Leans::default(),
+            old: None,
+            told: None,
+            late: Arc::default(),
+            ..self.clone()
+        }))
+    }
+
+    fn is_old(&self, cell: &CellKey) -> bool {
+        self.old.as_ref().is_none_or(|o| o.place(cell))
+    }
+
+    fn is_lean(&self) -> bool {
+        self.old.is_none()
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -207,6 +251,39 @@ impl Part for Parts {
             (None, _) => false,
         }
     }
+
+    fn waits_for_silent(&self, what: Guessed, unsure: &BTreeSet<MemberKey>, silent: &BTreeSet<MemberKey>) -> bool {
+        // In what is kept for looking back nothing says any more why something is a guess.
+        if self.told.is_none() || self.is_lean() {
+            return false;
+        }
+        let asks = Asks { unsure, silent };
+        match what {
+            Guessed::Thing(x) => self.thing_waits(&asks, x),
+            Guessed::Place(l) if !l.within => self.place_waits(&asks, &l.cell),
+            // Many are named by a cube around them.
+            Guessed::Place(l) => {
+                let covers = |c: &CellKey| l.covers(&Lack { cell: *c, within: false });
+                let mut guessed = self.open.cells.keys().filter(|c| covers(c)).peekable();
+                let is_here = !self.here.coming().iter().any(covers);
+                is_here && guessed.peek().is_some() && guessed.all(|c| self.place_waits(&asks, c))
+            }
+        }
+    }
+}
+
+/// Those who might know better than whoever guesses something: who hasn't said that they don't, and who is silent.
+struct Asks<'a> {
+    unsure: &'a BTreeSet<MemberKey>,
+    silent: &'a BTreeSet<MemberKey>,
+}
+
+impl Asks<'_> {
+    /// Whether there is anybody among `who` who might, and all of them are silent.
+    fn are_silent(&self, who: impl IntoIterator<Item = MemberKey>) -> bool {
+        let mut might = who.into_iter().filter(|m| !self.unsure.contains(m)).peekable();
+        might.peek().is_some() && might.all(|m| self.silent.contains(&m))
+    }
 }
 
 /// What somebody has: their range, and the cells they are linked to elsewhere (world-model.md 3.5b).
@@ -227,6 +304,102 @@ impl Has<'_> {
 }
 
 impl Parts {
+    fn is_coming(&self, c: &CellKey) -> bool {
+        self.here.known(c).is_some_and(|k| k.state == CellState::Coming)
+    }
+
+    /// Whether `c` is old here, and only somebody silent could still say how it is: they are there, or were after the frame that it is right as of.
+    fn is_theirs(&self, asks: &Asks, c: &CellKey) -> bool {
+        let there = self.presences.in_cell(c).map(|(m, _)| m);
+        let unheard = || self.old.as_ref().map(|o| o.unheard(c)).unwrap_or_default();
+        !self.is_coming(c) && self.is_old(c) && asks.are_silent(there.chain(unheard()))
+    }
+
+    fn thing_waits(&self, asks: &Asks, x: ObjectId) -> bool {
+        // For something that isn't here at all: that may still come.
+        if self.open.away.contains(&x) {
+            return false;
+        }
+        let Some(on) = self.leans.get(&x) else {
+            return self.cells.places.cell(x).is_some_and(|c| self.is_theirs(asks, &c));
+        };
+        // As [`World::is_all_said`], but for whom it waits. If for nobody, it ends by itself.
+        let mut waits = false;
+        for (c, who) in on.who() {
+            if self.is_coming(c) {
+                return false;
+            }
+            if !self.is_old(c) || self.right_up_to(c) >= on.last() {
+                continue;
+            }
+            let owes = |m: &MemberKey| self.words.get(m).is_none_or(|w| *w < on.last());
+            if !asks.are_silent(who.iter().copied().filter(owes)) {
+                return false;
+            }
+            waits = true;
+        }
+        waits
+    }
+
+    /// The same for a place that is a guess. It may be one only for the things that lay in it, and then it waits for whom those wait.
+    fn place_waits(&self, asks: &Asks, c: &CellKey) -> bool {
+        if self.is_theirs(asks, c) {
+            return true;
+        }
+        if !self.open.visited.contains(c) {
+            return false;
+        }
+        let there = self.open.been.iter().filter(|(x, b)| b.cells.contains(c) && self.open.things.contains_key(x));
+        let mut there = there.map(|(x, _)| *x).peekable();
+        there.peek().is_some() && there.all(|x| self.thing_waits(asks, x))
+    }
+
+    /// [`World::right_up_to`].
+    fn right_up_to(&self, c: &CellKey) -> Frame {
+        let since = match self.here.known(c).map(|k| k.state) {
+            Some(CellState::Whole { since } | CellState::Started { since }) => since,
+            _ => Frame(0),
+        };
+        self.old.as_ref().map_or(since, |o| o.right(c, since, self.all_right, &self.words))
+    }
+
+    /// Whether `me` knows how `x` is, by where they are and what is here of it, as long as that isn't old.
+    fn is_in_reach(&self, me: &MemberKey, x: ObjectId) -> bool {
+        let sure = |c: &CellKey| crate::still::is_sure(&self.here, (&self.stones, self.before), &self.presences, me, c);
+        if !self.cells.places.cell(x).is_none_or(|c| sure(&c)) {
+            return false;
+        }
+        match self.cells.places.home(x) {
+            Some(_) => true,
+            None => self.here.is_all() || self.stones.has(&x),
+        }
+    }
+
+    /// Whether `x` is only a copy here, or gone from a place that is old itself.
+    fn is_copy_or_left_one(&self, x: ObjectId) -> bool {
+        let went_from = || self.stones.cell_of(&x).filter(|_| self.cells.places.home(x).is_none());
+        let left_old = || went_from().is_some_and(|c| self.old.as_ref().is_some_and(|o| o.place(&c)));
+        self.told.is_some() && (self.is_only_copy(x) || left_old())
+    }
+
+    /// [`World::is_only_copy`].
+    fn is_only_copy(&self, x: ObjectId) -> bool {
+        let is_told = || self.told.as_ref().is_some_and(|t| t.contains(&x));
+        self.old.as_ref().is_some_and(|o| o.runs_elsewhere(x)) && !is_told()
+    }
+
+    fn as_they_are(&self, cells: &BTreeSet<CellKey>, guess: &BTreeSet<CellKey>) -> Vec<CellIs> {
+        let is = |cell: &CellKey| CellIs {
+            cell: *cell,
+            hash: Cubes::get(self.cells.cells.as_ref(), cell).map_or(Hash::ZERO, |w| w.hash),
+            // That nothing of a place on its way is here says nothing of what lies there, nor does what only stands in for it.
+            sure: !guess.contains(cell)
+                && self.here.has(cell)
+                && !crate::still::stands_in(&self.here, &self.presences, cell),
+        };
+        cells.iter().map(is).collect()
+    }
+
     /// The cells of which something is a guess, or that one lies in. As many as there are guesses.
     fn guessed_cells(&self) -> BTreeSet<CellKey> {
         let places = &self.cells.places;
@@ -234,9 +407,34 @@ impl Parts {
     }
 
     fn has(&self, who: &MemberKey) -> Option<Has<'_>> {
-        let links = self.presences.links(who).map(|(c, _)| c).collect();
-        self.presences.range(who).map(|range| Has { range, links })
+        has_of(&self.presences, who)
     }
+}
+
+fn has_of<'a>(presences: &'a Presences, who: &MemberKey) -> Option<Has<'a>> {
+    let links = presences.links(who).map(|(c, _)| c).collect();
+    presences.range(who).map(|range| Has { range, links })
+}
+
+/// What of `has` is missing `here`, or a guess.
+fn lacked(Has { range, links }: &Has<'_>, open: &Open, here: &Here) -> Vec<Lack> {
+    let has = |c: &CellKey| range.holds(c) || links.contains(c);
+    let guessed = open.cells.keys().filter(|c| has(c)).map(|&cell| Lack { cell, within: false });
+    let mut lacks: Vec<Lack> = guessed.collect();
+    // A place they are linked to is that one cell, without the smaller ones in it.
+    lacks.extend(links.iter().filter(|c| !here.has(c)).map(|&cell| Lack { cell, within: false }));
+    match here.all_from() {
+        None => {}
+        Some(_) if range.is_everywhere() => lacks.push(Lack { cell: EVERYTHING, within: true }),
+        Some(_) => {
+            let counted = here.lacks_in(range);
+            if lacks.is_empty() {
+                return counted.to_vec();
+            }
+            lacks.extend(counted.iter());
+        }
+    }
+    outermost(lacks)
 }
 
 /// Whether both have `cell`, and neither misses anything there.
@@ -246,6 +444,11 @@ fn both_hold(a: &Has, b: &Has, cell: &CellKey, left: &[Lack]) -> bool {
 }
 
 impl World {
+    /// The places that `me` should have in this very state and doesn't, as a statement of it names them ([`Part::lacks`]). It takes nothing that has to be worked out first.
+    pub fn lacks_of(&self, me: &MemberKey) -> Vec<Lack> {
+        has_of(&self.presences(), me).map_or_else(Vec::new, |has| lacked(&has, &self.open, &self.here))
+    }
+
     /// What a statement of this state takes, once its root has been taken; `None` in a world that is there whole for
     /// everybody.
     pub fn parts(&self) -> Option<Parts> {
@@ -258,7 +461,15 @@ impl World {
             presences: self.presences(),
             here: self.here.clone(),
             open: self.open.clone(),
+            leans: self.leaning_by(),
+            astray: Arc::clone(&self.old.astray),
             stones: self.tombstones.clone(),
+            before: self.steps_before(),
+            old: Some(self.was_old()),
+            told: self.holds_all().map(|_| self.near_and_told().1),
+            late: Arc::clone(&self.old.late),
+            all_right: self.is_all_right_as_of(),
+            words: self.all_words(),
         })
     }
 
@@ -267,7 +478,11 @@ impl World {
         let mut h = Hasher::new("pe.stated.common.v1");
         h.write_len_prefixed(&self.config_bytes());
         for t in COMMON {
-            h.write_u8(t).write_len_prefixed(&table_record(&self.entries_of_no_object(t)));
+            h.write_u8(t);
+            match self.dated_hash(t) {
+                Some(hash) => h.write(&hash.0),
+                None => h.write_len_prefixed(&table_record(&self.entries_of_no_object(t))),
+            };
         }
         h.finish()
     }
@@ -295,7 +510,6 @@ mod tests {
     use super::*;
     use crate::here::{CellState, Known};
     use crate::{BlobStore, GENESIS};
-    use pe_core::Frame;
     use pe_core::coords::{Offset, Pos};
     use pe_seams::cubes::cubes_hashed;
     use pe_seams::presence::{Centres, Event, Reach, Trail};
@@ -414,6 +628,57 @@ mod tests {
         Arc::make_mut(&mut w.open).cells.remove(&cell(7));
         let settled = w.parts().expect("a part");
         assert_eq!(named(settled.changed(Some(&guess))), [(7, true, true)]);
+        // Once the frame can't be stated any more, all else that is asked of it has the same answer without the map of what is here.
+        let back = guess.for_looking_back().expect("a leaner one");
+        assert_eq!(named(settled.changed(Some(&*back))), [(7, true, true)]);
+        assert!(!guess.cells(&ME, &YOU, &[]).is_empty() && back.cells(&ME, &YOU, &[]) == guess.cells(&ME, &YOU, &[]));
+        assert_eq!((back.common(), back.thing(oid(5))), (guess.common(), guess.thing(oid(5))));
+        // But not what changed in it itself: only the full part knows that the place at 12 wasn't here.
+        assert!(
+            named(back.changed(None)).iter().any(|c| c.0 == 12)
+                && !named(guess.changed(None)).iter().any(|c| c.0 == 12)
+        );
+        for c in (0..20).map(cell) {
+            let lack = Lack { cell: c, within: false };
+            assert_eq!(back.alone(&ME, &c), guess.alone(&ME, &c));
+            assert_eq!(back.has_all(&YOU, &ME, &lack), guess.has_all(&YOU, &ME, &lack));
+        }
+    }
+
+    /// (The lost marks' game, @domain-eng) Nobody is sure of a place that is on its way: that nothing of it is here says nothing of what lies there. It is named all the same, so whoever has it otherwise asks for it and
+    /// doesn't take this player's silence for "nothing has changed there" (@world-model). An empty one that is here is sure. Red with a place on its way as sure as any: two who both waited for the same place each heard
+    /// from the other that it was empty there too, and had it for certain, with nothing in it.
+    #[test]
+    fn nobody_is_sure_of_a_place_that_is_on_its_way() {
+        let mut w = row(4);
+        stand(&mut w, 1.0, 33.0);
+        let asked: BTreeSet<CellKey> = [2, 9, 12].map(cell).into();
+        let named = |w: &World| -> Vec<_> {
+            let all = w.parts().expect("a part").cells_as_they_are(&asked);
+            all.iter().map(|c| (c.cell.c[0], c.hash != Hash::ZERO, c.sure)).collect()
+        };
+        assert_eq!(named(&w), [(2, true, true), (9, false, true), (12, false, true)]);
+        let mut here = Here::only_from(-4);
+        let known = |state| Known { state, within: false };
+        [2, 12].into_iter().for_each(|c| here.set(cell(c), known(CellState::Whole { since: Frame(0) })));
+        here.set(cell(9), known(CellState::Coming));
+        w.set_here(here);
+        assert_eq!(named(&w), [(2, true, true), (9, false, false), (12, false, true)]);
+    }
+
+    /// Nor of one in which an older copy, or nothing, only stands in, since nobody could give the place. Where somebody is, that is how it goes on, and they are sure of it. Red with a stand-in as sure as any.
+    #[test]
+    fn nobody_is_sure_of_a_place_that_something_stands_in_for() {
+        let mut w = row(4);
+        stand(&mut w, 1.0, 33.0);
+        let asked: BTreeSet<CellKey> = [2, 9].map(cell).into();
+        assert_eq!([2, 9].map(|c| w.presences().runs([cell(c)])), [true, false], "it tests nothing");
+        let mut here = Here::only_from(-4);
+        let started = Known { state: CellState::Started { since: Frame(0) }, within: false };
+        asked.iter().for_each(|c| here.set(*c, started));
+        w.set_here(here);
+        let all = w.parts().expect("a part").cells_as_they_are(&asked);
+        assert_eq!(all.iter().map(|c| (c.cell.c[0], c.sure)).collect::<Vec<_>>(), [(2, true), (9, false)]);
     }
 
     /// How long the first question takes on the simulation's thread, each thing in a cell of its own, and one in a world where one changed.
@@ -508,7 +773,115 @@ mod tests {
         assert_eq!(parts.lacks(&ME), [Lack { cell: cell(10), within: false }]);
         assert!(parts.lacks(&YOU).is_empty(), "it isn't in their range");
         assert_eq!(parts.open(), [(oid(11), Some(cell(10)))]);
-        assert!(!parts.knows(oid(11)) && parts.knows(oid(12)));
+        assert!(!parts.knows(&ME, oid(11)) && parts.knows(&ME, oid(12)));
+        // It went from there, and nobody has said where to. Red with only its place asked about.
+        assert!(w.has_surely(&ME, oid(12)));
+        w.are_astray([(oid(12), None)], Frame(4));
+        assert!(!w.has_surely(&ME, oid(12)) && !w.parts().expect("a part").knows(&ME, oid(12)));
+
+        // Boxes 14 and 15 lie in cells 13 and 14, where nobody is, and box 17 where `YOU` is. `ME` hears of all that comes to where nobody is, but only since they came.
+        // The home was played before, and the marks of cells count all steps there have been.
+        let with = |f: u64, stands: u64| {
+            let mut w = row(20);
+            w.set_steps_before(50_000);
+            w.stands_from(&[cell(13)], 50_000 + stands);
+            // `ME` came at frame 1, and walked from ten cells farther on.
+            let mut t = Trail::new(60, Frame(0), Presences::default());
+            t.add(Frame(0), 0, Event::Reach { reach: Reach::NEAR, members: vec![YOU] });
+            for (at, who, x) in [(1, ME, 20), (1, YOU, 17), (4, ME, 10)] {
+                let centres = Centres::of(pos(f64::from(x) * 32.0 + 1.0), -5).expect("a place");
+                t.add(Frame(at), at, Event::Signed { who, centres, jumps: false });
+            }
+            w.present.at = t.at(Frame(4));
+            let mut here = Here::only_from(-4);
+            let known = Known { state: CellState::Whole { since: Frame(f) }, within: false };
+            (0..20).for_each(|x| here.set(cell(x), known));
+            w.set_here(here);
+            let since = w.presences().range(&ME).expect("signed").told_since();
+            (since, w.parts().expect("a part"))
+        };
+        let since = with(0, 0).0;
+        let knows = |f: u64, n: u128| with(f, 0).1.knows(&ME, oid(n));
+        assert!(!with(4, 5).1.knows(&ME, oid(14)) && with(5, 5).1.knows(&ME, oid(14)), "somebody was in it until then");
+        assert!([13, 14, 15].iter().all(|n| knows(since.0, *n)), "in range, and where nobody is");
+        assert!(since.0 > 0 && !knows(since.0 - 1, 14) && knows(since.0 - 1, 13), "an older copy counts only in range");
+        assert!(!knows(since.0, 17), "nobody tells them what somebody else does there");
+
+        // Of what went only a trace is left after a while: it is known to be gone, in a part as well. Red with only whole marks counted.
+        let trace = crate::stones::Trace { by: crate::GENESIS.entry, frame: Frame(3), ends: Frame(9_000), cell: None };
+        Arc::make_mut(&mut w.tombstones).leave(oid(98), trace);
+        w.set_here(Here::only_from(-4));
+        // Also if it was gone from its place before that, and nobody had said where to.
+        w.are_astray([(oid(98), None)], Frame(2));
+        let parts = w.parts().expect("a part");
+        assert!(parts.knows(&ME, oid(98)) && !parts.knows(&ME, oid(99)));
+    }
+
+    /// What [`Part::lacks`] says, by one look for each cell in range: what is stated is signed, so it has to be this to the bit.
+    fn lacks_cell_by_cell(p: &Parts, me: &MemberKey) -> Vec<Lack> {
+        let Some(Has { range, links }) = p.has(me) else { return Vec::new() };
+        let has = |c: &CellKey| range.holds(c) || links.contains(c);
+        let one = |cell: &CellKey| Lack { cell: *cell, within: false };
+        let mut lacks: Vec<Lack> = p.open.cells.keys().filter(|c| has(c)).map(one).collect();
+        lacks.extend(links.iter().filter(|c| !p.here.has(c)).map(one));
+        let mut partly = BTreeSet::new();
+        for level in range.floor()..p.here.all_from().expect("a part") {
+            for cell in range.cells(level) {
+                let (here, below) = (p.here.has(&cell), partly.contains(&cell));
+                if here || below {
+                    partly.insert(CellKey { level: level + 1, c: cell.c.map(|c| c >> 1) });
+                }
+                if !here {
+                    lacks.push(Lack { cell, within: !below });
+                }
+            }
+        }
+        outermost(lacks)
+    }
+
+    /// In any map, for any range up to the widest, with guesses and links, a statement names the same places as one look for each cell
+    /// does, also after a change in place, after a step and once more without either. Red with the kept answer given for another range or
+    /// for the map from before a change, and with a cube named whole though something in it is here.
+    #[test]
+    fn a_statement_lacks_what_each_cell_by_itself_says() {
+        use crate::here::levels::tests::{change, random, some, walks};
+        let (mut named, mut partly, mut alone) = (0, 0, 0);
+        for seed in 0..90u64 {
+            let cells = [1, 2, 3, 4, 8][if seed < 84 { seed as usize % 4 } else { 4 }];
+            let mut next = random(seed + 1);
+            let range = walks(&mut next, cells, -5);
+            let mut w = row(1);
+            stand(&mut w, 0.0, 0.0);
+            let mut parts = w.parts().expect("a part");
+            parts.here = some(&mut next, &range);
+            let mut around = range;
+            for _ in 0..6 {
+                match next(3) {
+                    0 => change(&mut next, &mut parts.here, &around),
+                    1 => around = walks(&mut next, cells, -5),
+                    _ => {}
+                }
+                let any = |next: &mut dyn FnMut(u64) -> u64| {
+                    let c: [i128; 3] = std::array::from_fn(|_| i128::from(next(12)) - 6);
+                    CellKey { level: -5 + next(3) as i32, c }
+                };
+                let mut t = Trail::new(60, Frame(0), Presences::default());
+                t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(cells), members: vec![ME] });
+                let centres = around.centres().expect("somewhere").clone();
+                t.add(Frame(1), 1, Event::Signed { who: ME, centres, jumps: false });
+                let links: BTreeSet<CellKey> = (0..next(4)).map(|_| any(&mut next)).collect();
+                t.add(Frame(2), 2, Event::Linked { who: ME, cells: links.into_iter().collect() });
+                parts.presences = t.at(Frame(2));
+                let open = Arc::make_mut(&mut parts.open);
+                open.cells = (0..next(4)).map(|_| (any(&mut next), Frame(1))).collect();
+                let lacks = parts.lacks(&ME);
+                assert_eq!(lacks, lacks_cell_by_cell(&parts, &ME), "seed {seed}, {cells} cells");
+                named += lacks.len();
+                partly += lacks.iter().filter(|l| !l.within).count();
+                alone += parts.presences.links(&ME).count();
+            }
+        }
+        assert!(named > 5_000 && partly > 500 && alone > 300, "{named}, {partly}, {alone}");
     }
 
     /// (Isolation Invariance) What two share costs what is in both their ranges, not what the world holds.

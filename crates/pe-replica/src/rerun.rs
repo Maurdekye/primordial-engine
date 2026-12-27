@@ -26,6 +26,7 @@ use pe_physics::Keyframe;
 use pe_seams::{CutRef, Frame, Hash, SignedEntry};
 
 use crate::offloop::{OffLoop, OffLoopError};
+use crate::replica::notes::Close;
 use crate::ring::Policy;
 use crate::vector::Vector;
 use crate::world::{WorldModel, apply_order};
@@ -216,7 +217,7 @@ impl Shared {
 /// A job on a thread of its own (P3): it builds its copy from the seed there, then steps one frame at a time, taking
 /// what the live thread sent between frames and publishing where it is after each. The live thread never waits on a
 /// step: it only queues and reads, under locks held for a copy at most. `on_start` runs first on the new thread (the
-/// app lowers its priority there, so the live frame wins when cores are short; pe-replica itself has no OS code).
+/// app has it step back behind the live frame there, where that still leaves it its share; pe-replica itself has no OS code).
 /// Dropping it stops the thread; with a [`Reaper`] it doesn't wait for it (the thread ends its step, frees the copy and
 /// exits by itself, 8 ms for a 180 s history's copy), else it joins it.
 pub struct ThreadedJob {
@@ -1044,6 +1045,10 @@ pub struct Swap<S> {
     /// P6: the copy's own saved states below the swap frame (world save, physics keyframe, vector), and the copy's
     /// physics registry, which those images are written against: the follow-up's bases.
     pub(crate) states: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+    /// Those of them that stay for whoever fell silent ([`RerunJob::with_close`]).
+    pub(crate) close: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
+    /// Its states of the newest frames it stated a part of, those that others are given cells from.
+    pub(crate) stated: Vec<(Frame, S, Arc<Keyframe>, Vector)>,
     pub(crate) registry: pe_physics::RegistrySnapshot,
     /// With masked jobs on, the copy's entry log below T: the history it re-stepped, which replaces the live log's
     /// there (L4's seeds read the replaced history exactly, @engine-architect's C1).
@@ -1184,6 +1189,11 @@ pub struct RerunJob<W: WorldModel + Clone> {
     cost: JobCost,
     started: Option<std::time::Instant>,
     windows_before: [u64; 2],
+    /// Which states it passes the live line keeps for whoever fell silent, whatever a follow-up needs; and those.
+    close: Close,
+    close_states: BTreeMap<Frame, CopyState<W::Saved>>,
+    /// The states of the newest frames it stated a part of ([`Swap::stated`]).
+    stated: BTreeMap<Frame, CopyState<W::Saved>>,
 }
 
 impl<W: WorldModel + Clone> RerunJob<W> {
@@ -1224,9 +1234,28 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             cost: JobCost::default(),
             started: None,
             windows_before: [0; 2],
+            close: Close::default(),
+            close_states: BTreeMap::new(),
+            stated: BTreeMap::new(),
         };
         job.keep_state();
         job
+    }
+
+    /// (Regions, step 4) The states that stay for whoever fell silent. Their silence is noticed only after some seconds, and what happened since then is
+    /// stepped again here: without these there would be none of just that time (@chunks-reviewer).
+    pub(crate) fn with_close(mut self, close: Close) -> Self {
+        self.close = close;
+        self.keep_first_close_state();
+        self
+    }
+
+    /// The one it begins at is often the last from before a parting, and it doesn't step past that.
+    fn keep_first_close_state(&mut self) {
+        let at = self.copy.frame();
+        if self.close.stays(at) && self.states.contains_key(&at) {
+            self.keep_close_state(at);
+        }
     }
 
     /// Its seed started at `started`, the live thread's mask start took `mask_start_ns`, and the build is done now
@@ -1426,8 +1455,11 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.passed.retain(|f, _| *f <= at);
         self.parts.retain(|f, _| *f <= at);
         self.states.clear();
+        self.close_states.clear();
+        self.stated.clear();
         self.restarts += 1;
         self.keep_state();
+        self.keep_first_close_state();
         Ok(())
     }
 
@@ -1618,6 +1650,12 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             if at.0.is_multiple_of(self.every) {
                 self.keep_state();
             }
+            if self.close.stays(at) {
+                self.keep_close_state(at);
+            }
+            if self.parts.contains_key(&at) {
+                self.keep_stated(at);
+            }
         }
         self.close_mark(&mut mark);
         let frame = self.copy.frame();
@@ -1666,6 +1704,10 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let digests = crate::outcomes::digests(records.iter().map(|(r, _)| (r.frame, &r.entry, &r.outcome)));
         let states =
             (self.states.range(..at)).map(|(f, s)| (*f, s.world.clone(), s.image.clone(), s.vector.clone())).collect();
+        let close = std::mem::take(&mut self.close_states).into_iter().filter(|(f, _)| *f < at);
+        let close = close.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
+        let stated = std::mem::take(&mut self.stated).into_iter().filter(|(f, _)| *f < at);
+        let stated = stated.map(|(f, s)| (f, s.world, s.image, s.vector)).collect();
         let entry_log = self.copy.replica().entry_log().map(|l| l.slice(Frame(0), at));
         let root_log = self.copy.replica().root_log().map(|l| l.slice(Frame(0), Frame(at.0 + 1)));
         // F3 (i): a copy that chased masked may have logged other couplings than a whole re-step (its restores put
@@ -1685,6 +1727,8 @@ impl<W: WorldModel + Clone> RerunJob<W> {
             digests,
             acts,
             states,
+            close,
+            stated,
             registry,
             entry_log,
             root_log,
@@ -1752,7 +1796,27 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let window = Frame(self.copy.frame().0.saturating_sub(self.every.saturating_mul(self.window as u64)));
         if let Some(oldest) = self.states.keys().copied().find(|k| Some(*k) == pinned || *k >= window) {
             self.entries.retain(|f, _| *f >= oldest);
-            self.copy.keep_near_from(oldest);
+            let states = &self.states;
+            self.copy.keep_near_from(oldest, |f| states.contains_key(&f));
+        }
+    }
+
+    /// The one of the same frame that it keeps for itself, if there is one: a state costs what moved since the last.
+    fn keep_close_state(&mut self, at: Frame) {
+        let own = self.states.get(&at).map(|s| (s.world.clone(), s.image.clone()));
+        let Some((world, image)) = own.or_else(|| self.copy.save_state()) else { return };
+        let vector = self.copy.replica().vector().clone();
+        self.close_states.insert(at, CopyState { world, image, vector });
+    }
+
+    /// The one of a frame that it stated a part of just now, as many as the live line keeps for others.
+    fn keep_stated(&mut self, at: Frame) {
+        let own = self.states.get(&at).map(|s| (s.world.clone(), s.image.clone()));
+        let Some((world, image)) = own.or_else(|| self.copy.save_state()) else { return };
+        let vector = self.copy.replica().vector().clone();
+        self.stated.insert(at, CopyState { world, image, vector });
+        while self.stated.len() > crate::replica::GIVEN {
+            self.stated.pop_first();
         }
     }
 
@@ -1819,6 +1883,7 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         self.mstates.retain(|k, _| *k < g);
         self.passed.retain(|k, _| *k <= g);
         self.parts.retain(|k, _| *k <= g);
+        self.stated.retain(|k, _| *k < g);
         let m = self.mask.as_mut().expect("masked");
         m.restepped += f.0 + 1 - g.0;
         match rewound {
@@ -1868,6 +1933,9 @@ impl<W: WorldModel + Clone> RerunJob<W> {
         let state = self.states.get(&k).expect("a kept state");
         self.copy.restore_state(k, &state.world, &state.image, &state.vector)?;
         self.states.retain(|f, _| *f <= k);
+        self.close_states.retain(|f, _| *f <= k);
+        // Something may have come in at this very frame.
+        self.stated.retain(|f, _| *f < k);
         self.passed.retain(|f, _| *f <= k);
         self.parts.retain(|f, _| *f <= k);
         self.restarts += 1;
