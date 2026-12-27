@@ -1,0 +1,21 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "13f67347c1225e22f989d013d4db5b685e4c1a88",
+   "args": [
+    "test",
+    "-p",
+    "pe-app",
+    "--release",
+    "--lib",
+    "--",
+    "--nocapture",
+    "sim::tests::throws_try"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
