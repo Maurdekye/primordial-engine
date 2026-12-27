@@ -1,0 +1,19 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "f5aac3f40b5dbd4ac221ff5166c12e329ff1ec4e",
+   "args": [
+    "test",
+    "-p",
+    "pe-agree",
+    "--lib",
+    "--",
+    "node_tests::numbers::whoever_is_cut_off_from_everybody_has_nobody_pass_anything_on"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
