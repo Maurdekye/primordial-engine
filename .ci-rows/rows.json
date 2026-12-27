@@ -1,0 +1,50 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "2e6a4258baf1afd1b78bae620c9d9082e22cd60f",
+   "crates": [
+    "pe-physics",
+    "pe-seams",
+    "pe-world",
+    "pe-replica",
+    "pe-diverge",
+    "pe-app",
+    "pe-api",
+    "pe-agree"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "d566eaaa86bccf160c501250c89834a6da825383",
+   "crates": [
+    "pe-app"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "check 3",
+   "kind": "check",
+   "platform": "windows-x64",
+   "tree": "d566eaaa86bccf160c501250c89834a6da825383",
+   "crates": [
+    "pe-app"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t2.patch"
+  }
+ ]
+}
