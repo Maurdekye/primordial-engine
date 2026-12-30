@@ -2945,13 +2945,9 @@ impl NetHook for MemberHook {
                 _ => {}
             }
         }
-        // A joiner has caught up once this member holds a frame signature of its: a pair of its compared at a frame.
-        let pairs = agree.pair_states();
-        let signed = |k: MemberKey| {
-            use pe_seams::PairState::{CatchingUp, Unknown};
-            (pairs.iter())
-                .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
-        };
+        // A joiner has caught up once this member holds a frame signature of its from after its `Admit`.
+        let caught_up = crate::join::signed_here(agree);
+        let signed = |k: MemberKey| caught_up.get(&k).copied();
         i.have_stated(&|k| agree.newest_stated(k));
         i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
         let members = agree.present();

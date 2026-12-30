@@ -102,6 +102,8 @@ pub struct Counts {
     pub back: Frame,
     /// As [`Heads::next`], of the same moment.
     pub next: Frame,
+    /// Below which frame the author states nothing ([`crate::statements::Statements::states_from`]): the one after `next` for as long as they load the domain, and from then on it stays.
+    pub states: Frame,
     /// To whom, the frame at which they came in, and how many. At most [`MAX_COUNTED`].
     pub sent: Vec<(MemberKey, Frame, u64)>,
     pub sig: Signature,
@@ -112,7 +114,7 @@ pub const MAX_COUNTED: usize = 64;
 
 /// What a [`Counts`]' author signs: a domain tag, the line, then the counts without their signature.
 pub fn counts_signing_bytes(line: LineId, c: &Counts) -> Vec<u8> {
-    let mut w = W(b"pe.agree.counts.v1".to_vec());
+    let mut w = W(b"pe.agree.counts.v2".to_vec());
     w.b32(&line.0.0);
     w.counts(c);
     w.0
@@ -428,6 +430,7 @@ impl W {
         self.b32(&c.author.0);
         self.u64(c.back.0);
         self.u64(c.next.0);
+        self.u64(c.states.0);
         self.u32(c.sent.len() as u32);
         for (to, came_in, sent) in &c.sent {
             self.b32(&to.0);
@@ -949,10 +952,11 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
         }
         T_COUNTS => {
             let (author, back, next) = (MemberKey(r.b32()?), Frame(r.u64()?), Frame(r.u64()?));
+            let states = Frame(r.u64()?);
             let n = r.count(MAX_COUNTED)?;
             let one = |r: &mut R| Ok((MemberKey(r.b32()?), Frame(r.u64()?), r.u64()?));
             let sent = (0..n).map(|_| one(&mut r)).collect::<Result<_, DecodeError>>()?;
-            Wire::Counts(Counts { author, back, next, sent, sig: r.sig()? })
+            Wire::Counts(Counts { author, back, next, states, sent, sig: r.sig()? })
         }
         T_FETCH_ACTS => {
             let (nr, from, to) = (r.u32()?, Frame(r.u64()?), Frame(r.u64()?));
@@ -1292,7 +1296,14 @@ mod tests {
 
     fn counts() -> Counts {
         let sent = vec![(MemberKey([1; 32]), Frame(0), 12), (MemberKey([2; 32]), Frame(640), 0)];
-        Counts { author: MemberKey([3; 32]), back: Frame(7), next: Frame(900), sent, sig: Signature([8; 64]) }
+        Counts {
+            author: MemberKey([3; 32]),
+            back: Frame(7),
+            next: Frame(900),
+            states: Frame(30),
+            sent,
+            sig: Signature([8; 64]),
+        }
     }
 
     #[test]
@@ -1300,10 +1311,11 @@ mod tests {
         let line = LineId(Hash::of("t", b"line"));
         let first = counts_signing_bytes(line, &counts());
         type Change = fn(&mut Counts);
-        let changes: [Change; 6] = [
+        let changes: [Change; 7] = [
             |c| c.author = MemberKey([4; 32]),
             |c| c.back = Frame(8),
             |c| c.next = Frame(901),
+            |c| c.states = Frame(31),
             |c| c.sent[0].2 += 1,
             |c| c.sent[1].1 = Frame(0),
             |c| c.sent.truncate(1),

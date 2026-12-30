@@ -18,6 +18,7 @@ use pe_world::script::{
     Author, IdleScript, Kind, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME,
     attest_window, pack_source, quorum, script_component_id, tag_desc,
 };
+use pe_world::test_util::stand_at;
 use pe_world::{
     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
 };
@@ -1553,6 +1554,82 @@ fn a_failure_is_one_per_voter_superseded_by_a_success_and_refused_after_one() {
         refused(&run_at(&mut g.w, &mut c, &failed_of(&t, BuildFailure::Compile), 2)),
         Reason::Invalid { .. }
     ));
+}
+
+/// A world of `n` members where only what is near somebody runs. Those of `there` are there since frame 1.
+fn some_there(n: u32, there: &[usize]) -> World {
+    let keys = TestKeys::new(1, n);
+    let mut w = fx().w;
+    for k in keys.sorted_keys() {
+        w.set_member(k, perm::EDITOR);
+    }
+    let stand: Vec<_> = there.iter().map(|i| (keys.key(*i), Pos::ORIGIN)).collect();
+    stand_at(&mut w, 2, &stand, Frame(1));
+    w
+}
+
+/// Whether the first member's new version starts at the end of the frame in which it and each of `build` built it.
+fn starts(w: &World, build: &[usize]) -> bool {
+    let (mut w, keys, t) = (w.clone(), TestKeys::new(1, 6), stamped(first(1, 1), 5));
+    ok(&run_at(&mut w, &mut EntryBuilder::new(&keys, 0), &t, 5));
+    for i in build {
+        ok(&run_at(&mut w, &mut EntryBuilder::new(&keys, *i), &attest_of(&t), 5));
+    }
+    w.end_frame(Frame(5)).activated.len() == 1
+}
+
+/// (@engine-architect) Four are on the list. The third's game has crashed, and the fourth was let in and never got in. The first
+/// two start a new version all the same: the fourth doesn't count. Somebody who has been there counts on, though no time runs
+/// because of them any more: they may be on the other side of a cut, and start a version there. In a world that runs whole for
+/// everybody all count. Red with all members counted, and with only those counted because of whom time runs.
+#[test]
+fn whoever_never_got_in_doesnt_count_for_a_new_version() {
+    let keys = TestKeys::new(1, 4);
+    let mut w = some_there(4, &[0, 1, 2]);
+    w.end_presence(keys.key(2));
+    assert!(starts(&w, &[1]), "two of the three who have been here");
+    let mut w = some_there(4, &[0, 1, 2, 3]);
+    assert!(!starts(&w, &[1]), "the fourth is here");
+    assert!(starts(&w, &[1, 3]), "and counts");
+    for i in [2, 3] {
+        w.end_presence(keys.key(i));
+    }
+    assert!(!starts(&w, &[1]), "both were here, and may only be cut off");
+    let mut whole = fx().w;
+    for k in keys.sorted_keys() {
+        whole.set_member(k, perm::EDITOR);
+    }
+    assert!(!starts(&whole, &[1]), "in a world that runs whole");
+}
+
+/// Somebody who isn't counted for a version comes in while it waits, and says that they have built it. That is refused and
+/// changes nothing: the version starts once one more of those counted has built it, and then it is theirs as well.
+#[test]
+fn whoever_comes_in_while_a_version_waits_doesnt_count_for_it() {
+    let keys = TestKeys::new(1, 4);
+    let by = |i| EntryBuilder::new(&keys, i);
+    let (mut w, t) = (some_there(4, &[0, 1, 2]), stamped(first(1, 1), 5));
+    ok(&run_at(&mut w, &mut by(0), &t, 5));
+    stand_at(&mut w, 2, &[(keys.key(3), Pos::ORIGIN)], Frame(6));
+    let before = w.pending()[&asset()].clone();
+    assert!(matches!(refused(&run_at(&mut w, &mut by(3), &attest_of(&t), 7)), Reason::Invalid { .. }));
+    assert_eq!(w.pending()[&asset()], before);
+    assert!(w.end_frame(Frame(7)).activated.is_empty());
+    ok(&run_at(&mut w, &mut by(1), &attest_of(&t), 8));
+    assert_eq!(w.end_frame(Frame(8)).activated.len(), 1);
+    assert_eq!(w.modules()[&asset()].activate_at, Frame(9));
+}
+
+/// The first one lets others in and is cut off at once, so for them the others aren't there yet. On the other side they are, and
+/// are enough to start a version of their own. So the first one alone can't. With only one other they can: that one alone
+/// couldn't. Red with everybody left out who hasn't been there.
+#[test]
+fn whoever_is_cut_off_from_newcomers_starts_no_version_alone() {
+    for n in 3..=6 {
+        assert!(!starts(&some_there(n, &[0]), &[]), "{n} on the list");
+    }
+    assert!(starts(&some_there(3, &[0, 1, 2]), &[1]), "two of three who are here do");
+    assert!(starts(&some_there(2, &[0]), &[]));
 }
 
 /// A failure for the asset's current version is a record only (logic.md 6.2 step 3): the log's statement that this

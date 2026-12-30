@@ -1,7 +1,9 @@
 //! Isolation Invariance (docs/refound-plan.md): what happens in one part of a world costs the same, however much else the
 //! world holds. A tower of 100 boxes stands with 0, 10 and 100 others like it that nothing touches, and the world rests, a
 //! box is grabbed and thrown, a wall is placed in frames that are stepped again, and the tower tips over, all in the
-//! game's own world type and settings. Two more worlds have a script, one of them on every box nobody touches.
+//! game's own world type and settings. Two more worlds have a script, one of them on every box nobody touches. And in two
+//! the boxes' ids are spread out as they are in play, where each is a hash: boxes built together then lie far apart in the
+//! world's trees, and a step copies more of a tree the more it holds.
 //!
 //! Times are too noisy on a shared machine, so the test counts the processor's instructions with valgrind's callgrind,
 //! which it starts on itself: that also sees a new loop over every object which no counter knows of. Each part of the
@@ -11,6 +13,7 @@
 //! - **What is left to do** shows in the slope between 10 and 100 other towers: instructions a frame for each box that
 //!   nobody touches.
 //! - **The fall must be the same** with 10 and with 100 others, body for body, or the slope compares two different falls.
+//!   Between the two kinds of ids it may differ: the solver goes by them.
 //! - **What it doesn't see:** memory. A copy of a large block takes few instructions, and a walk through scattered memory
 //!   takes longer than it counts. So the data read and written are printed too.
 //! - **Nor the rest of the game:** it steps the world and publishes it. The network, agreement, the files, the menus and
@@ -50,17 +53,22 @@ struct Case {
     others: u64,
     /// The world has a script, and each of the other towers' boxes has it.
     scripts: bool,
+    /// The boxes' ids are spread out like hashes, not counted up.
+    spread: bool,
 }
 
-const CASES: [Case; 5] = [
-    Case { others: 0, scripts: false },
-    Case { others: 10, scripts: false },
-    Case { others: 100, scripts: false },
-    Case { others: 0, scripts: true },
-    Case { others: 100, scripts: true },
+const PLAIN: Case = Case { others: 0, scripts: false, spread: false };
+const CASES: [Case; 7] = [
+    PLAIN,
+    Case { others: 10, ..PLAIN },
+    Case { others: 100, ..PLAIN },
+    Case { scripts: true, ..PLAIN },
+    Case { others: 100, scripts: true, ..PLAIN },
+    Case { spread: true, ..PLAIN },
+    Case { others: 100, spread: true, ..PLAIN },
 ];
 /// The worlds the goal compares, by their place in [`CASES`]: the tower alone, and the same with 100 times as many boxes.
-const GOALS: [(usize, usize); 2] = [(0, 2), (3, 4)];
+const GOALS: [(usize, usize); 3] = [(0, 2), (3, 4), (5, 6)];
 /// How much more the second may cost (the user's goal, 2026-12-22: "under 10 %").
 const MORE: f64 = 0.10;
 /// The worlds whose difference is a slope: both have others, so they take the same paths.
@@ -68,13 +76,16 @@ const SLOPE: (usize, usize) = (1, 2);
 
 impl std::fmt::Display for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}", self.others, if self.scripts { " with scripts" } else { "" })
+        let scripts = if self.scripts { " with scripts" } else { "" };
+        write!(f, "{}{scripts}{}", self.others, if self.spread { " with ids as in play" } else { "" })
     }
 }
 
-/// The child's world: how many other towers it has, and whether they have scripts. Set only for the runs under valgrind.
+/// The child's world: how many other towers it has, whether they have scripts, and whether the ids are spread out. Set only
+/// for the runs under valgrind.
 const ENV: &str = "PE_ISOLATION_OTHERS";
 const ENV_SCRIPTS: &str = "PE_ISOLATION_SCRIPTS";
+const ENV_SPREAD: &str = "PE_ISOLATION_SPREAD";
 /// The tower: 2 boxes deep (the way it falls, +X), 5 wide, 10 high, each of 0.3 m and 6.75 kg.
 const TOWER: [u64; 3] = [2, 5, 10];
 const BOXES: u64 = TOWER[0] * TOWER[1] * TOWER[2];
@@ -161,8 +172,18 @@ fn place(at: [f64; 3]) -> Transform {
     Transform::at(Pos::ORIGIN.checked_add(Offset(at)).expect("a place"))
 }
 
-fn a_box(w: &mut World, n: u64, at: [f64; 3]) -> ObjectId {
-    let id = ObjectId::from_u128((0xC0BEu128 << 64) | u128::from(n));
+/// Box `n`'s id: counted up, or with `spread` anywhere among all ids, as a hash is. The same `n` gets the same id in every
+/// world of its kind.
+fn box_id(n: u64, spread: bool) -> ObjectId {
+    let counted = (0xC0BEu128 << 64) | u128::from(n);
+    if !spread {
+        return ObjectId::from_u128(counted);
+    }
+    let hash = blake3::hash(&counted.to_be_bytes());
+    ObjectId::from_u128(u128::from_be_bytes(*hash.as_bytes().first_chunk().expect("32 bytes")))
+}
+
+fn a_box(w: &mut World, id: ObjectId, at: [f64; 3]) -> ObjectId {
     w.create(id, None, MemberKey::LOGIC, GENESIS).expect("a box");
     w.insert(id, place(at)).expect("its place");
     let body = RigidBody {
@@ -277,7 +298,7 @@ struct Scene {
 }
 
 /// Two players, a loose box, the tower that falls and `others` more, 47 m away and farther. Half of the others are laid
-/// before the one that falls and have lower ids, half after it, as in a world people built in.
+/// before the one that falls and have lower ids, half after it, as in a world people built in. (Spread ids have no order.)
 fn scene(case: Case) -> Scene {
     let others = case.others;
     let k = keys();
@@ -305,15 +326,16 @@ fn scene(case: Case) -> Scene {
     w.insert(floor, RigidBody::STATIC_DEFAULT).expect("its body");
     w.insert(floor, Collider { kind: shape_kind::BOX, size: [60.0, 0.5, 25.0], ..Collider::default() })
         .expect("its shape");
+    let id = |n| box_id(n, case.spread);
     let mut standing = Vec::new();
     let mut lay = |w: &mut World, k: u64| {
         let foot = [-57.0 + 6.0 * (k % 20) as f64, -55.0 - 5.0 * (k / 20) as f64];
         let base = if k < others / 2 { 3_000_000 } else { 5_000_000 } + 1_000 * k;
-        standing.extend((0..BOXES).map(|i| a_box(w, base + i, tower_box(i, foot))));
+        standing.extend((0..BOXES).map(|i| a_box(w, id(base + i), tower_box(i, foot))));
     };
     (0..others / 2).for_each(|k| lay(&mut w, k));
-    let falls = (0..BOXES).map(|i| a_box(&mut w, 4_000_000 + i, tower_box(i, FOOT))).collect();
-    let loose = a_box(&mut w, 4_500_000, LOOSE);
+    let falls = (0..BOXES).map(|i| a_box(&mut w, id(4_000_000 + i), tower_box(i, FOOT))).collect();
+    let loose = a_box(&mut w, id(4_500_000), LOOSE);
     (others / 2..others).for_each(|k| lay(&mut w, k));
     // Room for 100 pushes at once: a player's budget is 2 N s in a second.
     let settings = InputSettings { push_budget: 1_000_000, ..w.input_settings() };
@@ -556,8 +578,8 @@ fn the_counted_run() {
         println!("nothing to do: started without {ENV}");
         return;
     };
-    let scripts = std::env::var(ENV_SCRIPTS).is_ok();
-    let mut run = Run::new(Case { others: others.parse().expect("a number of towers"), scripts });
+    let [scripts, spread] = [ENV_SCRIPTS, ENV_SPREAD].map(|k| std::env::var_os(k).is_some());
+    let mut run = Run::new(Case { others: others.parse().expect("a number of towers"), scripts, spread });
     run.step_to(SPANS[0].1, None);
     callgrind(Ask::Start);
     assert!(run.r.physics().awake_body_count() <= 8, "the towers stand still by the first span");
@@ -624,6 +646,9 @@ fn count(case: Case, dir: &Path) -> Counted {
     if case.scripts {
         run.env(ENV_SCRIPTS, "1");
     }
+    if case.spread {
+        run.env(ENV_SPREAD, "1");
+    }
     let out = run
         .args(["--tool=callgrind", "--separate-threads=yes", "--cache-sim=yes", "--fair-sched=yes"])
         .arg("--instr-atstart=no")
@@ -656,7 +681,8 @@ fn count(case: Case, dir: &Path) -> Counted {
     Counted { spans: spans.iter().map(|p| p.3).collect(), threads: threads.into_values().collect(), said }
 }
 
-/// Each part of the run costs at most [`MORE`] more beside 100 other towers than alone, with scripts and without.
+/// Each part of the run costs at most [`MORE`] more beside 100 other towers than alone, with scripts and without, and with
+/// ids as in play.
 /// `PE_ISOLATION_RUNS` counts each world so many times and takes the least: two counts of one world were at most 1 % apart
 /// (run 51239535904), most of them not by one instruction.
 #[test]
@@ -746,8 +772,10 @@ fn cost_beside_other_towers() {
     }
     println!("{report}");
     let fall = |c: &Counted| c.said.iter().filter(|l| l.contains(" fall ")).cloned().collect::<Vec<_>>();
-    let alike = worlds.iter().flatten().all(|c| fall(c) == fall(&worlds[1][0]));
-    assert!(alike, "the tower must fall the same in every world, body for body (above)");
+    // The ids decide the order in which the solver takes the boxes, so each kind of ids has a fall of its own.
+    let first = |spread: bool| fall(&worlds[CASES.iter().position(|c| c.spread == spread).expect("such a world")][0]);
+    let alike = CASES.iter().zip(&worlds).all(|(case, world)| world.iter().all(|c| fall(c) == first(case.spread)));
+    assert!(alike, "the tower must fall the same in every world whose ids are of one kind, body for body (above)");
     // `error:` puts a line into the note a failed step leaves on GitHub (scripts/candidate_checks.sh, annotate).
     over.iter().for_each(|l| println!("error: {l}"));
     assert!(

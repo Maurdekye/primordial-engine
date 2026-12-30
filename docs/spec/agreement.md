@@ -126,7 +126,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
 - **Chains another member is merging** (M3 A8, 1c-4; S3 v1.33). A joiner that waits to take a merged world asks nobody for
   the chains it holds back (`Agreement::hold_fetch`); what comes of them unasked is taken in. `horizon_but_held` is the
   settled frame with those chains left out, and the members nothing has come from for 3 s: a second player still away doesn't
-  keep the joiner from the world that is there. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
+  keep the joiner from the world that is there. Left out as well is whoever a reported kick takes out, before this member has the
+  kick itself: they sign nothing more, so the frame would stay where they stopped. And what they did after the kick is missing in no world whose heads have
+  it, though this member still counts them (`Agreement::hear_of_members`): else it would turn every such world down for what it holds of
+  them. It is an upper bound to ask a world at, never one to sign or settle by. An entry below
   the base is told of once per chain and lower stamp (`BelowBase`), so holding one chain hides no other of its author's. In a domain of cells one that
   names where it acts isn't told of: whoever gave the base may never have been sent it, and it comes with the place (divergence.md 4.5i).
   (Rows in `node_tests/held_chains.rs`.) `Agreement::behind` names what a world lacks of each chain, by its heads, for the
@@ -203,7 +206,16 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     (the back-stamp rule), and a (seq, stamp) checkpoint for the first pruned entry, every 256th seq, each entry
     stamped over 60 frames after the previous pruned one (an idle gap), and each over 300 frames past the last
     checkpoint (a slow author). A read from a checkpoint to any pruned entry so crosses no idle gap and at most 300
-    frames (@engine-architect's M2, @neon-reviewer's High 1).
+    frames (@engine-architect's M2, @neon-reviewer's High 1). And the highest pruned seq that a world has stepped
+    (`ChainLog::served_floor`): what a member still did after it was taken out, before it heard of it, lies on its chain but in no
+    world, and neither does a void entry. `entries_past` and `entries_past_from` go by this one, or a world that ends at a kick
+    would count as lacking something for good, and nobody could be given a world any more. It's judged as an entry leaves memory, and
+    again when the membership changes below what memory holds or the base moves: a kick by somebody who was away for longer than
+    `keep_s` comes when what followed it has left memory, as if it counted. Then the log on disk is read back from the end of the
+    membership to the chain's last entry before it (`Node::judge_served`, a few frames a tick). Until that is done, and for good
+    where the log doesn't answer, all that was pruned of the chain counts
+    [`a_kick_that_comes_after_what_followed_it_left_memory_still_ends_what_counts`,
+    `what_followed_a_kick_that_turns_out_void_counts_again`].
   - **Intake below the floor.** Entries link in seq order, so the linked set is a prefix of the chain and everything
     pruned was linked: an entry at or below the floor is a copy or a fork, never a hole's filler. A lone one is
     dropped and counted (`AgreeStats::below_floor`) before any signature check, and charges no budget. Two different
@@ -1535,6 +1547,17 @@ together. Until then this member's world has to stay what its own side made (`no
   stated anew under a new number, as long as the running hashes haven't gone past it (`Passed::from`). Only those who wait for this member take
   that: for everybody else the frame is settled and stays so. To take back what is settled it has to be opened again first (`reopen`),
   and then all of it is taken back at once: two old statements would settle it again.
+- **Nobody waits for somebody who still loads the domain** (`Agreement::loads_at`). They are a member from the frame that lets them in, but have no world until all of it is here, over a slow line after minutes. Until they are in,
+  and have worked out what was done since the domain was given, they promise with their clock to stamp nothing earlier (`next`; the driver keeps to it with its stamp floor), and to state nothing up to that frame
+  (`Counts::states`, the one after it, signed). Once they are in that frame stays, and `next` goes on.
+  - **Below it nobody waits for their statement, compares it, or counts them where it is drawn whose version of a guess stays.** From it on they count like anybody. That goes by the frame they named, not by whether their first
+    statement is here: two who had heard different things could each have ended the same guess with their own version (@chunks-reviewer) [test:
+    `whoever_has_not_heard_a_newcomer_yet_ends_no_guess_that_the_newcomer_ends`]. Whoever doesn't know the frame yet waits for them, which costs time and nothing else. It never goes back.
+  - **They themselves settle nothing below it.**
+  - If they leave, or fall silent, together with somebody else, that one's part goes on up to where their statements fit, over the frames that the one who loaded never stated [test: `whoever_leaves_together_with_one_who_loads_keeps_what_they_did`].
+  - The first two settle on, never more than 3 s behind, while a domain takes 45 s or 64 s; before that they stood still for as long. What was built meanwhile is there for all three, and all settle in the end [V, games
+    `whoever_still_loads_holds_nobody_up`, `whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile`].
+  - It says nothing of who is in and then never settles anything: for that they have a minute (divergence.md).
 - **Somebody whose game had ended and who is let in anew** counts like any newcomer from there on. What turns up of their old game stays held back
   until it is named: an admin may have to agree first (`HeldBack::needs_a_word`). For that the first and the last frame of which anything of that
   game was ever held back stay known here, also once some of it is in.

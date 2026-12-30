@@ -757,7 +757,7 @@ fn a_root_that_nobody_confirms_lets_nobody_in_before_the_world_is_whole() {
 }
 
 /// Two join at the same moment, and one asks the other how the world begins: whoever hasn't got a world either says that they can't tell, for
-/// the frame asked for. Asked for a place they say nothing, and whoever has a world and doesn't know the asker says nothing at all. Red with the
+/// the frame asked for, and knows from then on that the other one joins too. Asked for a place they say nothing, and whoever has a world and doesn't know the asker says nothing at all. Red with the
 /// request of a stranger dropped by whoever knows nobody yet: each of the two waited for the other.
 #[test]
 fn whoever_has_no_world_yet_says_so_to_somebody_else_who_joins() {
@@ -781,6 +781,7 @@ fn whoever_has_no_world_yet_says_so_to_somebody_else_who_joins() {
             two.d[0].receive(ME, &m.bytes, &mut two.r[0], &mut Nothing, now, &Clock).expect("a message");
         }
         assert!(two.d[0].cells().events().is_empty(), "nothing is left for later");
+        let joins_too = two.d[0].cells().who_joins_too().contains(&ME);
         for m in two.d[0].tick(now, &Clock, &mut two.r[0], &mut Nothing) {
             two.d[1].receive(DONOR, &m.bytes, &mut two.r[1], &mut Nothing, now, &Clock).expect("a message");
         }
@@ -788,11 +789,11 @@ fn whoever_has_no_world_yet_says_so_to_somebody_else_who_joins() {
             pe_diverge::CellEvent::Hashes { from, at, cells, .. } => Some((from, at, cells[0].1)),
             _ => None,
         };
-        two.d[1].cells().events().into_iter().filter_map(heard).collect::<Vec<_>>()
+        (two.d[1].cells().events().into_iter().filter_map(heard).collect::<Vec<_>>(), joins_too)
     };
-    assert_eq!(says(&[], true), [(DONOR, Frame(240), pe_diverge::Says::NotWhole)]);
-    assert_eq!(says(&[], false), []);
-    assert_eq!(says(&[DONOR], true), [], "to a stranger");
+    assert_eq!(says(&[], true), (vec![(DONOR, Frame(240), pe_diverge::Says::NotWhole)], true));
+    assert_eq!(says(&[], false), (vec![], false));
+    assert_eq!(says(&[DONOR], true), (vec![], false), "to a stranger");
 }
 
 /// Somebody else is asked for what they signed at the image's very frame, and their answer is no offer: the fetch goes on, and

@@ -145,6 +145,11 @@ pub trait Leaf: Clone {
     fn sum(value: Self::Ref<'_>) -> Self::Sum;
     /// Whether the two are the same value, as [`Row::same`].
     fn same(a: Self::Ref<'_>, b: Self::Ref<'_>) -> bool;
+    /// If both have rows of the same ids and the layout can tell faster than row by row which of them aren't the same: tells
+    /// `f` their places, in order, and returns `true`. Otherwise `false`, with nothing told.
+    fn differ(_a: &Self, _b: &Self, _f: &mut dyn FnMut(usize)) -> bool {
+        false
+    }
 }
 
 impl<V: Row> Leaf for Vec<(ObjectId, V)> {
@@ -637,9 +642,12 @@ fn diff<'a, L: Leaf>(a: Option<&'a Arc<Node<L>>>, b: Option<&'a Arc<Node<L>>>, f
         return;
     }
     visit();
-    let (Node::Branch(x), Node::Branch(y)) = (&**na, &**nb) else {
+    let (x, y) = match (&**na, &**nb) {
+        (Node::Branch(x), Node::Branch(y)) => (x, y),
+        // What a step that moved a few things leaves behind, again and again: a leaf and its copy.
+        (Node::Leaf { rows: x, .. }, Node::Leaf { rows: y, .. }) => return merge_leaves(x, y, f),
         // A leaf on one side: at most [`LEAF_ROWS`] rows of the other can be the same, so the walk is over what differs.
-        return merge(na.iter(), nb.iter(), f);
+        _ => return merge(na.iter(), nb.iter(), f),
     };
     if (x.at, x.head) == (y.at, y.head) {
         let mut d = 0;
@@ -674,6 +682,33 @@ fn diff<'a, L: Leaf>(a: Option<&'a Arc<Node<L>>>, b: Option<&'a Arc<Node<L>>>, f
         diff(None, b, f);
         diff(a, None, f);
     }
+}
+
+/// [`merge`] of two leaves, without what an [`Iter`] does at each row to know where it stands in a tree.
+fn merge_leaves<'a, L: Leaf>(x: &'a L, y: &'a L, f: &mut Differs<'_, 'a, L>) {
+    if L::differ(x, y, &mut |i| f(*x.id(i), Some(x.value(i)), Some(y.value(i)))) {
+        return;
+    }
+    let (nx, ny) = (x.rows(), y.rows());
+    let (mut i, mut j) = (0, 0);
+    while i < nx && j < ny {
+        let (a, b) = (*x.id(i), *y.id(j));
+        if a == b {
+            let (va, vb) = (x.value(i), y.value(j));
+            if !L::same(va, vb) {
+                f(a, Some(va), Some(vb));
+            }
+            (i, j) = (i + 1, j + 1);
+        } else if a < b {
+            f(a, Some(x.value(i)), None);
+            i += 1;
+        } else {
+            f(b, None, Some(y.value(j)));
+            j += 1;
+        }
+    }
+    (i..nx).for_each(|i| f(*x.id(i), Some(x.value(i)), None));
+    (j..ny).for_each(|j| f(*y.id(j), None, Some(y.value(j))));
 }
 
 /// [`diff`] row by row.

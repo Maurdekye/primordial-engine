@@ -52,6 +52,8 @@ const WHOLE: Duration = Duration::from_secs(5);
 const TOLD: Duration = Duration::from_secs(1);
 /// How long a join goes on with nobody left who could give anything, once all have left. After a dropout, theirs or this player's own, a lost link is dialled again for longer ([`crate::entering::CUT_OFF`]).
 pub const ALL_LEFT: Duration = Duration::from_secs(10);
+/// For how long whoever asked for the start of the domain counts as somebody who loads it: they ask again and again.
+const ASKED_LATELY: Duration = Duration::from_secs(30);
 /// How often one player is asked before the join fails.
 const TRIES: u32 = 8;
 /// After how many starts for which somebody had other actions the next one is only asked for after a second each.
@@ -173,6 +175,8 @@ pub struct Starting {
     alone: Option<HostTime>,
     /// Whose link was closed on purpose ([`Self::left_for_good`]).
     gone: BTreeSet<MemberKey>,
+    /// Who asked this player for the start of the domain, and when last: they have none either ([`Self::who_gives`]).
+    load_too: BTreeMap<MemberKey, HostTime>,
     /// Who is asked before others that were asked as often ([`Self::asks_first`]).
     first_asked: BTreeSet<MemberKey>,
     /// What each last said instead of giving anything ([`Self::refused`]).
@@ -207,6 +211,7 @@ impl Starting {
             all_failed: 0,
             alone: None,
             gone: BTreeSet::new(),
+            load_too: BTreeMap::new(),
             first_asked: BTreeSet::new(),
             refused: BTreeMap::new(),
             said: Vec::new(),
@@ -318,7 +323,20 @@ impl Starting {
         self.gone.insert(who);
     }
 
-    /// At each tick of a join: who is `linked`, and whose link is `down`. Why the join ends, once nobody could give it for too long: with nobody to ask it waited for good, and the player saw it loading (batch 1105: everybody else quit
+    /// `who` asked this player for the start of the domain, so they load it as well.
+    pub fn loads_too(&mut self, who: MemberKey, now: HostTime) {
+        self.load_too.insert(who, now);
+    }
+
+    /// Those of `linked` who may have the domain: not whoever loads it themselves, by their own word (`loads`) or since they asked for it lately. Two who load as everybody else leaves would each wait for the other (@engine-architect).
+    pub fn who_gives(&self, linked: &[MemberKey], loads: &dyn Fn(&MemberKey) -> bool, now: HostTime) -> Vec<MemberKey> {
+        // Whoever has given something since has it now, however lately they asked (@chunks-reviewer).
+        let asked =
+            |k: &MemberKey| !self.gave.contains(k) && self.load_too.get(k).is_some_and(|t| now < t.plus(ASKED_LATELY));
+        linked.iter().copied().filter(|k| !loads(k) && !asked(k)).collect()
+    }
+
+    /// At each tick of a join: who is `linked` and may have it ([`Self::who_gives`]), and whose link is `down`. Why the join ends, once nobody could give it for too long: with nobody to ask it waited for good, and the player saw it loading (batch 1105: everybody else quit
     /// while somebody still loaded). A link that only fell silent is dialled again, theirs or this player's own, so whoever isn't known to be [`Self::left_for_good`] may be back (@chunks-reviewer). Once the domain is here in full, [`Follows`] looks at that.
     pub fn nobody_gives(
         &mut self,
@@ -548,16 +566,22 @@ pub struct Follows {
     /// Whose link was closed on purpose ([`Starting::left_for_good`]).
     gone: BTreeSet<MemberKey>,
     alone: Option<HostTime>,
+    /// How many actions of others had come, and since when.
+    had: Option<(u64, HostTime)>,
 }
 
 /// What there is to see for it on a tick.
 pub struct Followed<'a> {
     pub linked: &'a [MemberKey],
+    /// Those of them who still load the domain themselves: they have no more than this player.
+    pub load: &'a [MemberKey],
     /// The members here, this player among them or not.
     pub members: &'a [MemberKey],
     pub me: MemberKey,
     /// Up to where everything that those who are heard did is here, and the present.
     pub complete: Frame,
+    /// How many actions of others have come so far ([`pe_seams::agree::AgreeCounts::heard`]).
+    pub heard: u64,
     pub at: Frame,
     pub hz: u32,
 }
@@ -574,7 +598,7 @@ pub enum Follow {
 
 impl Follows {
     pub fn new(start: &Starting) -> Follows {
-        Follows { gone: start.gone.clone(), alone: None }
+        Follows { gone: start.gone.clone(), alone: None, had: None }
     }
 
     pub fn left_for_good(&mut self, who: MemberKey) {
@@ -583,19 +607,27 @@ impl Follows {
 
     pub fn next(&mut self, seen: &Followed<'_>, now: HostTime) -> Follow {
         self.gone.retain(|k| !seen.linked.contains(k));
-        let since = match seen.linked {
-            [] => Some(*self.alone.get_or_insert(now)),
-            _ => {
-                self.alone = None;
-                None
-            }
+        // Whoever is linked and no member here was let in after what this player started with. They may have all of it, or be no further than this player: it is waited for that, but not for good.
+        let gives = |k: &&MemberKey| !seen.load.contains(k);
+        let since = if seen.linked.iter().filter(gives).any(|k| seen.members.contains(k)) {
+            self.alone = None;
+            None
+        } else {
+            Some(*self.alone.get_or_insert(now))
         };
         let near = seen.complete.0.saturating_add(WHOLE.as_secs() * u64::from(seen.hz)) >= seen.at.0;
         if near && seen.members.contains(&seen.me) && since.is_none_or(|t| now < t.plus(TOLD)) {
             return Follow::Whole;
         }
         let Some(since) = since else { return Follow::Waits };
-        let have_left = seen.members.iter().all(|k| *k == seen.me || self.gone.contains(k));
+        let over = |k: &MemberKey| *k == seen.me || self.gone.contains(k) || seen.load.contains(k);
+        let have_left = seen.members.iter().all(over) && seen.linked.iter().filter(gives).count() == 0;
+        // Over a slow line it takes a while until what they give makes them a member here, so it counts from the last action of somebody else's that came (@chunks-reviewer). `complete` can't tell: with everybody else silent it goes on by itself.
+        let news = self.had.is_none_or(|(n, _)| seen.heard > n);
+        if news {
+            self.had = Some((seen.heard, now));
+        }
+        let since = self.had.filter(|_| !have_left).map_or(since, |(_, t)| t.max(since));
         let (most, why) = nobody_left(have_left);
         if now >= since.plus(most) { Follow::Ends(why) } else { Follow::Waits }
     }
@@ -659,9 +691,11 @@ mod tests {
         let all = [A, B, C];
         let see = |linked: &'static [MemberKey], members: &'static [MemberKey], complete: u64, at: u64| Followed {
             linked,
+            load: &[],
             members,
             me: C,
             complete: Frame(complete),
+            heard: 7,
             at: Frame(at),
             hz: 60,
         };
@@ -692,6 +726,72 @@ mod tests {
         assert_eq!(of(&mut s, see(&[], &[A, B], 1_440, 5_400), 0.0), Follow::Waits);
         assert_eq!(of(&mut s, see(&[B], &[A, B], 1_440, 5_900), 9.0), Follow::Waits);
         assert_eq!(of(&mut s, see(&[], &[A, B], 1_440, 6_000), 11.0), Follow::Waits, "it counts anew");
+        // (@engine-architect) A is gone, and B loads as well: they can't give the rest either. If B isn't known here at all they might, but they aren't waited for for good.
+        let gone = || {
+            let mut s = new();
+            s.left_for_good(A);
+            s
+        };
+        let mut s = gone();
+        let with_b = |at| Followed { load: &[B], ..see(&[B], &[A, B], 1_440, at) };
+        assert_eq!(of(&mut s, with_b(5_400), 0.0), Follow::Waits);
+        assert_eq!(of(&mut s, with_b(5_900), 9.9), Follow::Waits);
+        assert!(matches!(of(&mut s, with_b(6_000), 10.0), Follow::Ends(_)));
+        let mut s = gone();
+        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 5_400), 0.0), Follow::Waits);
+        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 12_500), 119.9), Follow::Waits);
+        assert!(matches!(of(&mut s, see(&[B], &[A], 1_440, 12_600), 120.0), Follow::Ends(_)));
+        // Something of theirs comes over a slow line, so it counts from then on, whether this player is a member yet or not. Not with all gone who might have it.
+        let more = |linked: &'static [MemberKey], members: &'static [MemberKey], heard: u64, at: u64| Followed {
+            heard,
+            ..see(linked, members, 1_440, at)
+        };
+        let both: [&'static [MemberKey]; 2] = [&[A], &[A, C]];
+        for members in both {
+            let mut s = gone();
+            assert_eq!(of(&mut s, more(&[B], members, 7, 5_400), 0.0), Follow::Waits);
+            assert_eq!(of(&mut s, more(&[B], members, 8, 11_400), 100.0), Follow::Waits);
+            assert_eq!(of(&mut s, more(&[B], members, 8, 18_500), 219.9), Follow::Waits, "{members:?}");
+            assert!(matches!(of(&mut s, more(&[B], members, 8, 18_600), 220.0), Follow::Ends(_)));
+            let mut s = gone();
+            assert_eq!(of(&mut s, more(&[B], members, 7, 5_400), 0.0), Follow::Waits);
+            assert!(matches!(of(&mut s, more(&[B], members, 7, 12_600), 120.0), Follow::Ends(_)), "nothing came");
+        }
+        let mut s = gone();
+        assert_eq!(of(&mut s, more(&[], &[A], 7, 5_400), 0.0), Follow::Waits);
+        assert!(matches!(of(&mut s, more(&[], &[A], 8, 6_000), 10.0), Follow::Ends(_)));
+        // What B gives makes them a member here.
+        let mut s = gone();
+        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 5_400), 0.0), Follow::Waits);
+        assert_eq!(of(&mut s, see(&[B], &[A, B, C], 5_700, 5_800), 6.0), Follow::Whole);
+    }
+
+    /// (@engine-architect) Two load the domain as everybody else leaves. Neither counts for the other as somebody who has it: by their own word, or since they ask for it themselves. Whoever hasn't asked for a while may have it by now.
+    #[test]
+    fn whoever_loads_too_is_nobody_to_wait_for() {
+        let mut s = Starting::new(Some(A), false).with_all().patient();
+        assert_eq!(s.who_gives(&[A, B], &|_| false, at(0.0)), [A, B]);
+        assert_eq!(s.who_gives(&[A, B], &|k| *k == B, at(0.0)), [A]);
+        s.loads_too(B, at(1.0));
+        assert_eq!(s.who_gives(&[A, B], &|_| false, at(30.9)), [A]);
+        assert_eq!(s.who_gives(&[A, B], &|_| false, at(31.0)), [A, B]);
+    }
+
+    /// (@chunks-reviewer) B asked a moment ago and has the domain now, and A leaves. This player loads it from B, so the join goes on. Red with whoever asked lately taken for somebody who has none, also once they gave it.
+    #[test]
+    fn whoever_has_just_got_it_gives_it() {
+        let mut s = Starting::new(Some(B), false).with_all().patient();
+        let ends = |s: &mut Starting, t: f64| {
+            let linked = s.who_gives(&[B], &|_| false, at(t));
+            s.nobody_gives(&linked, &[A].into(), at(t)).is_some()
+        };
+        s.loads_too(B, at(1.0));
+        assert_eq!(s.next(&[B], at(4.0)), Act::Ask(B));
+        gives(&mut s, B, 1, 1, 5.0);
+        s.left_for_good(A);
+        assert!(!ends(&mut s, 6.0) && !ends(&mut s, 20.0));
+        // By their own word they have none after all.
+        assert!(s.who_gives(&[B], &|_| true, at(20.0)).is_empty());
     }
 
     /// What somebody says instead of giving anything is said once each time it is something else.

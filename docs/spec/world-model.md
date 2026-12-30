@@ -3766,9 +3766,19 @@ version.
 - **A protection comes back too** (7.8): the row's owner has to be the creator that comes with the thing. Into a group that somebody
   protects by now nothing is put: it comes back beside it, where it stood.
 - **What a script kept on a thing** comes back if the domain still has the script in the same form. The admin reads how much doesn't.
-- **In portions** of about 64 KB, each with its call, and the next only once the one before has settled. What touches or is linked in
-  the version is one portion, or the top of a tower would be there before its foot. So whatever ends it halfway, a thing is as it was or as
-  the version has it, never missing. The rest is worked out from the world as it is, which is also what pressing again does.
+- **In portions** of about 64 KB, each with its call, and the next as soon as the admin's own world has the one before, at most one a
+  second. It waits for nobody, so it goes on while somebody is slow or comes back. What touches or is linked in the version is one portion, or
+  the top of a tower would be there before its foot, and so are two where something that goes overlaps things of both: none needs another
+  one to be final. Only if two such are too large for one entry the first alone takes that out. So whatever ends it halfway, a thing is as it
+  was or as the version has it, never missing. The rest is worked out from the world as it is, which is also what pressing again does.
+- **Whether a portion was taken** shows once it is settled, by its edit's outcome, not by what is there: others may have changed all of it by
+  then, and that stays. One that was refused after all is brought once more, and nothing else is brought or taken out with it. If that
+  fails too, the admin reads how much is missing and that the version still has it, wherever they are in the game by then. A later press that says something of
+  the same things counts for them. Whoever leaves before all of it is settled reads that it isn't final. Settled is what the statements of
+  those who are here have settled, so a player who has crashed holds up none of it. If somebody who was gone comes back with something that has
+  a portion refused, that shows as well, and it is brought once more like any other. If the admin's own game takes over the others' world
+  meanwhile, and that doesn't say what became of a portion, what is missing of it is only named: somebody may have taken it out since. Something
+  that only the earlier of two versions has is brought once more after the later press too, since the later one says nothing of it.
 - **It ends.** What came back once isn't compared again for that press, or a thing that falls or that a script moves would be brought for
   ever, and nothing after it. What wasn't taken twice, what the domain refuses and what is larger than an entry (1 MB) is left out, each
   by itself, and the admin reads why.

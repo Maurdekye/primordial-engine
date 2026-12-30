@@ -306,6 +306,17 @@ impl Membership {
         new.then_some(e.entry.stamp)
     }
 
+    /// This fold with further actions in it, also ones stamped below its base: down there it goes by its starting table, as it does
+    /// for every frame below its base.
+    pub fn with<'a>(&self, more: impl IntoIterator<Item = &'a SignedEntry>) -> Membership {
+        let mut out = self.clone();
+        for e in more {
+            out.base = out.base.min(e.entry.stamp);
+            _ = out.insert(e);
+        }
+        out
+    }
+
     /// Takes out an entry no longer served. Returns its stamp if the fold held it.
     pub fn remove(&mut self, e: &SignedEntry) -> Option<Frame> {
         GovOp::of(e)?;
@@ -357,6 +368,11 @@ impl Membership {
         };
         debug_assert_eq!(p.0, frame, "a place lies in its own frame");
         self.gov_before(p).contains(key)
+    }
+
+    /// The last frame up to `frame` that holds a membership action. Between two such frames nobody comes or goes.
+    pub fn last_action_by(&self, frame: Frame) -> Option<Frame> {
+        self.after.range(..=frame).next_back().map(|(f, _)| *f)
     }
 
     /// Where `key`'s newest membership opened: the place of the last `Admit` or `Return` naming it that

@@ -20,6 +20,7 @@ use std::ops::RangeInclusive;
 
 use bytes::Bytes;
 use pe_seams::acting::ActAt;
+use pe_seams::statement::{Came, CameSo};
 use pe_seams::{ChainId, EntryRef, FaultKind, Frame, Hash, HostTime, Lane, MemberKey, Outgoing, PeerId, SignedEntry};
 
 use super::{ChainKey, Fault, Node, entry_bytes};
@@ -207,6 +208,8 @@ pub(super) struct Numbers {
     unsaid: Option<BTreeSet<Frame>>,
     /// When something of each author's for this member last came, by whomever, and whether that was soon after the one before it.
     came: BTreeMap<MemberKey, (i64, bool)>,
+    /// How old what came of each was, once somebody has asked for that ([`Node::take_came`]): of those that name a place, and of the others.
+    ages: Option<BTreeMap<MemberKey, [CameSo; 2]>>,
     /// Who asked somebody else to pass this member's messages on to them, and when last.
     around: BTreeMap<MemberKey, i64>,
     /// (Tests) How many named entries were looked for so far.
@@ -214,6 +217,8 @@ pub(super) struct Numbers {
     looked_for: usize,
 }
 
+/// How many ages are kept of one player between two calls, or a log that nobody asks for any more would grow.
+const AGES: usize = 4_096;
 /// Whoever sends something for this member twice within this time sends about every step.
 const OFTEN: i64 = 120_000_000;
 /// For how long that counts after the last one.
@@ -363,7 +368,14 @@ impl Node {
         }
         let unsaid = self.numbers.unsaid.as_ref().and_then(|u| u.first().copied());
         let next = unsaid.map_or(next, |f| f.min(next));
-        let mut c = Counts { author: self.me, back: author, next, sent, sig: pe_seams::Signature([0; 64]) };
+        let mut c = Counts {
+            author: self.me,
+            back: author,
+            next,
+            states: self.states_from(),
+            sent,
+            sig: pe_seams::Signature([0; 64]),
+        };
         c.sig = self.signer.sign(&codec::counts_signing_bytes(self.cfg.line, &c));
         c
     }
@@ -394,6 +406,14 @@ impl Node {
         }
         if !is_member {
             return Ok(());
+        }
+        if let Some(s) = &mut self.stating {
+            s.statements.states_from(c.author, c.states);
+            if c.states > Frame(0) && c.states >= c.next {
+                s.load.insert(c.author);
+            } else {
+                s.load.remove(&c.author);
+            }
         }
         // An author who has yet to hear of this game counts for the one before.
         let mine = self.own_back();
@@ -434,13 +454,36 @@ impl Node {
                 let own = entries.iter().filter(|(_, e)| e.entry.author == author);
                 let own: Vec<Named> =
                     own.map(|(n, e)| Named { number: *n, chain: e.entry.chain, seq: e.entry.seq }).collect();
-                let new = own.iter().chain(named.iter().take(MAX_FETCH));
-                let new = new.filter(|n| n.number > got.upto && n.number <= got.upto + AHEAD);
+                let is_new = |n: u64| n > got.upto && n <= got.upto + AHEAD;
+                if let Some((ages, present)) = self.numbers.ages.as_mut().zip(self.present) {
+                    let ages = ages.entry(author).or_default();
+                    let first = |n: &u64| is_new(*n) && !got.named.contains_key(n) && !got.beyond.contains(n);
+                    for (_, e) in entries.iter().filter(|(n, e)| e.entry.author == author && first(n)) {
+                        let so = &mut ages[usize::from(e.entry.places.is_empty())];
+                        so.newest = so.newest.max(Some(e.entry.stamp));
+                        if so.ages.len() < AGES {
+                            so.ages.push(present.0 as i64 - e.entry.stamp.0 as i64);
+                        }
+                    }
+                }
+                let new = own.iter().chain(named.iter().take(MAX_FETCH)).filter(|n| is_new(n.number));
                 let new: Vec<_> = new.map(|n| (n.number, (n.chain, n.seq))).collect();
                 got.named.extend(new);
             }
         }
         Ok(entries.into_iter().map(|(_, e)| e).collect())
+    }
+
+    /// [`pe_seams::statement::Stating::take_came`].
+    pub fn take_came(&mut self) -> Vec<Came> {
+        let ages = self.numbers.ages.get_or_insert_default();
+        ages.retain(|m, _| self.cfg.members.contains(m));
+        let take = |so: &mut CameSo| {
+            let mut ages = std::mem::take(&mut so.ages);
+            ages.sort_unstable();
+            CameSo { newest: so.newest, ages }
+        };
+        ages.iter_mut().map(|(who, [a, b])| Came { who: *who, placed: take(a), others: take(b) }).collect()
     }
 
     /// Of the numbers that a message brought, those whose entries are here now count. Only these: with thousands waiting to be taken

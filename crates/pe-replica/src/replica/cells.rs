@@ -879,8 +879,13 @@ impl Arrivals {
         held
     }
 
-    fn forget_below(&self, f: Frame) {
+    /// The live line steps nothing before `f` any more. What a copy may still step past stays: also what others said of places far away, or that copy ends with a world in which nobody ever
+    /// said it.
+    pub(super) fn forget_below(&self, f: Frame) {
+        let live = f;
         let f = self.9.oldest().map_or(f, |held| held.min(f));
+        self.far().forget_below(f, live);
+        self.ended().forget_below(f);
         self.0.write().unwrap_or_else(|e| e.into_inner()).forget_below(f);
         self.5.forget_below(f);
         self.returns(|r| r.of.retain(|(_, word), _| *word >= f));
@@ -1218,8 +1223,6 @@ impl<W: WorldModel> ReplicaImpl<W> {
             self.cells.arrivals.forget_below(oldest);
             self.forget_unwanted(oldest);
             self.trim_wakes(oldest);
-            self.cells.arrivals.far().forget_below(oldest);
-            self.cells.arrivals.ended().forget_below(oldest);
         }
     }
 
@@ -1258,8 +1261,11 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 
     fn come_in(&mut self, f: Frame, live: bool) {
+        // What steps on from a state of before this machine had its map gets it at the same frame as the first time. Without one it took in nothing that others said, and stepped all of the domain
+        // as if it were this player's: a copy that began there put a world in the running one's place in which all of that was lost, and nobody noticed (point 21).
+        let has_its_map = || self.cells.laid.is_some_and(|at| at <= f);
         if self.world.part_world().is_none()
-            && !(self.world.in_parts() && self.cells.arrivals.has_own(f) && self.become_a_part())
+            && !(self.world.in_parts() && (has_its_map() || self.cells.arrivals.has_own(f)) && self.become_a_part())
         {
             self.keep_before(live);
             return self.end_times(f);

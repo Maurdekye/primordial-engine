@@ -799,6 +799,15 @@ pub trait Stating {
     }
     /// Whom settling waits for at frames below `before`, each with a word for what. For the log and the player's display.
     fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)>;
+    /// How old the others' actions were as they came, since the last call; it counts from the first call on. For the log.
+    fn take_came(&mut self) -> Vec<Came> {
+        Vec::new()
+    }
+    /// How far actions and statements are, each by itself, while settling is behind. For the log: it looks at every frame that hasn't settled.
+    fn how_far(&self, before: Frame, ranges: &dyn Ranges) -> Option<HowFar> {
+        let _ = (before, ranges);
+        None
+    }
     /// How far the others could settle if they didn't wait for this member: the newest frame after what has settled at which all others who count have stated the same, and miss nothing. `None` if they
     /// couldn't at all, or while something else is waited for as well, as when a return is on its way. If that is long ago, the others have trouble of their own. Nor while this member's fit
     /// as well by now, and only haven't for long enough: then nobody is waited for.
@@ -931,6 +940,44 @@ pub struct Asked {
     pub named: Vec<(MemberKey, u64)>,
     /// All others have said it already, and heard nothing of this member then: only what it has of their places is to be said ([`Words`]).
     pub late: bool,
+}
+
+/// What came of one player's own actions since that was last asked for ([`Stating::take_came`]).
+///
+/// It can look better than it is on a bad line: an action that was named by its number before it came isn't counted, often one that got lost and was asked for again, nor is what comes in any other way than under its
+/// author's numbers (@chunks-reviewer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Came {
+    pub who: MemberKey,
+    /// Those that name a place. They go out as they are signed to whoever has it, as their author sees it, and once their author's world has stepped their frame to whoever else needs them. One that comes to somebody
+    /// only by that second way is older by that wait.
+    pub placed: CameSo,
+    /// Those that name none go to everybody as they are signed.
+    pub others: CameSo,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CameSo {
+    /// The latest stamp of any that ever came, whether or not something before it is missing or its author has said that all up to there was sent.
+    pub newest: Option<Frame>,
+    /// How many frames each lay behind this machine's present as it came, ascending; ahead of it is less than nothing.
+    pub ages: Vec<i64>,
+}
+
+/// [`Stating::how_far`]: what tells the wait for actions from the one for statements.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HowFar {
+    /// The oldest frame after what has settled that doesn't fit, and what it waits for, as [`Stating::held_up_by`] says it.
+    pub first: Option<(Frame, Vec<(MemberKey, &'static str)>)>,
+    /// Of each who isn't gone on without: up to where all their actions are here by their own word, and the newest frame they have stated. Whoever is behind gives that word only as far as their
+    /// own world has come: which are really here [`Came`] says.
+    pub of: Vec<(MemberKey, Frame, Option<Frame>)>,
+    /// The newest frame at which all others fit without these, whatever actions are here. First without nobody, then without each one alone, then without all who haven't stated for a while if
+    /// they are several. Only where two are left: one alone fits with everything.
+    ///
+    /// It is as far as it could get at most: an earlier frame at which two differ may hold it up all the same, and what the others only guess and one of these might know better counts as if nobody waited
+    /// for it, as with somebody silent (@chunks-reviewer).
+    pub without: Vec<(Vec<MemberKey>, Option<Frame>)>,
 }
 
 /// Somebody whose actions this member has waited for ([`Stating::late_actions`]), in words for the log.

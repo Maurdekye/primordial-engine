@@ -177,6 +177,17 @@ impl Leaf for Block {
     fn same(a: &[u8], b: &[u8]) -> bool {
         a == b
     }
+    fn differ(a: &Block, b: &Block, f: &mut dyn FnMut(usize)) -> bool {
+        let ids = a.n * ID / 8;
+        if (a.size, a.n) != (b.size, b.n) || a.words[..ids] != b.words[..ids] {
+            return false;
+        }
+        if a.size > 0 {
+            let rows = a.bytes().chunks_exact(a.size).zip(b.bytes().chunks_exact(a.size));
+            rows.enumerate().filter(|(_, (x, y))| x != y).for_each(|(i, _)| f(i));
+        }
+        true
+    }
 }
 
 impl Row for RowVersion {
@@ -334,11 +345,23 @@ mod tests {
                     _ => assert_eq!(col.remove(id), truth.remove(&id).is_some()),
                 }
                 assert_eq!((col.get(id), col.has(id)), (truth.get(&id).map(|t| &t.0[..]), truth.contains_key(&id)));
-                if round % 100 == 0 {
+                // Each with the one a write later, which has nearly the same leaves.
+                if round % 100 < 2 {
                     kept.push((col.clone(), truth.clone()));
                 }
             }
             kept.push((col, truth));
+            for ((a, was), (b, now)) in kept.iter().zip(&kept[1..]) {
+                let (mut told, mut differ) = (Vec::new(), BTreeMap::new());
+                a.rows.diff(&b.rows, |id, x, y| told.push((id, (x.map(<[u8]>::to_vec), y.map(<[u8]>::to_vec)))));
+                for id in was.keys().chain(now.keys()) {
+                    let row = |t: &BTreeMap<ObjectId, (Vec<u8>, RowVersion)>| t.get(id).map(|t| t.0.clone());
+                    if row(was) != row(now) {
+                        differ.insert(*id, (row(was), row(now)));
+                    }
+                }
+                assert!(told.into_iter().eq(differ), "size {size}: exactly the rows that differ, in order");
+            }
             for (col, truth) in &kept {
                 assert_eq!(col.len(), truth.len());
                 assert!(col.rows.iter().eq(truth.iter().map(|(id, t)| (id, &t.0[..]))), "size {size}");
