@@ -494,8 +494,58 @@ fn a_mark_from_before_it_was_brought_back_takes_nothing_out() {
     w.rows_are_as_of([oid(BOX)], who, Frame(100), &came);
     assert_eq!(w.row_as_of(oid(BOX)), Some(Frame(100)));
     assert!(w.row_as_of(oid(CART)) < Some(Frame(60)), "it tests nothing");
-    assert!(w.has_newer_below(oid(CART), Frame(60)));
-    assert!(!w.has_newer_below(oid(CART), Frame(100)) && !w.has_newer_below(oid(BOX), Frame(60)));
+    assert!(w.has_newer_below(&w.places(), oid(CART), Frame(60)));
+    assert!(
+        !w.has_newer_below(&w.places(), oid(CART), Frame(100)) && !w.has_newer_below(&w.places(), oid(BOX), Frame(60))
+    );
     w.are_astray([(oid(BOX), Some(Frame(100)))], Frame(110));
-    assert!(!w.has_newer_below(oid(CART), Frame(60)));
+    assert!(!w.has_newer_below(&w.places(), oid(CART), Frame(60)));
+}
+
+/// (Isolation Invariance) Somebody deletes many things in many edits, and a word on their place from before that comes: it still has all of them, and all of it is judged again. Looking up where
+/// things lie costs what each edit changes, not all of them again for each. Red with one table of places for the running world and those of the edits: it went back and forth between them, and with
+/// 1,000 things in 100 edits everybody stood still for seconds (the user's test version, 2026-12-30).
+#[test]
+fn a_word_from_before_many_were_deleted_looks_each_up_a_few_times() {
+    const FIRST: u128 = 1_000;
+    let keys = TestKeys::new(3, 2);
+    let mut costs = Vec::new();
+    for (things, per) in [(100, 10), (400, 10), (400, 400), (1_000, 10)] {
+        let mut b = EntryBuilder::new(&keys, 0);
+        let mut w = world(&keys);
+        let all: Vec<u128> = (FIRST..FIRST + things as u128).collect();
+        for &x in &all {
+            w.create(oid(x), None, keys.key(0), GENESIS).expect("made");
+            w.insert(oid(x), Transform::at(at(1_000.0 + 0.02 * (x - FIRST) as f64))).expect("placed");
+        }
+        let came = w.part(all.iter().map(|&x| oid(x))).expect("a part");
+        for (k, some) in all.chunks(per).enumerate() {
+            let f = 60 + k as u64;
+            let ops = some.iter().map(|&x| Op::Delete { id: Target::Existing(oid(x)) }).collect();
+            let actor = Actor::Person;
+            let t = Transaction { inline: vec![], actor, label: None, preconditions: vec![], ops, blobs: vec![] };
+            let e = b.next(Class::Edit, Frame(f), Bytes::from(t.encode()));
+            happens(&mut w, f, &e);
+        }
+        assert!(all.iter().all(|&x| !w.store().exists(oid(x))));
+        let who = keys.key(1);
+        let (from, began) = (pe_world::places::looked(), std::time::Instant::now());
+        let (ours, theirs) = (w.places(), came.places());
+        let newer = |x: &ObjectId| w.counts_instead_in(&ours, *x, &who, Frame(50), (&came, &theirs));
+        let ids: std::collections::BTreeSet<ObjectId> = all.iter().map(|&x| oid(x)).filter(newer).collect();
+        let a = w.judge_again(&came, ids, Frame(50), &Edits::new(), &|_| false).expect("the same registry");
+        let (looked, took) = (pe_world::places::looked() - from, began.elapsed());
+        assert_eq!((a.judged, a.differed), (things / per, 0), "each is judged, and comes out as it did");
+        assert!(all.iter().all(|&x| a.ids.contains(&oid(x)) && !a.world.store().exists(oid(x))));
+        let kept = a.edits.values().flatten().map(|e| e.after().expect("kept").store().state_hash());
+        // The same with one table for both, to compare by hand.
+        let mut is = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&format!("{:?} {:?}", a.world.store().state_hash(), kept.collect::<Vec<_>>()), &mut is);
+        let is = std::hash::Hasher::finish(&is);
+        println!("{things} deleted, {per} in each edit: {looked} looked up, {took:?}, {is:016x}");
+        costs.push((things, looked));
+    }
+    for (things, looked) in costs {
+        assert!(looked <= 20 * things as u64, "{things} things: {looked} looked up");
+    }
 }

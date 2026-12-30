@@ -1108,6 +1108,13 @@ impl Menu {
                 }
                 None => String::new(),
             },
+            Action::DeleteLog(dir) => match &browser {
+                Some(br) => {
+                    br.delete_log(dir);
+                    "Deleting it…".into()
+                }
+                None => String::new(),
+            },
             Action::PutBack(v) => {
                 if let Some(j) = self.host.joining() {
                     j.ask(crate::put_back::Ask::Look(v));

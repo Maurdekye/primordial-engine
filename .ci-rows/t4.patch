@@ -1,0 +1,1238 @@
+diff --git a/crates/pe-app/src/join.rs b/crates/pe-app/src/join.rs
+index 3b63fef3ac611431bded8cfbbe6bbed1bc04fd94..be5fd23dce638cfe7628ce4d3518946b30c822e2 100644
+--- a/crates/pe-app/src/join.rs
++++ b/crates/pe-app/src/join.rs
+@@ -40,8 +40,9 @@
+ //!   B's link closes or B can't build a script ([`couldnt_build`]): every member must build every script (logic.md
+ //!   6.2b), so a joiner that can't is refused before its `Admit` (@coordinator-opus's ruling). Before the `Admit` a failure costs nothing: A closes B's link, and another reply may come. After
+ //!   it A stamps a kick of B (`Remove`, reason Admin), so a joiner that never finished leaves everyone's present set;
+-//!   a kick isn't a ban, and B may join again (@coordinator-opus's ruling 2026-12-09, condition 2). If A is gone, any
+-//!   present admin's client kicks it a margin later (@engine-architect's addition; the backup, not in this module).
++//!   a kick isn't a ban, and B may join again (@coordinator-opus's ruling 2026-12-09, condition 2). By then only B's silence says
++//!   that it failed, and only while nobody else is silent: A may be cut off ([`Inviter::another_silent`]). If A is gone, any
++//!   present admin's client kicks it a margin later (@engine-architect's addition; [`Inviter::backup_tick`]).
+ 
+ use std::collections::{BTreeMap, BTreeSet};
+ use std::sync::Arc;
+@@ -65,6 +66,42 @@ use crate::world::DEV_MEMBER;
+ /// (@coordinator-opus's ruling 2026-12-09). [I]; the row measures it.
+ pub const BACKUP_MARGIN: Duration = Duration::from_secs(5);
+ 
++/// How long nothing is heard of somebody who then counts as silent ([`Inviter::another_silent`]): everybody announces their heads
++/// each 250 ms. Far below `T_join`, so a cut is noticed long before a joiner's own silence counts.
++const SILENT: Duration = Duration::from_secs(5);
++
++/// How long an admitted joiner whose link closed may go unheard. Well above [`SILENT`]: in a cut its last word can come a moment
++/// before the others', and they have to count as silent by then.
++const LINK_GONE: Duration = Duration::from_secs(10);
++
++/// Whether `last` is less than `within` ago.
++fn just(last: HostTime, now: HostTime, within: Duration) -> bool {
++    u128::try_from(now.0.saturating_sub(last.0)).unwrap_or(0) < within.as_nanos()
++}
++
++/// Whose frame signatures are held here, with the newest frame of each that was compared: they had caught up by then. Those of an
++/// earlier membership are among them for a while. A pair that isn't in step doesn't say how far it was compared: it counts for
++/// any frame, since nobody is to be taken out who may be playing.
++pub fn signed_here(agree: &dyn Agreement) -> BTreeMap<MemberKey, Frame> {
++    use pe_seams::PairState::{CatchingUp, Desynced, InStep, Unknown};
++    let mut out = BTreeMap::new();
++    for p in agree.pair_states() {
++        let newest = match p.state {
++            Unknown => None,
++            InStep { at } => Some(at),
++            CatchingUp { last_in_step } => last_in_step,
++            Desynced { .. } => Some(Frame(u64::MAX)),
++        };
++        for k in [p.a, p.b] {
++            if let Some(f) = newest {
++                let had = out.entry(k).or_insert(f);
++                *had = f.max(*had);
++            }
++        }
++    }
++    out
++}
++
+ /// How long a join may take one step (app.md 4): its steps past `JoinReady` are the `Admit`, `JoinImported` and the
+ /// joiner's key in the present set, so the fetch and the catch-up each get a whole `T_join`.
+ pub const T_JOIN: Duration = Duration::from_secs(30);
+@@ -491,14 +528,31 @@ fn decode_script(b: &[u8]) -> Option<AppMsg> {
+     }))
+ }
+ 
++/// A joiner that hasn't caught up here, by its `Admit` ([`Inviter::watched`]).
++#[derive(Clone, Copy, Debug)]
++struct Watched {
++    /// Its stamp.
++    at: Frame,
++    /// When this member first held it.
++    held: HostTime,
++    /// The admin who wrote it; `None` for somebody who is none.
++    by: Option<MemberKey>,
++    /// Whether it was a `Return` (M3 A8, 1i).
++    back: bool,
++    /// From when on the joiner's silence counts.
++    from: HostTime,
++}
++
+ /// What the inviter reads of agreement once a tick ([`Inviter::tick`]).
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct AgreeAt {
+     /// The present set (F6's `present()`).
+     pub(crate) members: Vec<MemberKey>,
+     pub(crate) epoch: u64,
+-    /// (A2) When this member last took a message signed by each joiner it watches (`Agreement::last_heard`).
++    /// (A2) When this member last took a message signed by each member and each joiner of its (`Agreement::last_heard`).
+     pub(crate) heard: BTreeMap<MemberKey, HostTime>,
++    /// Up to which frame each has caught up ([`signed_here`]).
++    pub(crate) signed: BTreeMap<MemberKey, Frame>,
+     /// (M3 A8, 1i) What agreement knows of each returning member's membership (`Agreement::membership_of`).
+     pub(crate) back: BTreeMap<MemberKey, pe_seams::KnownMembership>,
+     /// Whether this member may let each of them back in on its own right (`None`), or only with their own request, and
+@@ -591,6 +645,15 @@ struct Join {
+     since: HostTime,
+     /// The frame its `Admit` was stamped at, once written.
+     stamp: Option<Frame>,
++    /// When that was.
++    admitted: Option<HostTime>,
++    /// Until when somebody else was silent here since ([`Inviter::another_silent`]): its own silence counts from then on.
++    clear: Option<HostTime>,
++    /// Its link closed since its `Admit`, with nobody else silent, and hasn't come up again.
++    down: bool,
++    /// It wasn't heard for `T_join` since its `Admit`, and its removal waits for somebody else who is silent. That is all that
++    /// waits then: neither script commits nor this member's own `Leave` do, however long it takes.
++    quiet: bool,
+     failed: bool,
+     /// The script versions sent to the joiner to build ([`Inviter::offer_scripts`]); `None` until the first batch.
+     sent: Option<BTreeSet<Hash>>,
+@@ -627,6 +690,10 @@ impl Join {
+             step: Step::Dialing,
+             since: now,
+             stamp: None,
++            admitted: None,
++            clear: None,
++            down: false,
++            quiet: false,
+             failed: false,
+             sent: None,
+             batch: 0,
+@@ -691,10 +758,8 @@ pub struct Inviter {
+     kicks: Vec<(MemberKey, RemoveReason)>,
+     /// The removal handed out, until [`Inviter::entry_written`] says what became of it.
+     kick_out: Option<(MemberKey, RemoveReason)>,
+-    /// Joiners another member admitted, watched for the backup kick ([`Inviter::backup_tick`]): each `Admit`'s stamp,
+-    /// when this member first held it, and its author where agreement says (`None` until it does).
+-    /// and whether by a `Return` (M3 A8, 1i).
+-    watched: BTreeMap<MemberKey, (Frame, HostTime, Option<MemberKey>, bool)>,
++    /// Joiners another member admitted, watched for the backup kick ([`Inviter::backup_tick`]).
++    watched: BTreeMap<MemberKey, Watched>,
+     /// (M3 A8, 1i) Each returning member's last announced next stamp, as of the tick: its `Return` waits until its stamp
+     /// is at or above it ([`pe_seams::KnownMembership::next`]).
+     back_next: BTreeMap<MemberKey, Frame>,
+@@ -713,6 +778,15 @@ pub struct Inviter {
+ }
+ 
+ impl Inviter {
++    /// `key` as this member's joiner whose `Admit` was written at `at` and who hasn't said since that it has the world.
++    #[cfg(test)]
++    pub(crate) fn has_let_in(&mut self, key: MemberKey, at: Frame, now: HostTime) {
++        let mut j = Join::new(key, &[], now);
++        (j.step, j.stamp, j.admitted) = (Step::Admitted, Some(at), Some(now));
++        (j.up, j.clocked) = (true, true);
++        self.joins.insert(key, j);
++    }
++
+     /// The join timeout, shared: a test shortens it after its setup (net.rs's held-join test). The inviter reads it at
+     /// each check, so a change applies to the step in flight.
+     pub fn t_join_handle(&self) -> Arc<AtomicU64> {
+@@ -1200,7 +1274,7 @@ impl Inviter {
+         if undone {
+             self.watched.remove(&key);
+         } else if key != self.me {
+-            self.watched.entry(key).or_insert((at, now, by, false));
++            self.watched.entry(key).or_insert(Watched { at, held: now, by, back: false, from: now });
+         }
+     }
+ 
+@@ -1209,7 +1283,7 @@ impl Inviter {
+         if undone {
+             self.watched.remove(&key);
+         } else if key != self.me {
+-            self.watched.insert(key, (at, now, by, true));
++            self.watched.insert(key, Watched { at, held: now, by, back: true, from: now });
+         }
+     }
+ 
+@@ -1217,7 +1291,7 @@ impl Inviter {
+     /// is compared only seconds later, and somebody whose line broke two seconds after they were in was thrown out for good (case 4; @provenance-eng). `newest`: the newest frame that each has stated; one from
+     /// before that is of an earlier game of theirs.
+     pub fn have_stated(&mut self, newest: &dyn Fn(&MemberKey) -> Option<Frame>) {
+-        self.watched.retain(|key, (at, ..)| newest(key).is_none_or(|f| f <= *at));
++        self.watched.retain(|key, w| newest(key).is_none_or(|f| f <= w.at));
+     }
+ 
+     /// The backup kick, once a tick: a joiner admitted by another member that this member holds no frame signature
+@@ -1226,11 +1300,13 @@ impl Inviter {
+     /// Counting from the later of the two means an `Admit` that reaches this member late doesn't get its joiner
+     /// kicked on arrival. A duplicate kick is a no-op in the fold. A joiner this member lets in itself is the
+     /// primary kick's ([`Inviter::fail`]); a joiner that signed, or left the present set, is no longer watched.
++    /// Whoever let the joiner in judges it for as long as they are a member, and its silence counts only while nobody else is
++    /// silent ([`Self::another_silent`]): the wait begins again after that.
+     #[allow(clippy::too_many_arguments)]
+     pub fn backup_tick(
+         &mut self,
+         members: &[MemberKey],
+-        signed: &dyn Fn(MemberKey) -> bool,
++        signed: &dyn Fn(MemberKey) -> Option<Frame>,
+         heard: &dyn Fn(MemberKey) -> Option<HostTime>,
+         present: Frame,
+         rate_hz: u64,
+@@ -1238,34 +1314,29 @@ impl Inviter {
+     ) {
+         let wait = self.t_join.load(Ordering::Relaxed).saturating_add(BACKUP_MARGIN.as_nanos() as u64);
+         let wait_frames = (u128::from(wait) * u128::from(rate_hz)).div_ceil(1_000_000_000) as u64;
+-        let joins = &self.joins;
+         let mut due = Vec::new();
+-        self.watched.retain(|key, (at, held, by, back)| {
+-            if !members.contains(key) || signed(*key) {
+-                return false;
+-            }
+-            // (A3; the user's C2 (a)) The admitting admin judges its own joiner while it is present; another admin
+-            // steps in only once it is gone. And only a joiner silent here for the whole wait is kicked: its own signs
+-            // of life, never another machine's view of it.
+-            // The admitter counts as gone once absent from the present set, or silent here for the whole wait
+-            // (@coordinator-opus's ruling, 2026-12-09: who may kick, not a removal of the silent admitter). When this
+-            // machine is the admitter itself, `heard(me)` is None, so it counts itself gone and kicks on the joiner's
+-            // own silence: the judgement the admitter makes anyway, so this is as meant (@engine-architect).
+-            let admitter_alive = |b: MemberKey| {
+-                members.contains(&b)
+-                    && heard(b).is_some_and(|h| u64::try_from(now.0.saturating_sub(h.0)).unwrap_or(0) < wait)
+-            };
+-            if by.is_some_and(admitter_alive) {
++        let mut watched = std::mem::take(&mut self.watched);
++        watched.retain(|key, w| members.contains(key) && signed(*key).is_none_or(|f| f < w.at));
++        let unfinished: BTreeSet<MemberKey> = watched.keys().chain(self.joins.keys()).copied().collect();
++        watched.retain(|key, w| {
++            // (A3; the user's C2 (a)) The admitting admin judges its own joiner; another admin steps in only once it is gone:
++            // out of the present set (@coordinator-opus's ruling, 2026-12-25; until then its silence was enough). When this
++            // machine is the admitter itself, it kicks on the joiner's own silence, as it does anyway (@engine-architect).
++            let judged = w.by.is_some_and(|b| b != self.me && members.contains(&b));
++            if judged || self.another_silent(*key, w.held, members, &unfinished, heard, now) {
++                w.from = now;
+                 return true;
+             }
+-            let from = heard(*key).map_or(*held, |h| (*held).max(h));
+-            let waited = u64::try_from(now.0.saturating_sub(from.0)).unwrap_or(0) >= wait;
+-            if waited && present.0 >= at.0.saturating_add(wait_frames) && !joins.contains_key(key) {
+-                due.push((*key, *back));
++            // Only a joiner silent here for the whole wait is kicked: its own signs of life, never another machine's view.
++            let from = heard(*key).map_or(w.from, |h| w.from.max(h));
++            let waited = !just(from, now, Duration::from_nanos(wait));
++            if waited && present.0 >= w.at.0.saturating_add(wait_frames) && !self.joins.contains_key(key) {
++                due.push((*key, w.back));
+                 return false;
+             }
+             true
+         });
++        self.watched = watched;
+         if self.lets_in != Some(LetsIn::Anyone) {
+             return;
+         }
+@@ -1279,6 +1350,29 @@ impl Inviter {
+         }
+     }
+ 
++    /// Whether somebody besides `joiner` is silent here who wasn't when its `Admit` came, at `since`. Then its silence says nothing
++    /// of the joiner: this member may be cut off, alone or with others, and the joiner play on with whoever is silent. That is
++    /// the same from here as if both had crashed, so then a stuck joiner stays too, until the other is heard or has left; and a
++    /// silent member holds back what settles by itself. Who was silent before doesn't count. Nor does another joiner who hasn't
++    /// finished (`unfinished`), or two who are stuck would keep each other in for good; but both falling silent at once is a cut.
++    /// With nobody else there, only the joiner can be silent.
++    fn another_silent(
++        &self,
++        joiner: MemberKey,
++        since: HostTime,
++        members: &[MemberKey],
++        unfinished: &BTreeSet<MemberKey>,
++        heard: &dyn Fn(MemberKey) -> Option<HostTime>,
++        now: HostTime,
++    ) -> bool {
++        let its = heard(joiner);
++        let at_once = |h: HostTime| its.is_some_and(|j| just(j, h, SILENT) && just(h, j, SILENT));
++        members.iter().filter(|m| ![joiner, self.me].contains(m)).any(|m| {
++            let counts = |h| just(h, since, SILENT) && (!unfinished.contains(m) || at_once(h));
++            heard(*m).is_some_and(|h| counts(h) && !just(h, now, SILENT))
++        })
++    }
++
+     /// Whether a kick is ready for [`Inviter::take_entry`]: only on a known admin grant, which is all it writes on.
+     pub fn kick_waiting(&self) -> bool {
+         self.lets_in == Some(LetsIn::Anyone) && !self.kicks.is_empty() && self.kick_out.is_none()
+@@ -1345,18 +1439,20 @@ impl Inviter {
+         waits && !free
+     }
+ 
+-    /// Whether a join this machine admitted is in flight: its `Leave` waits (app.md 4, "A quit during a join").
++    /// Whether a join this machine admitted is in flight: its `Leave` waits (app.md 4, "A quit during a join"), but not for a
++    /// joiner who wasn't heard for `T_join`.
+     pub fn holds_leave(&self) -> bool {
+-        self.joins.values().any(|j| j.step >= Step::Admitted && !j.failed)
++        self.joins.values().any(|j| j.step >= Step::Admitted && !j.failed && !j.quiet)
+     }
+ 
+     /// Whether a join this machine admits is past the joiner's first ready and not yet over (failed after its `Admit`
+     /// included, since the joiner may still come in): pe-api then answers a script commit `unavailable` (app.md 4, "A
+     /// world with scripts"), so the joiner's build of the world's scripts can't fall behind.
+     /// Joins that overlap hold them from the first's ready to the last's end: bounded by no time, only by the
+-    /// session's places (app.md 4).
++    /// session's places (app.md 4). A joiner who wasn't heard for `T_join` holds none: they get what was committed as anybody does
++    /// who was away.
+     pub fn holds_script_commits(&self) -> bool {
+-        self.joins.values().any(|j| j.clocked || j.step >= Step::Ready)
++        self.joins.values().any(|j| (j.clocked || j.step >= Step::Ready) && !j.quiet)
+     }
+ 
+     /// Whether a member `j`'s welcome named has left since: by name, never by count, since one can leave as another
+@@ -1738,6 +1834,7 @@ impl Inviter {
+                 j.step = Step::Admitted;
+                 j.since = now;
+                 j.stamp = Some(stamp);
++                j.admitted = Some(now);
+                 self.stats.admitted += 1;
+                 let back = j.back.is_some();
+                 self.notices.push(if back { rejoining(key) } else { joining(key) });
+@@ -1750,7 +1847,7 @@ impl Inviter {
+     /// A joiner's link came up (pe-net's `LinkUp`).
+     pub fn on_link_up(&mut self, peer: MemberKey) {
+         if let Some(j) = self.find_mut(peer) {
+-            j.up = true;
++            (j.up, j.down) = (true, false);
+         }
+     }
+ 
+@@ -1759,22 +1856,36 @@ impl Inviter {
+     /// machine stood still (a hitch, a slow frame) with the joiner's hello unread. The joiner dials again, and that
+     /// close can come after this machine has read the hello and welcomed it; it isn't the joiner's link, which is the
+     /// redial's, welcomed in turn ([`Inviter::on_join_request`]). A welcomed joiner whose link never comes up fails
+-    /// on `T_join`.
++    /// on `T_join`. Once admitted, the joiner may go on without this link: the tick judges it by its silence.
+     pub fn on_link_down(&mut self, peer: MemberKey, members: &[MemberKey]) {
+-        if self.find(peer).is_some_and(|j| j.up && j.step >= Step::Welcomed) {
+-            self.fail_key(peer, "their connection closed", members);
++        let Some(j) = self.find_mut(peer).filter(|j| j.up && j.step >= Step::Welcomed) else { return };
++        if j.step >= Step::Admitted {
++            j.down = true;
++            return;
+         }
++        self.fail_key(peer, CLOSED, members);
+     }
+ 
+     /// Once a tick: the replies pasted since, the joiner's key in the present set, and `T_join`.
+     pub fn on_tick(&mut self, agree: &dyn Agreement, now: HostTime) {
+-        let keys = self.joins.keys().chain(self.watched.keys()).copied();
+-        let heard = keys.filter_map(|k| agree.last_heard(k).map(|t| (k, t))).collect();
++        let members = agree.present();
++        // Only a join asks for these: without one, a tick costs the same however many members there are.
++        let (mut heard, mut signed) = (BTreeMap::new(), BTreeMap::new());
++        if !self.joins.is_empty() {
++            let keys = self.joins.keys().chain(&members).copied();
++            heard = keys.filter_map(|k| agree.last_heard(k).map(|t| (k, t))).collect();
++            signed = signed_here(agree);
++            // (Regions) There nobody signs whole frames: each states its part, and that says as much.
++            for (k, f) in self.joins.keys().filter_map(|k| agree.newest_stated(k).map(|f| (*k, f))) {
++                let had = signed.entry(k).or_insert(f);
++                *had = f.max(*had);
++            }
++        }
+         let returning = self.returning();
+         let back = memberships(&returning, agree);
+         let asks =
+             if returning.is_empty() { BTreeMap::new() } else { self.asks_of(&agree.present_table(), &returning) };
+-        let at = AgreeAt { members: agree.present(), epoch: agree.epoch(), heard, back, asks };
++        let at = AgreeAt { members, epoch: agree.epoch(), heard, signed, back, asks };
+         self.tick(&at, now);
+     }
+ 
+@@ -1885,8 +1996,11 @@ impl Inviter {
+             return;
+         }
+         // The joiner's import matched and its key is in this member's present set: it is in. Its invite is spent only
+-        // now, and a fresh one replaces it.
+-        if j.step == Step::Imported && members.contains(&key) {
++        // now, and a fresh one replaces it. Its word of that can be lost with the link; a frame it signed since its
++        // `Admit` says the same.
++        let since_then = |f: &Frame| j.stamp.is_some_and(|s| *f >= s);
++        let caught_up = j.step == Step::Admitted && at.signed.get(&key).is_some_and(since_then);
++        if (j.step == Step::Imported || caught_up) && members.contains(&key) {
+             // One that came back was told by the return itself, to everyone (news.rs).
+             if j.back.is_none() {
+                 self.notices.push(joined(key));
+@@ -1905,10 +2019,29 @@ impl Inviter {
+         let t_join = i64::try_from(ns).unwrap_or(i64::MAX);
+         // (A2; the user's C2 (a)) After its `Admit` a joiner is judged by its own signs of life, not by its steps: one
+         // this member heard from within `T_join` is alive, however slow its import.
+-        let since = match (j.step >= Step::Admitted, at.heard.get(&key)) {
++        let admitted = j.step >= Step::Admitted;
++        let since = match (admitted, at.heard.get(&key)) {
+             (true, Some(h)) => j.since.max(*h),
+             _ => j.since,
+         };
++        let held = j.admitted.unwrap_or(j.since);
++        j.quiet = admitted && now.0.saturating_sub(since.0) > t_join;
++        // (As the backup, [`Inviter::backup_tick`]) Its silence counts only while nobody else is silent.
++        if admitted && !just(since, now, SILENT) {
++            let unfinished: BTreeSet<MemberKey> = self.joins.keys().chain(self.watched.keys()).copied().collect();
++            let heard = |k: MemberKey| at.heard.get(&k).copied();
++            if self.another_silent(key, held, members, &unfinished, &heard, now) {
++                let j = self.joins.get_mut(&key).expect("its join");
++                (j.clear, j.down) = (Some(now), false);
++                return;
++            }
++        }
++        let Some(j) = self.joins.get(&key) else { return };
++        let since = j.clear.map_or(since, |c| c.max(since));
++        if j.down && !just(since, now, LINK_GONE) {
++            self.fail(key, CLOSED, members);
++            return;
++        }
+         if !j.failed && now.0.saturating_sub(since.0) > t_join {
+             let why = match j.awaiting_since {
+                 Some(_) => format!(
+@@ -2210,6 +2343,9 @@ pub fn removed_here(why: OwnEnd) -> String {
+     }
+ }
+ 
++/// Why a join failed whose joiner's link closed.
++const CLOSED: &str = "their connection closed";
++
+ /// The console of a member whose client removes a joiner that never caught up (the backup kick).
+ pub fn removed_stuck(m: MemberKey) -> String {
+     format!("{} didn't finish joining and is being removed; they can try again.", capitalized(player(m)))
+@@ -2301,6 +2437,11 @@ mod tests {
+     const LINE: LineId = LineId(pe_seams::Hash([9; 32]));
+     const T0: HostTime = HostTime(1_000_000_000);
+ 
++    /// When a joiner whose link closed and who wasn't heard since `T0` is given up.
++    fn silent() -> HostTime {
++        HostTime(T0.0 + i64::try_from(LINK_GONE.as_nanos()).unwrap())
++    }
++
+     /// A's inviter in epoch 0, A alone, with B's reply to its invite.
+     /// `k`'s join, building, past its `JoinReady` at `step`, as that and later steps would leave it.
+     fn slotted(inv: &mut Inviter, k: MemberKey, step: Step) {
+@@ -2399,6 +2540,26 @@ mod tests {
+         assert_eq!(inv.join(), None);
+     }
+ 
++    /// A cut whose links close at once, where E's last word came 200 ms after B's: B isn't given up before E counts as silent.
++    /// Red with one time for both.
++    #[test]
++    fn a_joiner_heard_last_a_moment_before_the_others_is_no_quitter() {
++        let e = MemberKey([0x0e; 32]);
++        let ms = |ms: i64| HostTime(T0.0 + ms * 1_000_000);
++        let mut inv = ready();
++        inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
++        inv.entry_written(Ok(()), &[A], T0);
++        inv.on_link_up(B);
++        for now in (3_000..200_000).step_by(100) {
++            if now == 3_300 {
++                inv.on_link_down(B, &[A, B, e]);
++            }
++            let heard = [(B, ms(3_000)), (e, ms(now.min(3_200)))].into();
++            inv.tick(&AgreeAt { members: vec![A, B, e], epoch: 1, heard, ..Default::default() }, ms(now));
++            assert_eq!(inv.join(), Some((B, Step::Admitted, false)), "{now} ms");
++        }
++    }
++
+     /// (M2 F5; @engine-architect's addition, @fable-reviewer's deadline) The backup kick: a joiner another member
+     /// admitted, with no frame signature here, is kicked by this member's client once `T_join` + `BACKUP_MARGIN` has
+     /// passed both since this member first held its `Admit` and past its stamp. An `Admit` held late isn't kicked on
+@@ -2411,7 +2572,7 @@ mod tests {
+         let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+         let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+         let frame = |s: u64| Frame(1_000 + s * rate);
+-        let none = |_: MemberKey| false;
++        let none = |_: MemberKey| None;
+         let members = [A, c];
+         // Held from 0 s, stamped at frame(0): due at wait_s on both counts.
+         let (mut inv, _) = inviter();
+@@ -2436,12 +2597,12 @@ mod tests {
+         assert!(inv.kick_waiting());
+ 
+         // Signed, gone from the present set, undone, no grant, or this member's own joiner: no kick.
+-        let signed = |k: MemberKey| k == c;
++        let signed = |k: MemberKey| (k == c).then(|| frame(0));
+         for case in 0..5 {
+             let (mut inv, _) = inviter();
+             inv.note_joined(c, frame(0), false, None, at(0));
+             let mut members: Vec<MemberKey> = vec![A, c];
+-            let mut check: &dyn Fn(MemberKey) -> bool = &none;
++            let mut check: &dyn Fn(MemberKey) -> Option<Frame> = &none;
+             match case {
+                 0 => check = &signed,
+                 1 => members = vec![A],
+@@ -2455,6 +2616,12 @@ mod tests {
+             inv.backup_tick(&members, check, &|_| None, frame(wait_s + 1), rate, at(wait_s + 1));
+             assert!(!inv.kick_waiting(), "case {case}");
+         }
++        // It was a member before, and what it signed then says nothing of this time.
++        let (mut inv, _) = inviter();
++        inv.note_joined(c, frame(0), false, None, at(0));
++        let before = |k: MemberKey| (k == c).then(|| Frame(frame(0).0 - 1));
++        inv.backup_tick(&members, &before, &|_| None, frame(wait_s), rate, at(wait_s));
++        assert!(inv.kick_waiting());
+     }
+ 
+     /// Somebody joins, states a frame, and loses the line at once, before anything of theirs was compared: they aren't removed, and come back as anybody who was away. Somebody who has stated nothing since they were
+@@ -2466,7 +2633,7 @@ mod tests {
+         let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+         let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+         let frame = |s: u64| Frame(1_000 + s * rate);
+-        let none = |_: MemberKey| false;
++        let none = |_: MemberKey| None;
+         for (stated, back, kicked) in [
+             (None, false, true),
+             (Some(frame(2)), false, false),
+@@ -2501,7 +2668,7 @@ mod tests {
+         inv.tick(&AgreeAt { members: vec![A, c], ..Default::default() }, at(1));
+         assert_eq!((inv.join(), inv.stats.joined), (None, 1), "they are in");
+         inv.have_stated(&|_| None);
+-        inv.backup_tick(&[A, c], &|_| false, &|k| (k == c).then(|| at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
++        inv.backup_tick(&[A, c], &|_| None, &|k| (k == c).then(|| at(2)), frame(wait_s + 3), rate, at(wait_s + 3));
+         assert!(!inv.kick_waiting());
+     }
+ 
+@@ -2514,7 +2681,7 @@ mod tests {
+         let wait_s = T_JOIN.as_secs() + BACKUP_MARGIN.as_secs();
+         let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
+         let frame = |s: u64| Frame(1_000 + s * rate);
+-        let none = |_: MemberKey| false;
++        let none = |_: MemberKey| None;
+         let members = [A, c];
+         // Heard at 20 s: the wait counts from there.
+         let (mut inv, _) = inviter();
+@@ -2524,23 +2691,178 @@ mod tests {
+         assert!(!inv.kick_waiting(), "heard 20 s in: alive");
+         inv.backup_tick(&members, &none, &heard, frame(20 + wait_s), rate, at(20 + wait_s));
+         assert!(inv.kick_waiting(), "silent for the whole wait since: kicked");
+-        // Its admitting admin present and heard: not this member's to kick. Silent here for the whole wait, it counts
+-        // as gone (@coordinator-opus's ruling), and any admin kicks the silent joiner.
++        // Its admitting admin present: not this member's to kick, heard or not. Once it has left, any admin kicks the silent joiner.
+         let (mut inv, _) = inviter();
+         let d = MemberKey([0x0d; 32]);
+         inv.note_joined(c, frame(0), false, Some(d), at(0));
+         let d_heard = |k: MemberKey| (k == d).then(|| at(wait_s + 4));
+         inv.backup_tick(&[A, c, d], &none, &d_heard, frame(wait_s + 5), rate, at(wait_s + 5));
+         assert!(!inv.kick_waiting(), "the admitter is present and heard");
+-        let d_silent = |k: MemberKey| (k == d).then(|| at(0));
+-        inv.backup_tick(&[A, c, d], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
+-        assert!(inv.kick_waiting(), "the admitter present but silent for the whole wait: gone, for this judgement");
++        let e = MemberKey([0x0e; 32]);
++        let d_silent = |k: MemberKey| if k == e { Some(at(wait_s + 4)) } else { (k == d).then(|| at(0)) };
++        inv.backup_tick(&[A, c, d, e], &none, &d_silent, frame(wait_s + 5), rate, at(wait_s + 5));
++        assert!(!inv.kick_waiting(), "the admitter silent, but still a member: the joiner may be with them");
+         let (mut inv, _) = inviter();
+         inv.note_joined(c, frame(0), false, Some(d), at(0));
+         inv.backup_tick(&members, &none, &|_| None, frame(wait_s + 6), rate, at(wait_s + 6));
+         assert!(inv.kick_waiting(), "the admitter gone: any admin kicks a silent joiner");
+     }
+ 
++    /// D let C in, and seconds later this member hears neither of them: it's cut off, alone or with E, and C plays on with D. It
++    /// removes nobody, neither meanwhile nor as it's back and hears E a moment before C. Once D has left, a joiner who never came is
++    /// removed after a wait in which nobody else is silent.
++    /// Red with a joiner's silence counted while others are silent, with a silent D taken for gone, with only those heard since the
++    /// `Admit` counted, with who was silent before it counted, with two stuck joiners keeping each other in, with two who fell
++    /// silent at once not counted for each other, and with a wait that doesn't begin again.
++    #[test]
++    fn who_is_cut_off_removes_no_joiner_alone_or_with_others() {
++        let [c, d, e, f] = [0x0c, 0x0d, 0x0e, 0x0f].map(|k| MemberKey([k; 32]));
++        let (rate, wait_s, came) = (60u64, T_JOIN.as_secs() + BACKUP_MARGIN.as_secs(), 10);
++        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
++        // When this member first writes a kick of C's, in the 300 s from C's `Admit` at 10 s on: `there` says who is a member in a
++        // second besides this one and C, and `heard` whom it hears then. F, if there, was let in by D at the same time.
++        let kicked = |there: &dyn Fn(u64) -> Vec<MemberKey>, heard: &dyn Fn(MemberKey, u64) -> bool| {
++            let (mut inv, _) = inviter();
++            for k in [c, f] {
++                inv.note_joined(k, Frame(1_000), false, Some(d), at(came));
++            }
++            (came..came + 300).find(|s| {
++                let last = |k: MemberKey| (0..=*s).rev().find(|x| k != A && heard(k, *x)).map(at);
++                let members = [vec![A, c], there(*s)].concat();
++                inv.backup_tick(&members, &|_| None, &last, Frame(1_000 + s * rate), rate, at(*s));
++                inv.kicks.iter().any(|(k, _)| *k == c)
++            })
++        };
++        let after =
++            |when: Option<u64>, from: u64| when.is_some_and(|s| (from + wait_s - 1..from + wait_s + 6).contains(&s));
++        let both = |_: u64| vec![d, e];
++        let back = |k: MemberKey| if k == c { 101 } else { 100 };
++        assert_eq!(kicked(&both, &|k, s| s < 13 || s >= back(k)), None, "cut off alone, then back");
++        assert_eq!(kicked(&both, &|_, s| s < 13), None, "cut off for good");
++        assert_eq!(kicked(&both, &|k, s| s < 13 || k == e), None, "cut off with E, for good");
++        assert_eq!(kicked(&both, &|k, s| s < 13 || k == e || s >= back(k)), None, "cut off with E, then back");
++        assert_eq!(kicked(&|_| vec![e], &|k, s| s < 13 || s >= back(k)), None, "D has left, and C plays on with E");
++        // This member let C in itself, and is cut off from C and D, but not from E.
++        let (mut inv, _) = inviter();
++        inv.note_joined(c, Frame(1_000), false, Some(A), at(came));
++        for s in came..came + 300 {
++            let last = |k: MemberKey| Some(at(if k == e { s } else { s.min(13) }));
++            inv.backup_tick(&[A, c, d, e], &|_| None, &last, Frame(1_000 + s * rate), rate, at(s));
++            assert!(!inv.kick_waiting(), "{s}");
++        }
++        // D leaves at 60 s, and C never came.
++        let d_left = |s: u64| if s < 60 { vec![d, e] } else { vec![e] };
++        let never = |k: MemberKey, _: u64| k != c;
++        let when = kicked(&d_left, &never);
++        assert!(after(when, 60), "D gone, E here: {when:?}");
++        let when = kicked(&d_left, &|k, s| k != c && (s < 13 || k == e));
++        assert!(after(when, 60), "D silent until it has left: {when:?}");
++        let when = kicked(&d_left, &|k, s| k != c && !(70..120).contains(&s));
++        assert!(after(when, 120), "E silent for a while: the wait begins again: {when:?}");
++        // D was gone as C's `Admit` came, and this member is cut off from everybody right after it, hearing E no more.
++        assert_eq!(kicked(&|_| vec![e], &|k, s| k == e && s < came), None, "E was heard just before");
++        let when = kicked(&|_| vec![d, e], &|k, s| k == e && s < 2);
++        assert_eq!(when, None, "D is still a member");
++        let when = kicked(&|_| vec![e], &|k, s| k == e && s < 2);
++        assert!(after(when, came), "E had been silent before C came: {when:?}");
++        // F is stuck as well: they don't keep each other in, unless both fell silent at once.
++        let when = kicked(&|_| vec![e, f], &|k, _| k == e);
++        assert!(after(when, came), "neither ever came: {when:?}");
++        let when = kicked(&|_| vec![e, f], &|k, s| k == e || (k == c && s < 13) || (k == f && s < 30));
++        assert!(after(when, 13), "one after the other: {when:?}");
++        assert_eq!(kicked(&|_| vec![f], &|_, s| s < 13), None, "both at once: they may be together");
++        // Nobody else is there: only C can be the silent one.
++        let when = kicked(&|_| vec![], &|_, s| s < 13);
++        assert!(after(when, 13), "the two of them alone: {when:?}");
++    }
++
++    /// The same for whoever let the joiner in, in their own game: B is admitted, and seconds later E and B aren't heard any more, and
++    /// their links close. B may well finish joining with E's help. So nothing happens to it, and once both are back its join is over,
++    /// though its word that it has the world never came. But B is removed when it alone is silent, sooner if its link closed.
++    /// Red with a joiner removed as its link closes, with its silence counted while E is silent, and without its frame signature.
++    #[test]
++    fn who_let_a_joiner_in_and_is_cut_off_does_not_remove_them() {
++        let [e, f] = [0x0e, 0x0f].map(|k| MemberKey([k; 32]));
++        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
++        // How B's join ends in 300 s, and when: whether it is removed. B's link closes at `down`, and B signs frames from `signs` on.
++        let ends = |others: &[MemberKey], heard: &dyn Fn(MemberKey, u64) -> bool, down: u64, signs: u64| {
++            let mut inv = ready();
++            inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
++            inv.entry_written(Ok(()), &[A], T0);
++            inv.on_link_up(B);
++            if others.contains(&f) {
++                inv.note_joined(f, Frame(100), false, Some(A), T0);
++            }
++            let members = [&[A, B][..], others].concat();
++            (0..300).find_map(|s| {
++                if s == down {
++                    inv.on_link_down(B, &members);
++                }
++                let last = |k: MemberKey| (0..=s).rev().find(|x| heard(k, *x)).map(|x| (k, at(x)));
++                let now = AgreeAt {
++                    members: members.clone(),
++                    epoch: 1,
++                    heard: members[1..].iter().filter_map(|k| last(*k)).collect(),
++                    signed: [(B, Frame(if s >= signs { 101 } else { 99 }))].into(),
++                    ..Default::default()
++                };
++                inv.tick(&now, at(s));
++                inv.join().is_none().then(|| (s, inv.kick_waiting()))
++            })
++        };
++        const NEVER: u64 = 999;
++        let cut = |k: MemberKey, s: u64| s < 3 || s >= if k == B { 101 } else { 100 };
++        assert_eq!(ends(&[e], &cut, 33, 103), Some((103, false)), "cut off, then back: B is in");
++        assert_eq!(ends(&[e], &cut, 3, 103), Some((103, false)), "its link closed at once");
++        assert_eq!(ends(&[e], &|_, s| s < 3, 33, NEVER), None, "cut off for good");
++        assert_eq!(
++            ends(&[f], &|_, s| s < 3, 33, NEVER),
++            None,
++            "F was let in just before, and is silent since the same moment"
++        );
++        assert_eq!(
++            ends(&[e], &|_, _| true, 3, 20),
++            Some((20, false)),
++            "only its link is gone, and E passes on what it says"
++        );
++        let here = |k: MemberKey, s: u64| k == e || s < 3;
++        let t_join = T_JOIN.as_secs();
++        assert_eq!(ends(&[e], &here, NEVER, NEVER), Some((3 + t_join, true)), "E is heard, and B isn't");
++        assert_eq!(ends(&[e], &here, 10, NEVER), Some((12, true)), "and its link closes");
++        assert_eq!(ends(&[e], &here, 3, NEVER), Some((12, true)), "it quit");
++        assert_eq!(ends(&[], &here, 3, NEVER), Some((12, true)), "it quit, and nobody else is there");
++        assert_eq!(
++            ends(&[f], &|k, s| s < if k == f { 20 } else { 3 }, NEVER, NEVER),
++            Some((3 + t_join, true)),
++            "F crashed later"
++        );
++    }
++
++    /// B and somebody else fall silent just after B was let in, and it stays so. B isn't removed for that, but it holds up nothing
++    /// for long either: once it wasn't heard for `T_join`, the scripts here can be saved again, and this player can leave. When B is
++    /// heard again without having finished, it holds both as before. Red with both held for as long as the join is open.
++    #[test]
++    fn a_joiner_who_is_not_heard_holds_up_no_scripts_and_no_leave_for_long() {
++        let e = MemberKey([0x0e; 32]);
++        let at = |s: u64| HostTime(T0.0 + i64::try_from(s * 1_000_000_000).unwrap());
++        let mut inv = ready();
++        inv.take_entry(&[], false, Frame(100), T0).expect("the Admit");
++        inv.entry_written(Ok(()), &[A], T0);
++        let t_join = T_JOIN.as_secs();
++        for s in 0..700 {
++            let last = match s {
++                0..3 => s,
++                3..650 => 2,
++                _ => s,
++            };
++            let heard = BTreeMap::from([(B, at(last)), (e, at(last))]);
++            inv.tick(&AgreeAt { members: vec![A, B, e], epoch: 1, heard, ..Default::default() }, at(s));
++            assert_eq!((inv.join().map(|j| j.0), inv.kick_waiting()), (Some(B), false), "B stays, at {s}");
++            let holds = s <= 2 + t_join || s >= 650;
++            assert_eq!((inv.holds_script_commits(), inv.holds_leave()), (holds, holds), "at {s}");
++        }
++    }
++
+     /// A kick queued on the grant goes when the grant does, and isn't written once it comes back (the joiner may
+     /// have joined again meanwhile): a present admin's backup kicks it instead (@neon-reviewer).
+     #[test]
+@@ -2552,7 +2874,7 @@ mod tests {
+         let members = [A, c];
+         let (mut inv, _) = inviter();
+         inv.note_joined(c, Frame(1_000), false, None, at(0));
+-        inv.backup_tick(&members, &|_| false, &|_| None, Frame(1_000 + wait_s * rate), rate, at(wait_s));
++        inv.backup_tick(&members, &|_| None, &|_| None, Frame(1_000 + wait_s * rate), rate, at(wait_s));
+         assert!(inv.kick_waiting(), "queued on the grant");
+         inv.set_admins(Some(&[]), &members);
+         assert!(!inv.kick_waiting(), "no grant: nothing to write");
+@@ -3211,6 +3533,7 @@ mod tests {
+                 Ends::LinkDown => {
+                     inv.on_link_up(B);
+                     inv.on_link_down(B, &[A, B]);
++                    inv.tick(&AgreeAt { members: vec![A, B], epoch: 0, ..Default::default() }, silent());
+                 }
+                 // In the same tick as the Admit's write: no time passes before the kick is due.
+                 Ends::Cancelled => inv.on_message(B, AppMsg::JoinCancelled, &[A, B], T0),
+@@ -3257,6 +3580,8 @@ mod tests {
+         inv.entry_written(Ok(()), &[A], T0);
+         inv.on_link_up(B);
+         inv.on_link_down(B, &[A, B]);
++        inv.tick(&AgreeAt { members: vec![A, B], epoch: 0, ..Default::default() }, silent());
++        assert!(inv.kick_waiting());
+         inv.set_admins(Some(&[]), &[A, B]);
+         assert_eq!(inv.take_entry(&[], false, Frame(400), T0), None, "no admin action on a missing grant");
+     }
+@@ -3508,6 +3833,7 @@ mod tests {
+         assert_eq!(admitted_at(&mut inv, 101, &[me]), Some(b));
+         let _ = (inv.take_acts(), inv.take_notices());
+         inv.on_link_down(b, &[me]);
++        inv.tick(&AgreeAt { members: vec![me], epoch: 1, ..Default::default() }, silent());
+         inv.on_message(c, AppMsg::JoinCancelled, &[me], T0);
+         assert_eq!([b, c, d].map(|k| inv.join_of(k)), [None, None, Some((Step::Ready, false))]);
+         assert_eq!(inv.kicks, vec![(b, RemoveReason::Admin), (c, RemoveReason::Departed)], "each its own removal");
+@@ -3920,6 +4246,7 @@ mod tests {
+         assert!(inv.take_acts().contains(&Act::Send(B, AppMsg::JoinAdmitted { stamp: Frame(120), back: true })));
+         inv.on_link_up(B);
+         inv.on_link_down(B, &members);
++        inv.tick(&returning_at(&members, open_at(5), 120), silent());
+         let departed = pe_seams::Remove { key: B, reason: RemoveReason::Departed }.encode().to_vec();
+         assert_eq!(inv.take_entry(&[], false, Frame(200), T0), Some(departed));
+     }
+diff --git a/crates/pe-app/src/net.rs b/crates/pe-app/src/net.rs
+index 02c3033a1fc1c5a457789629a682d5d143b31e1b..68b27f709f2aae20ab5a8351daa74f7fa4da4e6b 100644
+--- a/crates/pe-app/src/net.rs
++++ b/crates/pe-app/src/net.rs
+@@ -2945,13 +2945,9 @@ impl NetHook for MemberHook {
+                 _ => {}
+             }
+         }
+-        // A joiner has caught up once this member holds a frame signature of its: a pair of its compared at a frame.
+-        let pairs = agree.pair_states();
+-        let signed = |k: MemberKey| {
+-            use pe_seams::PairState::{CatchingUp, Unknown};
+-            (pairs.iter())
+-                .any(|p| (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None }))
+-        };
++        // A joiner has caught up once this member holds a frame signature of its from after its `Admit`.
++        let caught_up = crate::join::signed_here(agree);
++        let signed = |k: MemberKey| caught_up.get(&k).copied();
+         i.have_stated(&|k| agree.newest_stated(k));
+         i.backup_tick(&agree.present(), &signed, &|k| agree.last_heard(k), present, rate_hz, now);
+         let members = agree.present();
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index d2238dcdeb5b0a25cc5251e1b6230b0c9d2e0410..0e7a47b6e97dc9629e9dfbc40eb39bc55e70cce1 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -16935,7 +16935,7 @@ pub(crate) mod tests {
+ 
+     /// D's network hook in the backup row (F5 owed row 5): pe-app's own `Inviter`, driven as net.rs's `MemberHook`
+     /// drives it for the backup kick (`note_joined` on each `Joined`, `backup_tick` each tick with the same `signed`
+-    /// and `last_heard` inputs), on a known admin grant. The admitter, A, reads as never heard here: from D's side A is
++    /// and `last_heard` inputs), on a known admin grant. The admitter, A, reads as no member here: from D's side A is
+     /// gone, so the judgement of B is D's to make (the backup's case).
+     struct BackupOnly {
+         inv: crate::join::Inviter,
+@@ -16989,20 +16989,14 @@ pub(crate) mod tests {
+                     self.inv.note_joined(*member, *at, *undone, Some(*by), now);
+                 }
+             }
+-            let pairs = agree.pair_states();
+             let (joiner, unsigned) = (self.joiner, self.unsigned);
+-            let signed = |k: MemberKey| {
+-                use pe_seams::PairState::{CatchingUp, Unknown};
+-                !(unsigned && k == joiner)
+-                    && (pairs.iter()).any(|p| {
+-                        (p.a == k || p.b == k) && !matches!(p.state, Unknown | CatchingUp { last_in_step: None })
+-                    })
+-            };
++            let caught_up = crate::join::signed_here(agree);
++            let signed = |k: MemberKey| caught_up.get(&k).copied().filter(|_| !(unsigned && k == joiner));
+             let admitter = self.admitter;
+-            let heard = |k: MemberKey| if k == admitter { None } else { agree.last_heard(k) };
+-            self.inv.backup_tick(&agree.present(), &signed, &heard, present, rate_hz, now);
++            let members: Vec<MemberKey> = agree.present().into_iter().filter(|k| *k != admitter).collect();
++            self.inv.backup_tick(&members, &signed, &|k| agree.last_heard(k), present, rate_hz, now);
+             let mut seen = self.seen.lock().expect("the backup's counts");
+-            if seen.b_signed_at.is_none() && signed(self.joiner) {
++            if seen.b_signed_at.is_none() && signed(self.joiner).is_some() {
+                 seen.b_signed_at = Some(present);
+             }
+             if seen.kick_waiting_at.is_none() && self.inv.kick_waiting() {
+@@ -17024,6 +17018,26 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// The network hook of whoever let somebody in: pe-app's own `Inviter`, ticked as net.rs's `MemberHook` ticks it.
++    struct LetSomebodyIn {
++        inv: Arc<std::sync::Mutex<crate::join::Inviter>>,
++        /// Whether whole frames of anybody were ever compared here.
++        compared: Arc<std::sync::atomic::AtomicBool>,
++    }
++
++    impl NetHook for LetSomebodyIn {
++        fn on_event(&mut self, _: &NetEvent, _: &mut dyn Agreement, _: &dyn WorldFacts) {}
++        fn claim(&mut self, _: MemberKey, bytes: &[u8], _: HostTime, _: &dyn Agreement) -> bool {
++            crate::join::AppMsg::decode(bytes).is_some()
++        }
++        fn on_agree_events(&mut self, _: &[AgreeEvent], agree: &dyn Agreement, _: Frame, _: u64, now: HostTime) {
++            if !crate::join::signed_here(agree).is_empty() {
++                self.compared.store(true, Ordering::SeqCst);
++            }
++            self.inv.lock().expect("the inviter").on_tick(agree, now);
++        }
++    }
++
+     /// A member's replica counts in [`join_refresh_run`] ([`Damaged::seen`]): pe-replica's protocol faults and re-run
+     /// counts, and the running jobs an import cancelled (pe-replica's `cancel_rerun`, which counts none), counted in
+     /// the wrapper around the call that cancels.
+@@ -19956,6 +19970,70 @@ pub(crate) mod tests {
+         assert!(joined.iter().all(|j| j.is_some_and(|j| j < 20 * hz)), "15 s aren't enough: {joined:?}");
+     }
+ 
++    /// (Regions; @chunks-reviewer) A lets B in, and B's word that it has the world is lost with the link. B plays on, and A sees that by
++    /// what B states of its part: whole frames are never signed there. So the join is over, and when B's line breaks half a minute
++    /// later, A doesn't throw them out as somebody who never got in. Red with only signed frames counted.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
++    fn whoever_plays_has_joined_though_their_word_of_it_was_lost() {
++        use pe_seams::test_util::TestKeys;
++        let hz = u64::from(RATE.hz());
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (TestKeys::new(76, 2), Hub::default());
++        let [a, b] = [0, 1].map(|i| keys.key(i));
++        hub.parts_only.store(true, Ordering::SeqCst);
++        for link in [(a, b), (b, a)] {
++            hub.delay.lock().expect("the delays").insert(link, 25_000_000);
++            hub.dark.lock().expect("the cuts").insert(link, (30_000_000_000, 600_000_000_000));
++        }
++        let line = pe_world::preset::m1_line();
++        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
++        let mut members = vec![a, b];
++        members.sort();
++        let (hook, _) = BackupOnly::new(a, line, a, b, false);
++        let mut inv = hook.inv;
++        inv.has_let_in(b, Frame(hz), clock.host_time_of(Frame(hz)));
++        let inv = Arc::new(std::sync::Mutex::new(inv));
++        let compared = Arc::<std::sync::atomic::AtomicBool>::default();
++        let mut hook =
++            Some(Box::new(LetSomebodyIn { inv: inv.clone(), compared: compared.clone() }) as Box<dyn NetHook>);
++        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis, parts: true };
++        let world = a_row_to_push(line, &[]);
++        let mut sims: Vec<Sim> = [0, 1]
++            .map(|i: usize| {
++                let hands = Arc::new(StillHands([0.0, 1.2, -0.4]));
++                let hook = if i == 0 { hook.take() } else { None };
++                set.founder_on(i, hook, hands, crate::world::threaded_in_sim_time, world.clone())
++            })
++            .into();
++        let mut over = None;
++        for f in 1..=60 * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            for s in &mut sims {
++                s.tick(now).expect("ticked");
++            }
++            let mut inv = inv.lock().expect("the inviter");
++            if f == 32 * hz {
++                inv.on_link_down(b, &[a, b]);
++            }
++            assert!(!inv.kick_waiting(), "B is thrown out at {f}");
++            if over.is_none() && inv.join().is_none() {
++                over = Some(f);
++            }
++            drop(inv);
++            if works(&sims) {
++                pace_while_open();
++            }
++        }
++        let silent = sims[0].agree.last_heard(b).expect("B was heard");
++        println!("B's join was over at {over:?}, and B was last heard at {} s", silent.0 / 1_000_000_000);
++        assert!(silent.0 < 32 * 1_000_000_000, "the line didn't break: it tests nothing");
++        assert!(!compared.load(Ordering::SeqCst), "whole frames were compared: it tests nothing");
++        assert!(over.is_some_and(|f| f < 20 * hz), "over at {over:?}");
++        assert_eq!(inv.lock().expect("the inviter").stats.joined, 1);
++    }
++
+     /// (@provenance-eng, @engine-architect) One lets somebody in from far away, while another one keeps pushing a crate where they arrive. So whoever gives the start has never heard of what that one did
+     /// right before it. The newcomer is in within a few seconds all the same, doesn't begin anew, and has the crate where the other one has it. Red with such an action counted as missing from the start.
+     #[test]
+@@ -23709,6 +23787,101 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// A lets B in at 5 s, and right after that both their games crash: B never got the world, and stays listed, since A, who
++    /// judges it, is still a member ([`crate::join::Inviter::backup_tick`]). B's new game gets in through C at 20 s all the same,
++    /// by a `Return`, while the old entry and A are still listed: it has the world within seconds, everybody there counts it with
++    /// two hands, and C, D and B end in step. The silent A holds up none of that, only what settles. C's hook writes the `Return`
++    /// here; in play C's game gives B the world only if the `Return` opens B's membership anew (`Inviter::on_tick`), so that is
++    /// asked for as well. Red with a `Return` that does nothing for a key that is a member: B's is still the one of the `Admit`.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: three ball pits on scripted time (run with --release)")]
++    fn a_joiner_who_never_got_in_comes_in_through_another_while_still_listed() {
++        use pe_seams::test_util::TestKeys;
++        let hz = u64::from(RATE.hz());
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let keys = TestKeys::new(47, 4);
++        let [a, c, d, b] = [0, 1, 2, 3].map(|i| keys.key(i));
++        let mut members = vec![a, c, d];
++        members.sort();
++        let line = pe_world::preset::m1_line();
++        let genesis = Cut { at: CutRef { line, height: 0, frame: Frame(0) }, heads: Vec::new() };
++        let hub = quick_links(&[a, b, c, d]);
++        let s = |secs: i64| HostTime(secs * 1_000_000_000);
++        let admit = pe_seams::Admit::new(b, crate::genesis::Role::Joiner.perms()).encode().to_vec();
++        let back = pe_seams::Return::of_member(b).encode().to_vec();
++        let writes = |at: HostTime, entry: Vec<u8>| {
++            let written = Arc::new(std::sync::Mutex::new(Vec::new()));
++            let hook = Planned { plan: [(at, entry)].into_iter().collect(), written: written.clone() };
++            (written, Some(Box::new(hook) as Box<dyn NetHook>))
++        };
++        let ((admitted, a_hook), (returned, c_hook)) = (writes(s(5), admit), writes(s(20), back));
++        let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis, parts: false };
++        let (mut a_sim, mut b_sim) = (Some(set.founder(0, a_hook)), None::<Sim>);
++        let mut here = vec![set.founder(1, c_hook), set.founder(2, None)];
++        let (mut stamp, mut second, mut b_in) = (None, None, None);
++        let end = 50 * hz;
++        for f in 1..=end {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            for sim in here.iter_mut().chain(&mut a_sim) {
++                sim.tick(now).expect("ticked");
++            }
++            if works(here.iter().chain(&a_sim).chain(&b_sim)) {
++                pace_while_open();
++            }
++            if stamp.is_none()
++                && let Some((_, at)) = admitted.lock().expect("the written entries").first().copied()
++            {
++                stamp = Some(at);
++                b_sim = Some(set.joiner(3, a, 0, at, now));
++            }
++            // A hundred milliseconds later both are gone; the `Admit` has reached C and D by then.
++            if a_sim.is_some() && f >= 5 * hz + hz / 10 {
++                assert!(b_sim.take().expect("A wrote B's Admit").joining(), "B had the world: the row tests nothing");
++                a_sim = None;
++            }
++            if second.is_none()
++                && let Some((_, at)) = returned.lock().expect("the written entries").first().copied()
++            {
++                for (who, sim) in ["C", "D"].iter().zip(&here) {
++                    let listed = sim.agree.present();
++                    assert!(listed.contains(&a) && listed.contains(&b), "{who} lists A and B until then: {listed:?}");
++                    assert!(!crate::join::signed_here(&*sim.agree).contains_key(&b), "{who} heard of B's world");
++                }
++                let mut old = Port::new(b, hub.clone());
++                while pe_seams::Transport::poll(&mut old).is_some() {}
++                b_sim = Some(set.joiner_by(3, c, 1, at, true, now));
++                second = Some(at);
++            }
++            if let Some(bs) = &mut b_sim {
++                let _ = bs.tick(now);
++                if second.is_some() && b_in.is_none() && !bs.joining() && bs.join_failed().is_none() {
++                    b_in = Some(f);
++                }
++            }
++        }
++        let bs = b_sim.expect("B again");
++        println!("let in at {stamp:?}, back at {second:?}, B in at {b_in:?} of {end}");
++        assert_eq!((bs.join_failed(), bs.removed()), (None, None), "B's new game is in");
++        assert!(b_in.is_some_and(|f| f < 35 * hz), "B has the world within 15 s: {b_in:?}");
++        for (who, sim) in [("C", &here[0]), ("D", &here[1]), ("B", &bs)] {
++            let listed = sim.agree.present();
++            assert!(listed.contains(&a) && listed.contains(&b), "{who}: A is still a member, and B is one: {listed:?}");
++            let since = sim.agree.present_table().members().get(&b).map(|m| m.since);
++            assert_eq!(since, second, "{who}: B is a member since its return");
++            let hands = sim
++                .published()
++                .map_or(0, |v| v.objects.iter().filter(|o| o.hand_of.is_some_and(|(m, _)| m == b)).count());
++            assert_eq!(hands, 2, "{who}: B's two hands");
++            // The newest frame a pair can have compared is a little over 3 s back (the readmission row's bound).
++            let pairs = sim.agree.pair_states();
++            let theirs: Vec<_> = pairs.iter().filter(|p| p.a != a && p.b != a).collect();
++            let old =
++                |p: &pe_seams::PairView| !matches!(p.state, pe_seams::PairState::InStep { at } if at.0 + 4 * hz > end);
++            assert!(!theirs.is_empty() && !theirs.iter().any(|p| old(p)), "{who}'s pairs without A: {theirs:?}");
++        }
++    }
++
+     /// (M3 A8, 1c-4) Members whose links take 25 ms, each delivering in order.
+     fn quick_links(ids: &[MemberKey]) -> Hub {
+         let hub = Hub::default();
+diff --git a/crates/pe-app/tests/builds.rs b/crates/pe-app/tests/builds.rs
+index 7c15943c9ef45f8764377a67a792075a799d52f0..4db45aa3c4b9741694c00cb1686717fef724db9a 100644
+--- a/crates/pe-app/tests/builds.rs
++++ b/crates/pe-app/tests/builds.rs
+@@ -153,6 +153,10 @@ fn a_voter_builds_checks_loads_and_attests_once() {
+         let again = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
+         assert!(again.loaded.is_empty() && again.attest.is_empty() && again.failed.is_empty(), "{again:?}");
+         assert_eq!(*told.lock().unwrap(), [false]);
++        // Somebody who came in meanwhile isn't a voter: they have it ready for when it starts, and say nothing of it.
++        let mut late = Attester::new(TestKeys::new(6, 1).key(0));
++        let pass = late.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
++        assert_eq!((pass.loaded, pass.attest.len(), pass.failures.len()), (vec![(lamp(), v())], 0, 0));
+     });
+ }
+ 
+diff --git a/crates/pe-world/src/apply.rs b/crates/pe-world/src/apply.rs
+index a246cd9c135223c16732671c9d4576b54bcf19d3..be51aab585bafc4b896a326340c01ca0a013b05a 100644
+--- a/crates/pe-world/src/apply.rs
++++ b/crates/pe-world/src/apply.rs
+@@ -1627,10 +1627,34 @@ impl World {
+         }
+     }
+ 
++    /// Who has to build a new version of a script by `author` (logic.md 6.2a item 1), in key order: every member, but where only
++    /// what is near somebody runs, not who hasn't been anywhere since they were let in ([`Presences::known`]). Such a one may
++    /// never come in, and the others would wait for a build of theirs. Who was here and isn't heard any more counts on, or both
++    /// sides of a cut could start a version of their own.
++    ///
++    /// Of a newcomer who was let in just before a cut, the other side may know that they are here. So only as many are left out
++    /// as still leave no room for a quorum there: as many as answer here, and a quorum of all, are more than there are.
++    ///
++    /// [`Presences::known`]: pe_seams::presence::Presences::known
++    fn script_voters(&self, author: &MemberKey) -> Vec<MemberKey> {
++        let mut voters: Vec<MemberKey> = self.members.keys().copied().collect();
++        if !self.has_ranges() {
++            return voters;
++        }
++        let (all, all_of_them) = (voters.len(), crate::script::quorum(voters.len()));
++        let at = &self.present.at;
++        for k in self.members.keys().filter(|k| *k != author && !at.known(k)) {
++            if crate::script::quorum(voters.len() - 1) + all_of_them > all {
++                voters.retain(|v| v != k);
++            }
++        }
++        voters
++    }
++
+     /// `CommitScript` (7.9, logic.md 6.2a): the stamp, the base, the version's components and the re-key's limits,
+-    /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, and the
+-    /// commit is its author's attestation if the author is one. A local script's version waits for nobody (logic.md 7.5):
+-    /// it replaces the current one here, re-key and all, from this frame on.
++    /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, less who hasn't
++    /// been here yet ([`Self::script_voters`]), and the commit is its author's attestation if the author is one. A local script's
++    /// version waits for nobody (logic.md 7.5): it replaces the current one here, re-key and all, from this frame on.
+     fn op_commit(
+         &mut self,
+         cx: &mut Cx,
+@@ -1698,7 +1722,7 @@ impl World {
+             }
+             return Ok(());
+         }
+-        let voters: Vec<MemberKey> = self.members.keys().copied().collect();
++        let voters = self.script_voters(&cx.author);
+         let attested = if voters.contains(&cx.author) { vec![(cx.author, cx.frame)] } else { Vec::new() };
+         let deadline = Frame(cx.frame.0.saturating_add(attest_window(new.source.len, self.rate.hz())));
+         let pending = PendingCommit {
+diff --git a/crates/pe-world/tests/script.rs b/crates/pe-world/tests/script.rs
+index e9aa48d30094b244ed0e7f0b6f1d53ba58b27d16..bf07851e3534225b1cc1b848811d952554473f93 100644
+--- a/crates/pe-world/tests/script.rs
++++ b/crates/pe-world/tests/script.rs
+@@ -18,6 +18,7 @@ use pe_world::script::{
+     Author, IdleScript, Kind, MARKS_NAME, MAX_REKEY_ROWS, MAX_SCRIPTS, ModuleRow, Ran, STOPS_NAME, TAG_NAME,
+     attest_window, pack_source, quorum, script_component_id, tag_desc,
+ };
++use pe_world::test_util::stand_at;
+ use pe_world::{
+     BlobRef, BlobStore, Blocked, BuildFailure, Claim, Footprint, FrameEnd, LogicReport, VoidKind, Voided, World, perm,
+ };
+@@ -1555,6 +1556,82 @@ fn a_failure_is_one_per_voter_superseded_by_a_success_and_refused_after_one() {
+     ));
+ }
+ 
++/// A world of `n` members where only what is near somebody runs. Those of `there` are there since frame 1.
++fn some_there(n: u32, there: &[usize]) -> World {
++    let keys = TestKeys::new(1, n);
++    let mut w = fx().w;
++    for k in keys.sorted_keys() {
++        w.set_member(k, perm::EDITOR);
++    }
++    let stand: Vec<_> = there.iter().map(|i| (keys.key(*i), Pos::ORIGIN)).collect();
++    stand_at(&mut w, 2, &stand, Frame(1));
++    w
++}
++
++/// Whether the first member's new version starts at the end of the frame in which it and each of `build` built it.
++fn starts(w: &World, build: &[usize]) -> bool {
++    let (mut w, keys, t) = (w.clone(), TestKeys::new(1, 6), first(1, 1));
++    ok(&run_at(&mut w, &mut EntryBuilder::new(&keys, 0), &t, 5));
++    for i in build {
++        ok(&run_at(&mut w, &mut EntryBuilder::new(&keys, *i), &attest_of(&t), 5));
++    }
++    w.end_frame(Frame(5)).activated.len() == 1
++}
++
++/// (@engine-architect) Four are on the list. The third's game has crashed, and the fourth was let in and never got in. The first
++/// two start a new version all the same: the fourth doesn't count. Somebody who has been there counts on, though no time runs
++/// because of them any more: they may be on the other side of a cut, and start a version there. In a world that runs whole for
++/// everybody all count. Red with all members counted, and with only those counted because of whom time runs.
++#[test]
++fn whoever_never_got_in_doesnt_count_for_a_new_version() {
++    let keys = TestKeys::new(1, 4);
++    let mut w = some_there(4, &[0, 1, 2]);
++    w.end_presence(keys.key(2));
++    assert!(starts(&w, &[1]), "two of the three who have been here");
++    let mut w = some_there(4, &[0, 1, 2, 3]);
++    assert!(!starts(&w, &[1]), "the fourth is here");
++    assert!(starts(&w, &[1, 3]), "and counts");
++    for i in [2, 3] {
++        w.end_presence(keys.key(i));
++    }
++    assert!(!starts(&w, &[1]), "both were here, and may only be cut off");
++    let mut whole = fx().w;
++    for k in keys.sorted_keys() {
++        whole.set_member(k, perm::EDITOR);
++    }
++    assert!(!starts(&whole, &[1]), "in a world that runs whole");
++}
++
++/// Somebody who isn't counted for a version comes in while it waits, and says that they have built it. That is refused and
++/// changes nothing: the version starts once one more of those counted has built it, and then it is theirs as well.
++#[test]
++fn whoever_comes_in_while_a_version_waits_doesnt_count_for_it() {
++    let keys = TestKeys::new(1, 4);
++    let by = |i| EntryBuilder::new(&keys, i);
++    let (mut w, t) = (some_there(4, &[0, 1, 2]), first(1, 1));
++    ok(&run_at(&mut w, &mut by(0), &t, 5));
++    stand_at(&mut w, 2, &[(keys.key(3), Pos::ORIGIN)], Frame(6));
++    let before = w.pending()[&asset()].clone();
++    assert!(matches!(refused(&run_at(&mut w, &mut by(3), &attest_of(&t), 7)), Reason::Invalid { .. }));
++    assert_eq!(w.pending()[&asset()], before);
++    assert!(w.end_frame(Frame(7)).activated.is_empty());
++    ok(&run_at(&mut w, &mut by(1), &attest_of(&t), 8));
++    assert_eq!(w.end_frame(Frame(8)).activated.len(), 1);
++    assert_eq!(w.modules()[&asset()].activate_at, Frame(9));
++}
++
++/// The first one lets others in and is cut off at once, so for them the others aren't there yet. On the other side they are, and
++/// are enough to start a version of their own. So the first one alone can't. With only one other they can: that one alone
++/// couldn't. Red with everybody left out who hasn't been there.
++#[test]
++fn whoever_is_cut_off_from_newcomers_starts_no_version_alone() {
++    for n in 3..=6 {
++        assert!(!starts(&some_there(n, &[0]), &[]), "{n} on the list");
++    }
++    assert!(starts(&some_there(3, &[0, 1, 2]), &[1]), "two of three who are here do");
++    assert!(starts(&some_there(2, &[0]), &[]));
++}
++
+ /// A failure for the asset's current version is a record only (logic.md 6.2 step 3): the log's statement that this
+ /// member split off, which changes nothing in the world; a non-member's is refused.
+ #[test]
+diff --git a/docs/spec/app.md b/docs/spec/app.md
+index c9354ab5fcf9ab3ab992ce1823c1ea9c7f5e087e..cf81a564ad2a5579090f8fc798acba6a69981d0f 100644
+--- a/docs/spec/app.md
++++ b/docs/spec/app.md
+@@ -747,7 +747,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
+   state, its simulation from E to the present, and its first vote. A plays on its predictions meanwhile; its own
+   entries wait for B, and its hand entries pause once pe-agree's backlog holds them (section 3, step 2), as with a
+   stalled link [I]. The join fails at A (@design-reviewer's Low 1):
+-  - at once when B's link closes before that cut: B gave up and quit, or crashed and its link idled out;
++  - at once when B's link closes before the `Admit`, and after it by B's silence ("Once B is admitted", below): B gave up and quit,
++    or crashed and its link idled out;
+   - or when the join takes no step for `T_join` (30 s, a stated setting). Its steps are the `Admit`, `JoinStart`
+     sent, `JoinImported` (a pe-app message on the Protocol lane that B sends when pe-diverge reports `Joined`) and
+     that first final cut. Each starts the time again, so the fetch and the catch-up each get a whole `T_join`.
+@@ -769,6 +770,30 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
+   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
+   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
+ 
++  Once B is admitted, B's silence counts only while nobody else is silent (@coordinator-opus's ruling, 2026-12-25). Else A may be
++  cut off itself, alone or with others, and B play on with the rest: A hears the same either way. So:
++  - Somebody else is a member this game heard in the 5 s before the `Admit` came or at any time since. They are silent when
++    they weren't heard for 5 s. Another joiner who hasn't finished counts only if B and they fell silent at the same moment.
++  - The time starts again once whoever was silent is heard or has left.
++  - B's link closing removes B only once B wasn't heard for 10 s, by any path: in a cut B's last word can come a moment before
++    the others', and they have to count as silent first. B has finished joining once a frame signature of
++    B's from after the `Admit` is here, too: `JoinImported` can be lost with the link. With regions nobody signs whole frames,
++    and what B has stated of its part counts instead.
++  - Only B's removal waits for somebody else who is silent. Once B wasn't heard for `T_join`, the join holds back neither script
++    commits nor A's own `Leave`. If B comes back later, it gets those scripts as anybody does who was away.
++  - If A has left or been taken out, any present admin's game removes a joiner it has heard nothing of for 35 s, by the same
++    rule. As long as A is a member, silent or not, B is A's to judge.
++
++  **What stays open:** if A's game crashes and never comes back, a joiner who is stuck stays a member too, until A is let go. Two
++  joiners whose games crash within the same 5 s look like a cut, too: they stay until one of them comes back. With regions nobody
++  waits for them meanwhile: what settles leaves out whoever isn't heard, and a new script version doesn't count who never got in
++  (logic.md 6.2a). They take a place in the session. Without regions, what settles waits for them.
++  And with only A and B there, a B who finished at the very
++  moment of a cut is removed; B was playing alone then.
++  [I, not run yet: crate::join `who_is_cut_off_removes_no_joiner_alone_or_with_others`, `who_let_a_joiner_in_and_is_cut_off_does_not_remove_them`,
++  `a_joiner_heard_last_a_moment_before_the_others_is_no_quitter`, `a_joiner_who_is_not_heard_holds_up_no_scripts_and_no_leave_for_long`;
++  crate::sim `whoever_plays_has_joined_though_their_word_of_it_was_lost`]
++
+   A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
+   joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
+   again.", after a cancel "<player> couldn't join: they cancelled the join." Everyone else plays on throughout: since
+diff --git a/docs/spec/logic.md b/docs/spec/logic.md
+index 580a36c62aa63fa47268469bcf8a9676c9cb8518..cd4a909f43abf604337f2243f210d0f72cf907e1 100644
+--- a/docs/spec/logic.md
++++ b/docs/spec/logic.md
+@@ -1784,7 +1784,13 @@ author can stop finality, and the outcome is identical on every machine.
+ 
+ 1. **A commit is pending, not active.** `CommitScript` writes the new version into the asset's modules row as
+    *pending* (V, hashes, declared components, the commit's frame `c`, its deadline, and **the voter list at `c`**,
+-   snapshotted from the world's governance members; `q` comes from its length). It re-keys nothing yet. Every
++   snapshotted from the world's governance members; `q` comes from its length). It re-keys nothing yet.
++   **With regions, whoever hasn't been anywhere in the world since they were let in isn't in the list** (@engine-architect,
++   2026-12-30): they may never come in, and the others would wait for their build. Whoever has been there counts on, though their
++   game crashed or their line broke, or both sides of a cut could each start a version. A newcomer let in just before a cut may
++   be there for the other side only. So no more are left out than keeps this side's `q` and the `q` of all members together above
++   the number of members. **What stays open:** if each side let somebody in just before the cut, whom the other side hasn't
++   seen there, each may start a version [calculated: from 4 members on]. Every
+    machine keeps running the current version. The re-key's limits (`RekeyBlocked`, `MAX_REKEY_ROWS`) are checked at
+    the commit, which is refused as today, and again at `F` (item 3). Rulings on pe-world's points:
+    @coordinator-opus, adopting @world-model. In M1 every member votes, and genesis checks it:
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])

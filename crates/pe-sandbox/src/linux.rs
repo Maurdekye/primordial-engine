@@ -385,6 +385,9 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
     command.args(args).stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
     // SAFETY: gives this process's own number.
     let game = unsafe { libc::getpid() };
+    // Lower than the game's as a rule. Nobody may raise a priority again, so where the game's own is lower still, it stays.
+    // SAFETY: asks for this thread's own, which the child begins with.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }.max(10);
     // SAFETY: after `fork` only system calls, on values made before it: no allocation, no lock. An error is a number.
     unsafe {
         command.pre_exec(move || {
@@ -406,7 +409,7 @@ pub fn start(program: &Path, args: &[OsString], input: File, limits: &Limits, la
                 }
                 // The filter refuses to change it back; the one for limits alone doesn't.
                 ok(libc::sched_setaffinity(0, size_of_val(&processors), &processors).into())?;
-                ok(libc::setpriority(libc::PRIO_PROCESS, 0, 10).into())?;
+                ok(libc::setpriority(libc::PRIO_PROCESS, 0, nice).into())?;
             }
             ok(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0).into())?;
             if let Some(rules) = &landlock {

@@ -1278,6 +1278,10 @@ impl Statements {
             }
             match body_of(&x, f) {
                 OwnBody::Unknown => return None,
+                // Whoever has no say here can't come back to it either, so it isn't left to how long it has been a guess ([`OwnBody::Among`]).
+                OwnBody::Of(player) | OwnBody::Among(player) if all.iter().all(|a| a.0 != player) => {
+                    return turns.whose(all.iter().filter(|a| guesses(a.1)).map(|a| a.0));
+                }
                 OwnBody::Of(player) if all.iter().any(|a| a.0 == player && guesses(a.1)) => return Some(player),
                 _ => {}
             }

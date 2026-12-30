@@ -21,12 +21,13 @@ use std::sync::Arc;
 use pe_core::coords::CellKey;
 use pe_core::{Frame, ObjectId};
 use pe_seams::ImportError;
-use pe_sim::{SimStore, Transform};
+use pe_sim::{FieldDesc, FieldKind, SimStore, Transform};
 
 use crate::components::RigidBody;
 use crate::places::Places;
 use crate::switch::get_own;
 use crate::together;
+use crate::tree::table;
 use crate::world::World;
 
 impl World {
@@ -295,8 +296,10 @@ impl World {
 
     /// Whether anything that hangs below `x` here is right as of later than `at`, unless it is only known to be gone from its place: then a mark of `x` as of `at` is from before it came here
     /// again. The model may have come along with a part of it that lies in another place, and nobody vouched for the model then (@chunks-reviewer).
-    pub fn has_newer_below(&self, x: ObjectId, at: Frame) -> bool {
-        let is_newer = |y: &ObjectId| *y != x && !self.is_astray(*y) && self.row_as_of(*y) > Some(at);
+    ///
+    /// `places`: this world's.
+    pub fn has_newer_below(&self, places: &Places, x: ObjectId, at: Frame) -> bool {
+        let is_newer = |y: &ObjectId| *y != x && !self.is_astray(*y) && self.row_as_of_in(places, *y) > Some(at);
         self.store.exists(x) && self.with_all_below([x]).iter().any(is_newer)
     }
 
@@ -457,6 +460,68 @@ impl World {
         of(self) == of(other) && crate::tree::object_tables().all(|t| self.rows_naming(t, x) == other.rows_naming(t, x))
     }
 
+    /// For the log: what of `x` isn't the same here and in `other`, by [`Self::same_but_digest`], each with how it is here and there. The first few of them; nothing if it is the same or only in one of the two.
+    pub fn what_is_otherwise(&self, other: &World, x: ObjectId) -> Vec<String> {
+        const MOST: usize = 6;
+        if !self.store.exists(x) || !other.store.exists(x) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let (a, b) = (self.store.node(x), other.store.node(x));
+        let mut say = |what: &str, a: String, b: String| {
+            if a != b {
+                out.push(format!("{what} is {a} here and {b} there"));
+            }
+        };
+        let id = |x: ObjectId| hex(bytemuck::bytes_of(&x));
+        say("its parent", id(a.parent), id(b.parent));
+        say("its place among the others", format!("{:?}", a.place), format!("{:?}", b.place));
+        say("its maker", hex(&a.creator.0), hex(&b.creator.0));
+        say("its version", version(&a.version_entry, a.version_op), version(&b.version_entry, b.version_op));
+        say("when it was made", a.made.to_string(), b.made.to_string());
+        say("whether something below it is elsewhere", a.apart.to_string(), b.apart.to_string());
+        let rows = |w: &World| -> BTreeMap<_, _> {
+            let all = w.store.object_rows(x).into_iter();
+            all.map(|(c, row, v)| (c, (row.to_vec(), v))).collect()
+        };
+        let (a, b) = (rows(self), rows(other));
+        for c in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+            let desc = self.store.registry().get(*c).or_else(|| other.store.registry().get(*c));
+            let name = desc.map_or_else(|| format!("component {c:?}"), |d| d.name().to_owned());
+            let (Some((mine, by)), Some((theirs, their_by))) = (a.get(c), b.get(c)) else {
+                let has = |of: &BTreeMap<_, _>| if of.contains_key(c) { "there" } else { "missing" }.to_owned();
+                say(&name, has(&a), has(&b));
+                continue;
+            };
+            for f in desc.into_iter().flat_map(|d| d.fields()) {
+                if *c == crate::components::ids::BODY_STATE && f.name == "digest" {
+                    continue;
+                }
+                say(&format!("{name}.{}", f.name), field(f, mine), field(f, theirs));
+            }
+            say(&format!("who wrote {name} last"), version(&by.entry, by.op), version(&their_by.entry, their_by.op));
+            say(&format!("the tag of {name}"), hex(&by.tag), hex(&their_by.tag));
+        }
+        for t in crate::tree::object_tables().filter(|t| self.rows_naming(*t, x) != other.rows_naming(*t, x)) {
+            out.push(match t {
+                table::CLAIMS => "who holds it".to_owned(),
+                table::HAPPENED => "what was done to it last".to_owned(),
+                table::STOPS => "since when it stands still".to_owned(),
+                table::SOUGHT => "what it looked for and nobody had".to_owned(),
+                _ => format!("what table {t} says of it"),
+            });
+        }
+        // Something is, or it would be the same: bytes between the fields, say.
+        if out.is_empty() && !self.same_but_digest(other, x) {
+            out.push("something that has no name".to_owned());
+        }
+        if out.len() > MOST {
+            let more = out.split_off(MOST).len();
+            out.push(format!("and {more} more"));
+        }
+        out
+    }
+
     /// [`Self::same_object`], but for the row that says how its body moves. That one is written now and then only, and not again when
     /// frames are stepped again, so two states of one frame can differ in it: for whoever compares the bodies themselves.
     pub fn same_but_motion(&self, other: &World, x: ObjectId) -> bool {
@@ -504,6 +569,39 @@ impl crate::WorldSnapshot {
     }
 }
 
+/// The first bytes, for the log.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().take(6).map(|b| format!("{b:02x}")).collect()
+}
+
+fn version(entry: &[u8], op: u32) -> String {
+    format!("{}/{op}", hex(entry))
+}
+
+/// How a field of `row` is, for the log.
+fn field(f: &FieldDesc, row: &[u8]) -> String {
+    fn number<const N: usize>(b: &[u8], as_text: impl Fn([u8; N]) -> String) -> String {
+        b.try_into().map_or_else(|_| hex(b), as_text)
+    }
+    let one = |b: &[u8]| match f.kind {
+        FieldKind::U8 | FieldKind::Bool => number(b, |b| u8::from_le_bytes(b).to_string()),
+        FieldKind::I8 => number(b, |b| i8::from_le_bytes(b).to_string()),
+        FieldKind::U16 => number(b, |b| u16::from_le_bytes(b).to_string()),
+        FieldKind::I16 => number(b, |b| i16::from_le_bytes(b).to_string()),
+        FieldKind::U32 => number(b, |b| u32::from_le_bytes(b).to_string()),
+        FieldKind::I32 => number(b, |b| i32::from_le_bytes(b).to_string()),
+        FieldKind::U64 => number(b, |b| u64::from_le_bytes(b).to_string()),
+        FieldKind::I64 => number(b, |b| i64::from_le_bytes(b).to_string()),
+        FieldKind::F32 => number(b, |b| f32::from_le_bytes(b).to_string()),
+        FieldKind::F64 => number(b, |b| f64::from_le_bytes(b).to_string()),
+        // Whole: two that begin alike must not look the same.
+        _ => b.iter().map(|b| format!("{b:02x}")).collect(),
+    };
+    let size = f.kind.size() as usize;
+    let all = row.get(f.offset as usize..).unwrap_or_default().chunks(size.max(1)).take(f.count as usize);
+    all.map(one).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use pe_core::Frame;
@@ -535,6 +633,35 @@ mod tests {
         let version = RowVersion { op: 7, ..RowVersion::default() };
         assert!(!same(&|o| assert!(o.store.set_row_version(ComponentId::TRANSFORM, x, version))));
         assert!(!same(&|o| o.set_claim(x, claim()).expect("held")));
+    }
+
+    /// The log names the field and how it is on either side. Everything that makes the two not the same has a line, and the digest of a body has none. Red with who wrote a row left out.
+    #[test]
+    fn what_is_otherwise_is_named_with_both_sides() {
+        let x = ObjectId::from_u128(1);
+        let mut w = World::new(1, BlobStore::default());
+        w.create(x, None, MemberKey([1; 32]), GENESIS).expect("made");
+        w.insert(x, Transform::at(pe_core::coords::Pos::ORIGIN)).expect("placed");
+        w.insert(x, BodyState { linear: [1.0; 3], ..BodyState::default() }).expect("a body's");
+        let says = |change: &dyn Fn(&mut World)| {
+            let mut other = w.clone();
+            change(&mut other);
+            let says = w.what_is_otherwise(&other, x);
+            assert_eq!(says.is_empty(), w.same_but_digest(&other, x) || !other.store.exists(x), "{says:?}");
+            says
+        };
+        let written = |b: BodyState| move |o: &mut World| o.insert(x, b).expect("written");
+        assert_eq!(says(&|_| {}), [""; 0]);
+        assert_eq!(says(&written(BodyState { linear: [1.0; 3], digest: [7; 32], ..BodyState::default() })), [""; 0]);
+        let all = says(&written(BodyState { linear: [1.0, 2.5, 1.0], ..BodyState::default() }));
+        assert!(all.len() == 1 && all[0].ends_with(".linear is 1 1 1 here and 1 2.5 1 there"), "{all:?}");
+        let version = RowVersion { op: 7, ..RowVersion::default() };
+        let all = says(&|o| assert!(o.store.set_row_version(ComponentId::TRANSFORM, x, version)));
+        assert!(all.len() == 1 && all[0].starts_with("who wrote ") && all[0].contains("/7 there"), "{all:?}");
+        let all = says(&|o| o.set_claim(x, claim()).expect("held"));
+        assert_eq!(all, ["who holds it"]);
+        let empty = World::new(1, BlobStore::default());
+        assert_eq!(w.what_is_otherwise(&empty, x), [""; 0], "only one of the two has it");
     }
 
     fn claim() -> crate::Claim {

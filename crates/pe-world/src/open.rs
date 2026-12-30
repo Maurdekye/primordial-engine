@@ -14,7 +14,8 @@
 //! frozen, saved or given on, or a guess would become the truth.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 
 use pe_core::coords::{CellKey, Offset, Pos};
 use pe_core::{Hash, MemberKey, ObjectId};
@@ -187,9 +188,83 @@ pub enum CellHash {
     NotHere,
 }
 
-/// The places of whichever copy of a world asked last, shared by all of them: following costs what differs.
+/// The places that the copies of a world were followed to last, shared by all of them: following costs what differs. **Each thread has its own**, brought along by nobody else. With
+/// one for all, the game and a job that stepped the same minutes again beside it brought it back and forth between two states that lay hundreds of frames apart, several times in
+/// each step, and waited for each other meanwhile: in the rounds after a cut that was two thirds of the time of a player's simulation (2026-12-30).
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Followed(Arc<Mutex<(Option<Frame>, Places)>>);
+pub(crate) struct Followed(Arc<Mutex<Vec<Arc<Of>>>>);
+
+/// The places of a state that a thread asked for last.
+#[derive(Debug)]
+struct Of {
+    /// Gone once the thread has ended.
+    thread: Weak<()>,
+    /// Its frame, and how often any thread has asked by then.
+    at: AtomicU64,
+    asked: AtomicU64,
+    places: Mutex<Places>,
+}
+
+thread_local! {
+    /// As long as this thread runs.
+    static RUNS: Arc<()> = Arc::default();
+}
+
+/// A thread that hasn't asked for so long, by what all others asked, has none any more either: it keeps the rows of its state from going.
+const UNASKED: u64 = 10_000;
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Followed {
+    /// This thread's. A new one begins with the one nearest to `frame`. Those of threads that have ended go.
+    fn mine(&self, frame: Frame) -> Arc<Of> {
+        let me = RUNS.try_with(Arc::downgrade).unwrap_or_default();
+        let mut all = locked(&self.0);
+        let now = all.iter().map(|o| o.asked.load(Ordering::Relaxed)).max().unwrap_or(0) + 1;
+        let is_mine = |o: &Arc<Of>| o.thread.ptr_eq(&me) && me.strong_count() > 0;
+        let had = all.iter().find(|o| is_mine(o)).cloned();
+        let mine = had.unwrap_or_else(|| {
+            let (at, places) = nearest(&all, frame).unwrap_or_default();
+            let new = Of { thread: me.clone(), at: at.0.into(), asked: now.into(), places: Mutex::new(places) };
+            all.push(Arc::new(new));
+            Arc::clone(all.last().expect("pushed"))
+        });
+        mine.asked.store(now, Ordering::Relaxed);
+        all.retain(|o| o.thread.strong_count() > 0 && now - o.asked.load(Ordering::Relaxed) < UNASKED);
+        mine
+    }
+
+    /// A table for worlds that are to be asked in turn with those that have this one, and must not bring it along. It begins with the one nearest to `frame`.
+    pub(crate) fn apart(&self, frame: Frame) -> Followed {
+        let Some((at, places)) = self.near(frame) else { return Followed::default() };
+        let me = RUNS.try_with(Arc::downgrade).unwrap_or_default();
+        let of = Of { thread: me, at: at.0.into(), asked: 0.into(), places: Mutex::new(places) };
+        Followed(Arc::new(Mutex::new(vec![Arc::new(of)])))
+    }
+
+    /// A copy of the one nearest to `frame`, with its own frame.
+    fn near(&self, frame: Frame) -> Option<(Frame, Places)> {
+        nearest(&locked(&self.0), frame)
+    }
+}
+
+/// Of those whose thread isn't bringing them along just now: nobody is waited for. `None`: whoever asks works it out anew.
+fn nearest(all: &[Arc<Of>], frame: Frame) -> Option<(Frame, Places)> {
+    let mut by: Vec<(u64, &Arc<Of>)> =
+        all.iter().map(|o| (o.at.load(Ordering::Relaxed).abs_diff(frame.0), o)).collect();
+    by.sort_by_key(|(far, _)| *far);
+    by.iter().find_map(|(_, o)| {
+        let places = match o.places.try_lock() {
+            Ok(p) => p.clone(),
+            Err(TryLockError::Poisoned(p)) => p.into_inner().clone(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        // One that has only just been made stands for nothing yet.
+        places.is_followed().then(|| (Frame(o.at.load(Ordering::Relaxed)), places))
+    })
+}
 
 pub(crate) fn earlier<K: Ord>(marks: &mut BTreeMap<K, Frame>, key: K, since: Frame) {
     marks.entry(key).and_modify(|f| *f = since.min(*f)).or_insert(since);
@@ -207,31 +282,33 @@ fn is_in(c: &CellKey, lo: &Pos, hi: &Pos) -> bool {
 impl World {
     /// Where every object of this state belongs.
     pub fn places(&self) -> Places {
-        let mut kept = self.followed.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = self.store.frame();
+        let mine = self.followed.mine(now);
+        let mut places = locked(&mine.places);
         // The tree has places too, mostly of a frame ago: whichever is nearer leaves less to follow.
-        let far = |f: Frame| f.0.abs_diff(self.store.frame().0);
-        if let Some((frame, places)) = self.places_of_tree()
-            && kept.0.is_none_or(|had| far(frame) < far(had))
+        let had = places.is_followed().then(|| mine.at.load(Ordering::Relaxed).abs_diff(now.0));
+        if let Some((frame, of_tree)) = self.places_of_tree()
+            && had.is_none_or(|had| frame.0.abs_diff(now.0) < had)
         {
-            kept.1 = places;
+            *places = of_tree;
         }
-        self.store.unrecorded(|| kept.1.follow(self));
-        kept.0 = Some(self.store.frame());
-        kept.1.clone()
+        self.store.unrecorded(|| places.follow(self));
+        mine.at.store(now.0, Ordering::Relaxed);
+        places.clone()
     }
 
-    /// [`Self::places`] for whoever reads a state on another thread than the one that steps. What all copies share is locked
-    /// only to copy it (a few references) and stays where it is: following it back to an older state would hold up the step,
-    /// and make it follow all the way forward again. So while there is no copy yet, each call goes over all objects: until
-    /// [`Self::places`] or the first root of a world by cell.
+    /// How many threads have a table of places of their own.
+    #[cfg(test)]
+    pub(crate) fn tables(&self) -> usize {
+        locked(&self.followed.0).len()
+    }
+
+    /// [`Self::places`] for whoever only reads a state now and then on a thread of its own: it keeps nothing for the next time. While there is nothing to begin with, each call goes over all objects.
     pub fn places_aside(&self) -> Places {
-        let (at, mut places) = {
-            let kept = self.followed.0.lock().unwrap_or_else(|e| e.into_inner());
-            (kept.0, kept.1.clone())
-        };
-        let far = |f: Frame| f.0.abs_diff(self.store.frame().0);
+        let now = self.store.frame();
+        let (had, mut places) = self.followed.near(now).map_or((None, Places::default()), |(f, p)| (Some(f), p));
         if let Some((frame, of_tree)) = self.places_of_tree()
-            && at.is_none_or(|had| far(frame) < far(had))
+            && had.is_none_or(|had| frame.0.abs_diff(now.0) < had.0.abs_diff(now.0))
         {
             places = of_tree;
         }
