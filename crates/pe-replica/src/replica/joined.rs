@@ -795,11 +795,23 @@ pub(super) mod tests {
         people: &[pe_seams::SignedEntry],
         also: impl FnOnce(&mut World),
     ) -> ReplicaImpl<PeWorld> {
+        boxes_for(30, body, other, more, people, also)
+    }
+
+    /// The same after so many steps.
+    fn boxes_for(
+        steps: u64,
+        body: (f64, f64),
+        other: (f64, f64),
+        more: &[(ObjectId, (f64, f64))],
+        people: &[pe_seams::SignedEntry],
+        also: impl FnOnce(&mut World),
+    ) -> ReplicaImpl<PeWorld> {
         let k = TestKeys::new(5, 1).key(0);
         // It has a floor, and knows what a player is.
         let mut w = pe_world::preset::plane_on(pe_world::preset::m1_line(), 7, BlobStore::default(), Pos::ORIGIN);
         w.set_sim_range(1).expect("a range");
-        people.iter().for_each(|e| w.set_member(e.entry.author, pe_world::perm::EDIT));
+        people.iter().for_each(|e| w.set_member(e.entry.author, pe_world::perm::EDITOR | pe_world::perm::ADMIN));
         let mut make = |id: ObjectId, at: [f64; 3]| {
             let at = Pos::ORIGIN.checked_add(Offset(at)).expect("in range");
             w.create(id, None, k, GENESIS).expect("made");
@@ -822,7 +834,7 @@ pub(super) mod tests {
         let config = ReplicaConfig::new(SimRate::DEFAULT, Duration::from_millis(133), clock);
         let mut r = ReplicaImpl::new(PeWorld::new(w, DomainId(0)), config).expect("a replica");
         r.step(&people.iter().collect::<Vec<_>>(), false);
-        for _ in 1..30 {
+        for _ in 1..steps {
             r.step(&[], false);
         }
         r.world.world_mut().insert(BODY, Player { owner: k, ..Player::default() }).expect("a player's");
@@ -1921,6 +1933,287 @@ pub(super) mod tests {
             let x = |x: ObjectId| lies(&r, x).map(|at| (at[0] * 10.0).round() / 10.0);
             assert_eq!((x(BODY), x(BOX)), (about.then_some(16.3), Some(18.9)), "{what}");
             assert_eq!(r.physics.has_body(BODY), about, "{what}");
+        }
+    }
+
+    /// What an older copy that stands in goes into: two players, of whom the other one is far off, so nobody is present where the boxes lie. Each entry is stepped at its frame, up to `until`.
+    fn nobody_near(
+        (keys, about): (&TestKeys, bool),
+        (other, more): (f64, &[(ObjectId, (f64, f64))]),
+        acts: &[pe_seams::SignedEntry],
+        until: u64,
+    ) -> ReplicaImpl<PeWorld> {
+        nobody_near_and((keys, about), (other, more), acts, until, |_| ())
+    }
+
+    /// The same with what `also` puts there from the start.
+    fn nobody_near_and(
+        who: (&TestKeys, bool),
+        (other, more): (f64, &[(ObjectId, (f64, f64))]),
+        acts: &[pe_seams::SignedEntry],
+        until: u64,
+        also: impl FnOnce(&mut World),
+    ) -> ReplicaImpl<PeWorld> {
+        left_alone(who, boxes_and((-12.3, 0.25), (other, 0.25), more, &[], also), acts, until)
+    }
+
+    /// `r` from its beginning on, as [`nobody_near`] says.
+    fn left_alone(
+        (keys, about): (&TestKeys, bool),
+        mut r: ReplicaImpl<PeWorld>,
+        acts: &[pe_seams::SignedEntry],
+        until: u64,
+    ) -> ReplicaImpl<PeWorld> {
+        let w = r.world.part_world_mut().expect("a part");
+        (0..2).for_each(|i| w.set_member(keys.key(i), pe_world::perm::EDITOR | pe_world::perm::ADMIN));
+        w.hold_all(Frame(0));
+        if about {
+            let far = Pos::ORIGIN.checked_add(Offset([2_000.0, 0.25, 16.3])).expect("in range");
+            pe_world::test_util::stand_at(w, 1, &[(keys.key(1), far)], Frame(5));
+        }
+        r.tell_others(keys.key(0), 60);
+        for f in r.frame.0..until {
+            r.step(&acts.iter().filter(|e| e.entry.stamp == Frame(f)).collect::<Vec<_>>(), true);
+        }
+        r
+    }
+
+    /// `copy` stands in, as of the present frame of `r`.
+    fn stands_in(r: &mut ReplicaImpl<PeWorld>, copy: Arrival, what: &str) {
+        use pe_seams::Places;
+        let (f, faults) = (r.frame, r.faults);
+        r.keyframe(f);
+        assert!(r.count_as_stated(f), "{what}: it is kept");
+        let stands = r.stands(&(Box::new(copy) as pe_seams::Sealed), f, &|_| false);
+        r.put_in(stands.unwrap_or_else(|| panic!("{what}: it can't stand in"))).expect("it goes in");
+        r.step(&[], false);
+        assert_eq!(r.faults, faults, "{what}");
+    }
+
+    fn edit(keys: &TestKeys, f: u64, ops: Vec<pe_world::edit::Op>) -> pe_seams::SignedEntry {
+        use pe_world::edit::{Actor, Transaction};
+        let (inline, preconditions, blobs) = (vec![], vec![], vec![]);
+        let t = Transaction { inline, actor: Actor::Person, label: None, preconditions, ops, blobs };
+        let class = pe_seams::Class::Edit;
+        pe_seams::test_util::EntryBuilder::new(keys, 0).next(class, Frame(f), t.encode().into())
+    }
+
+    /// (@engine-architect, @chunks-reviewer) An older copy stands in where nobody is present, as of a later frame than the one it was made of. In between somebody walked through, deleted a crate, moved another one and built something. All of
+    /// that stays so, also where the place was still on its way, and everything else is as the copy has it. If the edit was let go meanwhile, as at once for whoever is alone, the copy goes in all the same, and
+    /// what was deleted stays gone. Red with the copy taken as it is: the crate was back, and what was built was gone for good.
+    #[test]
+    fn what_was_done_since_an_older_copy_stays_done_as_it_stands_in() {
+        use pe_world::edit::{Op, Row, Target};
+        let keys = TestKeys::new(5, 2);
+        let [gone, moved] = [2, 3].map(|n| ObjectId::from_u128((1 << 100) + n));
+        let spot =
+            |x: f64, z: f64| pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.25, z])).expect("in range"));
+        let more = [(gone, (18.3, 14.3)), (moved, (20.3, 14.3))];
+        let ops = vec![
+            Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![Row::of(&spot(22.3, 14.3))] },
+            Op::Delete { id: Target::Existing(gone) },
+            Op::SetRow { id: Target::Existing(moved), row: Row::of(&spot(24.3, 14.3)) },
+        ];
+        let e = edit(&keys, 33, ops);
+        for (about, coming, listed) in
+            [(true, false, false), (true, false, true), (true, true, false), (false, false, false)]
+        {
+            let what = format!("somebody else is about: {about}, on its way: {coming}, in a list: {listed}");
+            let mut then = nobody_near((&keys, about), (18.32, &more), &[], 31);
+            let cell = cell_of(&then, BOX);
+            let copy = Arrival { replaces: true, ..given(&mut then, [BOX, gone, moved], &[cell].into()) };
+            let mut r = nobody_near((&keys, about), (18.3, &more), std::slice::from_ref(&e), 40);
+            let made: Vec<ObjectId> = part(&r).store().objects().filter(|x| !part(&then).store().exists(*x)).collect();
+            let [made] = made[..] else { panic!("{what}: it made {made:?}") };
+            assert_eq!([made, moved, BOX].map(|x| cell_of(&r, x)), [cell; 3], "{what}: it tests nothing");
+            assert!(!part(&r).store().exists(gone) && copy.ids.contains(&gone), "{what}: it tests nothing");
+            assert_eq!(part(&r).has_let_go_since(copy.at), !about, "{what}: it tests nothing");
+            assert!(part(&r).presences().in_cell(&cell).next().is_none(), "{what}: it tests nothing");
+            if coming {
+                let mut here = part(&r).here().clone();
+                here.set(cell, Known { state: CellState::Coming, within: false });
+                r.world.part_world_mut().expect("a part").set_here(here);
+                assert!(!part(&r).here().has(&cell), "{what}: it tests nothing");
+            }
+            if listed {
+                r.cells.older.insert(cell, [BOX, made, moved].into());
+            }
+            let round = |x: f64| (x * 100.0).round() / 100.0;
+            let of = |r: &ReplicaImpl<PeWorld>, x: ObjectId| lies(r, x).map(|at| round(at[0]));
+            let (had, theirs) = (of(&r, BOX), of(&then, BOX));
+            assert_ne!(had, theirs, "{what}: it tests nothing");
+            stands_in(&mut r, copy, &what);
+            let x = |x: ObjectId| of(&r, x);
+            assert_eq!([BOX, made, gone].map(x), [theirs, Some(22.3), None], "{what}: the box was at {had:?}");
+            assert!(part(&r).deleted_since(gone, Frame(33)), "{what}: its mark is gone");
+            assert!(!r.physics.has_body(gone), "{what}");
+            // Of what was only changed nothing says so once the edit is let go: that is still open.
+            if about {
+                assert_eq!(x(moved), Some(24.3), "{what}");
+            }
+            let open = &part(&r).open().things;
+            assert!(![BOX, made, moved].iter().any(|x| open.contains_key(x)), "{what}: {open:?}");
+        }
+    }
+
+    /// (@chunks-reviewer) Two crates hang in one group, each in a place of its own, and one of these is missing here, with the crate in it. An older copy of it stands in. In between somebody made a third one in the group somewhere else, or
+    /// their edit moved the missing one, which nobody could do here. Afterwards it is there as the copy has it, and the other one is where it was. So it is if nothing is missing and the crate lies otherwise here. Red with all that hangs below what an edit names taken out of the copy, and with
+    /// what isn't here taken out: the place began without the crate, and nobody had it any more.
+    #[test]
+    fn what_an_edit_only_names_comes_with_an_older_copy_all_the_same() {
+        use pe_world::edit::{Op, Row, Target};
+        let keys = TestKeys::new(5, 2);
+        let [group, missing, here] = [2, 3, 4].map(|n| ObjectId::from_u128((1 << 100) + n));
+        let spot =
+            |x: f64, z: f64| pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([x, 0.25, z])).expect("in range"));
+        // A mere group, as the domain's own is, and in it a crate at each of these.
+        let puts = |w: &mut World, crates: &[(ObjectId, f64)]| {
+            let k = keys.key(0);
+            w.create(group, None, k, GENESIS).expect("made");
+            w.insert(group, spot(0.0, 0.0)).expect("placed");
+            for &(x, at) in crates {
+                w.create(x, Some(group), k, GENESIS).expect("made");
+                w.insert(x, pe_sim::Transform::at(Pos::ORIGIN.checked_add(Offset([at, 0.0, 14.3])).expect("in range")))
+                    .expect("placed");
+                w.insert(x, RigidBody { kind: body_kind::DYNAMIC, density: 500.0, ..RigidBody::DYNAMIC_DEFAULT })
+                    .expect("a body");
+                w.insert(x, Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() })
+                    .expect("a shape");
+            }
+        };
+        let makes = Op::Create {
+            new: 0,
+            parent: Target::Existing(group),
+            index: None,
+            rows: vec![Row::of(&spot(-18.3, 14.3))],
+        };
+        let moves = Op::SetRow { id: Target::Existing(missing), row: Row::of(&spot(52.3, 14.3)) };
+        // The group is moved by two metres, and what hangs in it goes along.
+        let carries = Op::SetRow { id: Target::Existing(group), row: Row::of(&spot(2.0, 0.0)) };
+        for (what, op, is_missing) in [
+            ("a third one is made", makes.clone(), true),
+            ("the missing one is named", moves, true),
+            ("a third one is made, and nothing is missing", makes, false),
+            ("the group is moved", carries, true),
+        ] {
+            let e = edit(&keys, 33, vec![op]);
+            let mut then =
+                nobody_near_and((&keys, true), (22.3, &[]), &[], 31, |w| puts(w, &[(missing, 50.3), (here, 18.3)]));
+            let cell = cell_of(&then, missing);
+            assert_ne!(cell, cell_of(&then, here), "{what}: it tests nothing");
+            let copy = Arrival { replaces: true, ..given(&mut then, [missing], &[cell].into()) };
+            assert!(copy.ids.contains(&missing) && !copy.ids.contains(&here), "{what}: it tests nothing");
+            // If it is here, it lies otherwise than in the copy.
+            let its = if is_missing { vec![(here, 18.3)] } else { vec![(missing, 50.4), (here, 18.3)] };
+            let mut r = nobody_near_and((&keys, true), (22.3, &[]), &[], 31, |w| puts(w, &its));
+            if is_missing {
+                let w = r.world.part_world_mut().expect("a part");
+                let mut map = w.here().clone();
+                map.forget(cell, false);
+                w.set_here(map);
+            }
+            for f in 31..40 {
+                let acts: Vec<_> = [&e].into_iter().filter(|e| e.entry.stamp == Frame(f)).collect();
+                r.step(&acts, true);
+            }
+            assert_eq!([part(&r).here().has(&cell), part(&r).store().exists(missing)], [!is_missing; 2], "{what}");
+            let named: BTreeSet<_> = part(&r).edits_from(copy.at).flat_map(|e| e.wrote()).copied().collect();
+            assert!(named.contains(&group) || named.contains(&missing), "{what}: it tests nothing: {named:?}");
+            let had = [missing, here].map(|x| lies(&r, x));
+            assert_ne!(had[0], lies(&then, missing), "{what}: it tests nothing");
+            stands_in(&mut r, copy, what);
+            assert_eq!(lies(&r, missing), lies(&then, missing), "{what}: as the copy has it");
+            let is_at = |r: &ReplicaImpl<PeWorld>, x| part(r).store().world_transform(x).expect("it is there").pos;
+            let by = (is_at(&r, group) - is_at(&then, group)).0[0];
+            assert_eq!(by.abs() > 1.0, what == "the group is moved", "{what}: it tests nothing: {by}");
+            let its = is_at(&r, missing);
+            assert!(((its - is_at(&then, missing)).0[0] - by).abs() < 1e-9, "{what}: it is at {its:?}");
+            let body = r.physics.pose(missing).expect("a body").position;
+            let off = (its - r.origin).0;
+            assert!((0..3).all(|i| (body[i] - off[i]).abs() < 1e-3), "{what}: its body is at {body:?}, not at {off:?}");
+            assert!(part(&r).here().has(&cell_of(&r, missing)), "{what}: in a place that is here");
+            assert_eq!(part(&r).store().parent(missing), Some(group), "{what}");
+            assert_eq!((lies(&r, here), part(&r).store().exists(group)), (had[1], true), "{what}: the other one");
+            assert!(!part(&r).open().things.contains_key(&missing), "{what}: no guess");
+        }
+    }
+
+    /// (@engine-architect, @chunks-reviewer) Somebody who walks through throws a crate into a place where nobody is present, and an older copy that doesn't have it stands in there, at everybody's. The crate stays, whether it lay there already as the
+    /// older one began to be used or not, and is no guess: nobody could ever end that, and nothing would settle any more. So it is if it touches something that the copy has. If the copy knows it as
+    /// deleted, it goes. Red with only what isn't in the list kept: then it was gone for everybody. And red with a guess made of the two that touch.
+    #[test]
+    fn what_was_thrown_in_stays_as_an_older_copy_stands_in() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let thrown = ObjectId::from_u128((1 << 100) + 2);
+        // After so many steps both have long come to rest.
+        const REST: u64 = 150;
+        for (listed, touches, deleted) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+            (true, false, true),
+        ] {
+            let what =
+                format!("in a list: {listed}, it touches the box: {touches}, the copy knows it as deleted: {deleted}");
+            // A little beside where the box lies else: something of the course ends there, and pushes it aside in time.
+            let at = if touches { (19.05, 16.3) } else { (22.3, 14.3) };
+            // Where it came from, or in the place itself if it was deleted there.
+            let from = if deleted { at } else { (-14.3, 14.3) };
+            let e = edit(&keys, 33, vec![Op::Delete { id: Target::Existing(thrown) }]);
+            let acts = if deleted { std::slice::from_ref(&e) } else { &[] };
+            // In the copy the box lies where a part of the other one is here.
+            let its = if touches { 18.7 } else { 18.3 };
+            // If the two touch, somebody was there until both had come to rest. What still moved as time stopped finds by itself what it meets, and then nothing would be tested.
+            let boxes = |other: f64, more: &[(ObjectId, (f64, f64))], acts: &[pe_seams::SignedEntry], until: u64| {
+                if !touches {
+                    return nobody_near((&keys, true), (other, more), acts, until);
+                }
+                let mut by = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+                let mut present = |x: f64, f: u64, jumps: bool| {
+                    let at = Pos::ORIGIN.checked_add(Offset([x, 0.25, 16.3])).expect("in range");
+                    let centres = pe_seams::presence::Centres::of(at, pe_seams::presence::ORDINARY).expect("a place");
+                    let stands = pe_world::Input::Present { centres, jumps };
+                    by.next(pe_seams::Class::Input, Frame(f), stands.encode().into())
+                };
+                let (comes, leaves) = (present(18.3, 0, false), present(2_000.0, REST, true));
+                let r = boxes_for(REST, (-12.3, 0.25), (other, 0.25), more, &[comes], |_| ());
+                left_alone((&keys, false), r, &[leaves], REST - 30 + until)
+            };
+            let mut then = boxes(its, &[(thrown, from)], acts, 36);
+            let cell = cell_of(&then, BOX);
+            let named: Vec<ObjectId> = if deleted { vec![BOX, thrown] } else { vec![BOX] };
+            let copy = Arrival { replaces: true, ..given(&mut then, named, &[cell].into()) };
+            assert_eq!(copy.ids.contains(&thrown), deleted, "{what}: it tests nothing");
+            assert!(!copy.world.store().exists(thrown), "{what}: it tests nothing");
+            let mut r = boxes(if touches { 18.55 } else { 18.3 }, &[(thrown, at)], &[], 40);
+            assert_eq!([thrown, BOX].map(|x| cell_of(&r, x)), [cell; 2], "{what}: it tests nothing");
+            if touches {
+                assert_eq!(r.physics.island_of(thrown).len(), 2, "{what}: it tests nothing");
+                assert!(!part(&r).same_object(&copy.world, BOX), "{what}: it tests nothing");
+                let nobody = |r: &ReplicaImpl<PeWorld>| part(r).presences().in_cell(&cell).next().is_none();
+                assert!(nobody(&r) && nobody(&then), "{what}: they have left");
+                let (is, theirs) = (lies(&r, thrown).expect("it is there"), lies(&then, BOX).expect("it is there"));
+                let within = (is[0] - theirs[0]).abs() < 0.45 && (is[2] - theirs[2]).abs() < 0.45;
+                let moves = |r: &ReplicaImpl<PeWorld>, x| r.physics.has_body(x) && r.physics.stands(x);
+                assert!(![thrown, BOX].iter().any(|x| moves(&r, *x) || moves(&then, *x)), "{what}: they still moved");
+                assert!(within, "{what}: {is:?} and {theirs:?} don't lie in each other: it tests nothing");
+            }
+            if listed {
+                r.cells.older.insert(cell, [BOX, thrown].into());
+            }
+            let had = lies(&r, thrown).expect("it is there");
+            stands_in(&mut r, copy, &what);
+            assert_eq!(part(&r).store().exists(thrown), !deleted, "{what}");
+            assert_eq!(r.physics.has_body(thrown), !deleted, "{what}");
+            if let Some(is) = lies(&r, thrown) {
+                // The two are pushed apart if they lie in each other.
+                let by = if touches { 0.3 } else { 0.01 };
+                assert!((0..3).all(|i| (is[i] - had[i]).abs() < by), "{what}: it was at {had:?} and is at {is:?}");
+            }
+            let open = &part(&r).open().things;
+            assert!(![BOX, thrown].iter().any(|x| open.contains_key(x)), "{what}: {open:?}");
         }
     }
 

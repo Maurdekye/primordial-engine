@@ -1124,6 +1124,9 @@ fn main() {
     // before the first session starts, which builds its agreement node (S1 finding 3: named after it, the first
     // session had no spill, and a re-run below what memory keeps lost its change for good).
     pe_app::net::set_spill_root(identity.parent().unwrap_or_else(|| std::path::Path::new(".")));
+    if let Some(data) = pe_app::net::data_folder() {
+        pe_app::home::kept::tells_what_is_left(&data);
+    }
     let seed = if networked {
         net::identity_seed(&identity)
             .unwrap_or_else(|e| fail(&format!("the identity file {}: {e}", identity.display())))

@@ -22,7 +22,8 @@
 #     regions-off   when the diff touches anything under crates/: candidate.yml runs the part `range` if regions are on in
 #                   pe-app, as they are
 #   engine
-#     tier1-engine  the slow half of tier 1, tier1_split below: pe-agree's tests, and the convergence grid
+#     tier1-engine  the other half of tier 1, tier1_split below: the tests of pe-agree, pe-diverge and pe-seams, and the
+#                   convergence grid
 #     logic         pe-replica's tests with --features logic, when it touches crates/pe-logic or crates/pe-replica,
 #                   unless tier1 already ran the same tests with the feature on (logic_in_tier1 below)
 #     then the debug build is deleted (a hosted runner's disk holds only so much), and:
@@ -249,16 +250,18 @@ fi
 echo "candidate: ${part:-every part} on $where, $(rustc -V 2> /dev/null || echo 'no rustc'), $(git rev-parse --short=10 HEAD) on $(git rev-parse --short=10 "$base")" |
   tee "$out/part.log"  # kept in a file too, so that a part with nothing to run still leaves a log
 printf '### candidate checks on %s, %s\n\n| step | result | time |\n|---|---|---|\n' "$where" "${part:-every part}" >> "$summary"
-# What engine takes of tier 1, so the two halves take about as long. Both halves read this one list, and what it
-# doesn't name runs in workspace (PE_TIER1_SPLIT in scripts/tier1.sh).
-tier1_split='test=pe-agree convergence-grid'
+# What engine takes of tier 1, so the two halves take about as long (on Windows, with every crate touched, workspace
+# took 3 h 31 min of its 5 hours before pe-diverge and pe-seams went over, engine 1 h 41 min). Both halves read this one
+# list, and what it doesn't name runs in workspace (PE_TIER1_SPLIT in scripts/tier1.sh).
+tier1_split='test=pe-agree test=pe-diverge test=pe-seams convergence-grid'
 # Whether tier 1 tests pe-replica with its `logic` feature on. Cargo builds the packages of one command with every
 # feature any of them asks for, and these four ask for pe-replica's `logic`: beside one of them, pe-replica's tests are
-# the logic step's. This reads the command tier 1 would run. workspace then proves it from tier 1's output (logic_ran),
-# so if one of the four stops asking for the feature, workspace fails rather than leaving the step out unseen.
+# the logic step's. This reads the command that workspace's side of tier 1 would run. workspace then proves it from tier
+# 1's output (logic_ran), so if one of the four stops asking for the feature, workspace fails rather than leaving the step
+# out unseen.
 logic_in_tier1() {
   local run
-  run=" $(bash scripts/tier1.sh --base "$base" HEAD | sed -n 's/^tier1:   run: cargo test //p' | tr -s '[:space:]' ' ') "
+  run=" $(PE_TIER1_SPLIT="$tier1_split" PE_TIER1_SIDE=less bash scripts/tier1.sh --base "$base" HEAD | sed -n 's/^tier1:   run: cargo test //p' | tr -s '[:space:]' ' ') "
   case $run in *" -p pe-replica "*) ;; *) return 1 ;; esac
   case $run in *" -p pe-app "*|*" -p pe-harness "*|*" -p pe-diverge "*|*" -p pe-fork "*) return 0 ;; esac
   return 1

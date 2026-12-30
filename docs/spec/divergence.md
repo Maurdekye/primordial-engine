@@ -1233,6 +1233,8 @@ world beside their own, as a newcomer begins theirs (4.5i), and goes over into i
 | 5 | **They say that they go on** (entry 23). Its frame is F | |
 | 6 | **What nobody else has had since h** goes in as it was at h, with all its times moved to F and nothing caught up, and the cells of it that they weren't present in stand there as they stood | once F is stepped |
 
+- **Step 2 begins as soon as one of the others knows that this player's part ends,** which shows by a frame they state from after that word, and that one is asked. Whoever doesn't know it yet gives a world with this player
+  still in it, and that one is thrown away. Nobody else is waited for. If none of them knows it after 10 s, whoever is next is asked all the same (`Leap::waits_to_ask`).
 - **Where every player holds the whole domain** (4.5i), three of these steps are different:
   - *Step 2:* all of the domain is asked for, as a newcomer asks for it. So nothing is missing in the second world, but what the slow player had to
     themselves is there as it was before them.
@@ -2002,23 +2004,88 @@ more. So one side goes on in the world of the other. `pe-app/way_out.rs`:
 - **Their leaving says that they go this way** (`pe_seams::is_out`, one more byte at the end of the `Leave`), so all others know it from the same entry [@engine-architect, after @provenance-eng's finding]. From there on
   what they did apart needs an admin's word (`HeldBack::out`), however short the two were apart, whether they come back or not, and before they do. A return that somebody is in who goes, and that is being worked out or waits to go in, is dropped, and planned
   anew with whoever else it was with. What the one who went did goes in with it only as far as one of those has it in their world, and the rest waits for a word: so it is the same at everybody, whoever their returns were with. Before, it was only dropped once all of
-  them had gone. In `l45-1285h` W's return was with two, one went, and W had marks to the end that nobody else had. As long as nobody goes this way none of it does anything. One that is
+  them had gone. Whoever had gone before it was planned, and is in again by then, doesn't count, also if the link to them breaks. In `l45-1285h` W's return was with two, one went, and W had marks to the end that nobody else had. As long as nobody goes this way none of it does anything. One that is
   already going in goes on, and so does one that is worked out once more after it was in. Whoever had dropped it and then finds that somebody else has all of it in their world puts it in without a word, or the two would never have the same world. They look for that every ten seconds at first and every half minute after a minute, for ten minutes in all (`OUT_S`): it may be in only minutes later on a slow machine, or at a third one who takes it from that one. They don't look while their machine steps its own history again: in `l45-1285h` it never came to that for ten minutes, as the machine was up to 364 s behind. Whoever just leaves in the middle of a return
   says nothing of the kind, and theirs goes in as before. Nor does it hold if the leaving never arrives: then they count as away, and what they did goes in as any return once somebody hears of them.
   Before this, nothing told the others until the player was let in anew: they planned the return in between, and had to settle two minutes of it again. [V: `a_return_is_dropped_once_they_go_out`,
-  `a_return_is_planned_anew_once_one_of_them_goes_out`, `what_is_going_in_or_was_in_goes_on_once_one_of_them_goes_out`,
+  `a_return_is_planned_anew_once_one_of_them_goes_out`, `what_is_going_in_or_was_in_goes_on_once_one_of_them_goes_out`, `a_return_goes_on_when_the_link_to_somebody_who_was_out_before_breaks`,
   `what_somebody_did_apart_waits_for_a_word_once_they_go_out`; not run yet in the engine: `two_go_on_while_a_third_s_return_never_gets_in_and_it_ends_all_the_same`]
 - **Whoever crashes after somebody has joined them** (`Course::joined_since`): somebody else was too busy to do so while they were there, and looked only once afterwards, when nobody had it in their world yet. Then the
   two had other worlds, and nothing settled (`goes3_crashes_late_planned`, @world-model). Now they look again once anybody says that they came to the end of a return since then: as soon as nothing is under way and nothing rests after a try that failed, then as often and as long as for whoever went this
   way. They take in from there what the one who crashed did, with nobody asked, also if that one is in again as a newcomer by then: whoever joined them can't take it out any more. Without such a word an old game
   waits for an admin as ever, and a word that an admin has said and that has settled counts as ever, too. For whoever was sent out nothing changes by this. [V in the model: `what_somebody_did_who_crashed_goes_in_once_somebody_else_has_joined_them`]
-- **What nobody saves** is gone with it: a world that is no home has no versions, and the player's line says so.
+- **Nobody goes with nothing saved** (the user, 2026-12-28): every session has a lasting domain id, so versions are saved from the built-in rooms, from safe mode and from a home that a second game has open, too.
 - **Whoever is one with everybody lost nothing** (`way_out::Seen::only_behind`). They may be sent all the same, by the way out of a standstill, if their machine is minutes behind: in case 45 (`l45-1107c`) a player's return had been in for
   20 minutes, and they read that what they had done wasn't there, though all 30 things were. They read now that they fell too far behind, and that everything is still there. If their world is known to be another one, they read
   that instead, and where their version is saved (@chunks-reviewer). Whoever is apart from somebody, or whose own part has ended, reads the old line. [@engine-architect; not run yet: `whoever_is_one_with_all_and_goes_lost_nothing`,
   `whoever_goes_for_being_behind_reads_that_nothing_is_lost`]
 - Nobody gets a say over what happens in play by this, only over which of two copies goes on.
 - [I: not run yet.]
+
+### 4.5u What a merge later needs (regions)
+
+v0.4.0 saves it, and a later version merges (the user, 2026-12-28: "Release first, merge comes next"). The design is on page `103-saved-to-merge-later.md` of the regions.
+
+- **All of it by replay.** Kept are the last state that both sides had, whole, and every signed action since, those that came late or are held back included. With them goes which ones counted (`Holds`), at the start
+  and at the end; which places began without their real state; the scripts' modules as built; the session's record; and the exact build. Only the same stepping comes to the same world, so whoever merges brings
+  that build's along.
+- **Scripts and shaders of both sides.** Their sources are in the signed actions that commit them, and what both had before is in the state it starts from; the frames of the commits and of the votes say from when each
+  applied. A shader needs no more. Of the scripts, each module that the state or an action since names goes along as it was built, also one that was replaced or removed since, if this machine ever had it
+  (`Replica::modules`). **What it never had is named** (`Apart::unbuilt`: the module's hash, with the toolchain and the SDK of the commit). Such a version says that it takes what an admin of the others has kept as well
+  (`Later::WithTheirs`). Whoever merges takes a module only if it has that hash, wherever it comes from. Some that are named may never have run, for want of votes: that shows as it is stepped. So `WithTheirs` can be said too often.
+  **For whoever builds the merge:** first build what is named from its source, with that toolchain and SDK, and take it if it has that hash. Only if it hasn't are the others' modules needed. Several versions of
+  one script fit side by side, since a module goes by its hash alone, and votes and failed builds are signed actions like all others. From which frame one runs follows from those by the rules of the build that the file names:
+  a game with another rule has to step it by the old one.
+  [Tests: `a_saved_version_has_the_scripts_of_both_sides`, `a_saved_version_says_which_scripts_were_never_built_there`.]
+- **Which ones counted** (`Holds`): the last of each chain is named only up to `until`, the frame at which somebody from the other side was heard again. What is stamped from there on counts whoever it is of, except
+  what is named as held back (`Apart::counted`).
+- **Beside a player's own version** (`apart.bin`, `home::apart`). If the disk takes the version but not that, nothing is saved, the player stays, and it is tried again. The others don't wait for it.
+- **While somebody is apart** (`home::kept`): after 10 s it goes to `domains/apart/<pid>-<nanos>/`. `log.bin` is only added to, each part with its own hash. `newest.bin` has what may still change, written anew
+  about every two seconds. A crash costs what came after that. Nothing sweeps a folder that a crash left.
+- **The state it starts from** is what a newcomer gets who starts with the whole domain (4.5i). Some of its places aren't as they were at that frame, and whoever steps from
+  it would go wrong there without noticing. So each of them is named (`OldPlace`), with the frame up to which it was right and what is wrong with it; every other one is right.
+  - **It only stood still.** What was there up to that frame, and on top of it the edits since that the world held at the start (`began`). They come with the actions (`Common::old_from`), this player's own too.
+    If some may be missing, the chains are named.
+  - **Unsure.** It was stepped on without all that others did there, holds a guess or something that is gone from there, or was old already when it came from somebody. A place is said to have stood still only
+    if this player wasn't next to it since that frame either.
+  - **No known frame.**
+  - **How such a place really was** (`home::real`) is asked of whoever is on this side, from two seconds after the parting on: first those who are in it, then the others in turn, 32 places in a question and
+    four questions at a time, and none while a return goes in. They give it as of the start's frame if they still have a state of that, else as of their newest, and only what is certain there and signed.
+    It has a part of its own in the file, with its frame and who gave it, and never goes into the running world. What is too much for one answer comes in eighths. If nobody has a place, everybody is asked
+    again after a minute, five times in all, and then its mark is what is known of it. Being asked for that says nothing of what the asker has (`Cells::ask_real`: tag 30 with `old`).
+    Each answer is looked at on a thread of its own before any of it is kept: if it isn't what its giver says, the next one is asked. An answer begins with 32 KB. One that came within 4 s makes the next twice as large, up to
+    256 KB; one that took more than 10 s, or didn't come within 20, half as large, down to 8 KB. For one start at most 16,384 places come about by asking in parts, and at most 1 GB is taken: somebody with a game that isn't
+    honest could otherwise make the list ever longer, or fill the drive. What lies beyond keeps its mark.
+    [Tests: `home::real`, `a_place_for_a_merge_later_is_asked_for_apart_from_all_others`, and the game with somebody far away in `sim.rs`.]
+  - What a merge does with a place that it can't step again is open.
+- **It is always one that this world comes from.** It may be from before anything had settled, and an end of somebody's part can be set before it later on (4.5q). Then it is dropped, with all that was
+  gathered since, and an older one is taken from before that frame, which the other side had too. If none is kept, the version says that it can't be merged later (`Returning::is_another_from`).
+- **Whoever came in after the others had parted** has no such state: their world began with that of one side. Their version is saved whole, and says that it can't be merged (`Returns::shares_what_was`, `Own::came_after`;
+  `apart.bin` then has nothing but that in it). If such a player is the only admin left, nothing is kept for whoever went.
+- **Whoever is back with all they did isn't out,** also if they leave after that, or had left while they were cut off (`Returning::all_in`). Nothing is kept for them. Their own PC may still have what they did while they were
+  apart: so that nobody merges it a second time, an admin's PC writes into `domains/all-in.bin` that all of theirs is in up to their last action that came here, 88 bytes for each such leaving. What they did in the
+  seconds after that, before anybody counted them as silent, may be only on their PC, and isn't meant by it. The merge has to look there first (`kept::all_of`).
+- **Whoever has an old game held back stays out,** also as a return of their present game goes in: their game had ended while they were apart, and they were let in anew (`Returning::are_all_in`).
+- **What may be missing** can be told from the file alone (`Apart::not_there`): from the numbers of the actions in it, how far each author said last that their chain goes, and which stretches an author gave whole. If
+  somebody's game crashed with nobody near, a replay lacks what they did last, and the file says which numbers.
+- **A guest who leaves** keeps nothing of it if an admin is on their side, also after a crash. Cut off from every admin it is their own work, and stays.
+- **Places on their way** as a version is saved are named in the file (`Apart::coming`). The version has nothing in them, and that isn't the same as an empty place. A replay has what was there.
+- **Packed** (`home::packed`): what follows one another in a chain is a run, at most a second long, with one signature, that of its last action. Each action names the id of the one before it, and an id leaves out
+  the signature, so the last one stands for all. A piece is unpacked and compared before its original is let go of.
+- **The world that went on** is kept by every admin's PC in the domain, for whoever went out or never came back, until their game says that nothing is left to merge. On each new link a game says to
+  the other what it has of this domain that was never put together (`AppMsg::Unmerged`). An admin's next session of the domain goes on with a log of its own. A guest's goes when they leave.
+- **What was done far away from an admin** (`home::far`) isn't sent to them (agreement.md 4.0). It shows as numbers missing in a chain, since where somebody is goes to everybody. Of whoever stays
+  in one place nothing comes for minutes; then it shows by how far they say that their chain goes (`HoldsBack::said_ends`), and is asked for once that is ten seconds further. Their game asks for
+  a stretch of about ten seconds at a time: of whoever did it, else of the others in turn. The answer is packed and goes on the lane for files, behind everything else.
+  - It goes into that log alone and never into the running world: there every action keeps its own signature.
+  - A run counts only if its last action is signed by whoever did it and each names the one before it.
+  - Whoever has nothing of a stretch is asked again after a minute. If whoever did it still has every frame of it and leaves a number out, nobody needs that one.
+  - Nothing is unpacked that wasn't asked for, except the last of somebody who was asked for what they did within the last 40 seconds. What unpacks to more than an honest answer can have is refused before any
+    signature is looked at (`packed::read_from_others`): a small message could otherwise take all the memory there is. Only a member is given anything.
+  - Whoever leaves sends off the last of theirs, in pieces as large as other answers. If a game crashes with nobody near, about the last twenty seconds are gone.
+- **When the drive is nearly full** nothing is deleted. Under 5 GB the world of others, and under 2.5 GB the player's own, waits in memory until there is room, and the player reads that.
+- **Domains** says at a version whether it can be merged later, and lists what is kept beside it, with whom it is for and how large it is. Only a person deletes it there.
+- [Tests: `home::apart`, `home::kept`, `home::packed`, `home::far`, and `a_return_never_gets_in` in `sim.rs`, which steps the world again from the file alone and compares it to the bit. Not run yet.]
 
 ### 4.6 A member that can't keep real time
 

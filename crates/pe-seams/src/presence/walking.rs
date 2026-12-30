@@ -214,6 +214,8 @@ pub struct MayBeOld<'a> {
     pub floor: i32,
     /// Told if so much may be old that the rest is named in whole cubes: how many places are named, and the oldest word that somebody still owes. For the log.
     pub cut: &'a dyn Fn(usize, Frame),
+    /// Told each place that is named in the end: whether all that is smaller in it is meant too, up to which frame it was right (0 if nobody knows), and whether something in it is a guess or isn't there any more.
+    pub named: &'a dyn Fn(CellKey, bool, Frame, bool),
 }
 
 /// Checks what came to be stored and makes of it what the file takes ([`Walks::for_the_disk`]).
@@ -351,6 +353,11 @@ pub trait Walks {
         let _ = (old, own, news, lacks);
         Err(Gave { at: wanted.at, ..Gave::none(1, Says::NotWhole) })
     }
+    /// The world of that frame, as whoever keeps worlds knows it ([`crate::StateToSave::world`]), as long as it is kept for others.
+    fn snapshot_at(&self, at: Frame) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        let _ = at;
+        None
+    }
     /// Whether the newest state to give from up to `last` says itself which of its places are old ([`crate::Part::is_old`]), and [`Self::give_to_store`] goes by that. Whoever holds the whole
     /// domain names what has changed by the same judgment: with another one here, a place could be named again and again and never be given.
     fn says_what_is_old(&self, last: Frame) -> bool {
@@ -372,15 +379,15 @@ pub trait Walks {
     /// What this machine has of these cells, each alone, for somebody who isn't there, as of the newest state that it can
     /// give from before `horizon`, up to which it has everybody's edits: what is a guess too, said to be that. `sure` as in [`Self::give`]; but where the state says itself what is old
     /// ([`Self::says_what_is_old`]), only what the caller knows besides, asked with the frame up to which that state has the place right, by the words that
-    /// are in it: the place's own never rises again if nobody names it.
+    /// are in it: the place's own never rises again if nobody names it. `most` as in [`Wanted::most`].
     fn give_to_store(
         &self,
-        (asker, horizon): (MemberKey, Frame),
+        (asker, horizon, most): (MemberKey, Frame, usize),
         cells: &[CellAsk],
         zone: &Zone,
         sure: &dyn Fn(&CellKey, Frame) -> bool,
     ) -> Gave {
-        let _ = (asker, horizon, zone, sure);
+        let _ = (asker, horizon, most, zone, sure);
         Gave::none(cells.len(), Says::NotWhole)
     }
     /// What this machine has of `cells`, each alone, though they are only a guess here: said to be that, and as right as it is and no more, also if somebody else is there by now and this player isn't. For

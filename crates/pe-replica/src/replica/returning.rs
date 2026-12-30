@@ -362,6 +362,12 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> 
         ReplicaImpl::apart(self)
     }
 
+    /// Whoever was silent already as this world began has their first frame there ([`super::silent`]). Of whoever had been heard again by then, and whose return wasn't in yet, its giver said so, or it shows as it comes.
+    fn shares_what_was(&self) -> bool {
+        let began_before = |apart: Frame| self.began_at.is_none_or(|began| began < apart);
+        !self.lacks_an_action() && ReplicaImpl::apart(self).is_none_or(began_before)
+    }
+
     #[allow(clippy::misnamed_getters, reason = "how far the world is, not how far it had ever been")]
     fn reached(&self) -> Frame {
         self.frame
@@ -554,6 +560,12 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> 
             if kept.is_empty() { "no step".to_string() } else { kept.join(", ") },
             ReplicaImpl::apart(self).map(|f| f.0)
         )
+    }
+
+    fn began_without(&self, from: Frame) -> Noted {
+        let started = self.world.pe_world().map(|w| super::noted::started_since(w, from, self.frame));
+        let started = started.into_iter().flatten().collect();
+        Noted { since: from, reaches: self.frame, started, ..Noted::default() }
     }
 
     fn begins(&self, cells: &BTreeMap<CellKey, Frame>, anew: bool, newest: &Newest) -> Option<BTreeSet<CellKey>> {

@@ -1270,7 +1270,7 @@ fn two_where_a_silent_one_was_have_it_as_the_later_word_says() {
         let ask = |two: &mut Vec<Machine>| {
             let asks = [CellAsk { cell, within: false, have: None }];
             let told = [0, 1].map(|i: usize| {
-                let asker = (keys.key(who[1 - i]), Frame(u64::MAX));
+                let asker = (keys.key(who[1 - i]), Frame(u64::MAX), 0);
                 let g = two[i].r.walks().expect("it walks").give_to_store(asker, &asks, &zone, &|_, _| false);
                 let [Says::Guess(h)] = g.says[..] else {
                     let state = world(&two[i]).here().known(&cell);
@@ -1637,7 +1637,7 @@ fn an_answer_with_an_older_guess_leaves_what_was_decided_here() {
 
         let zone = Zone { centres: stand(20), cells: 0 };
         let asks = [CellAsk { cell, within: false, have: None }];
-        let asker = (keys.key(0), Frame(u64::MAX));
+        let asker = (keys.key(0), Frame(u64::MAX), 0);
         let g = two[1].r.walks().expect("it walks").give_to_store(asker, &asks, &zone, &|_, _| true);
         let is = match g.says[..] {
             [Says::Guess(h)] if !certain => PlaceIs::Guess(h),
