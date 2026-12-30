@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use pe_log::ChainKey;
 use pe_seams::statement::{
-    Asked, BodyOf, Ends, Gap, Heard, KeptAside, NewestCopy, Parted, Ranges, Silent, Stated, ToldUnlike, Undecided,
-    Unlike, With,
+    Asked, BodyOf, Ends, Gap, Heard, HowFar, KeptAside, NewestCopy, Parted, Ranges, Silent, Stated, ToldUnlike,
+    Undecided, Unlike, With,
 };
 use pe_seams::{EntryRef, EntrySource, FaultKind, Frame, HostTime, Lane, MemberKey, ObjectId, Outgoing, PeerId};
 
@@ -43,6 +43,8 @@ pub(super) struct Stating {
     without_silent: bool,
     /// Who was, when the frames were last looked at, each with the last frame at which their statement fitted by then.
     silent: BTreeMap<MemberKey, Frame>,
+    /// Who still loads the domain, by their last [`crate::codec::Counts`]: they promise to state nothing below the very frame below which they do nothing.
+    pub(super) load: BTreeSet<MemberKey>,
     /// Whose end, the frame at which it began, and who was sent what they lack of it, up to which number and when.
     sent: BTreeMap<(MemberKey, Frame, MemberKey), (u64, i64)>,
 }
@@ -93,6 +95,7 @@ impl Stating {
             pass_on: BTreeSet::new(),
             without_silent: false,
             silent: BTreeMap::new(),
+            load: BTreeSet::new(),
             sent: BTreeMap::new(),
         })
     }
@@ -184,7 +187,24 @@ impl Node {
         if pe_seams::Agreement::let_in_anew(self).is_some_and(|at| frame < at) {
             return false;
         }
-        self.stating.as_ref().is_some_and(|s| s.statements.states(frame, self.sig_present()))
+        frame >= self.states_from()
+            && self.stating.as_ref().is_some_and(|s| s.statements.states(frame, self.sig_present()))
+    }
+
+    /// Below which frame this member states nothing: until they were in they had no world, or were still working out what had been done since it was given ([`pe_seams::Agreement::loads_at`]).
+    pub(super) fn states_from(&self) -> Frame {
+        self.stating.as_ref().map_or(Frame(0), |s| s.statements.own_from())
+    }
+
+    /// ([`pe_seams::Agreement::loads_at`])
+    pub(super) fn is_loading_at(&mut self, frame: Frame) {
+        if self.by_parts()
+            && let Some(s) = &mut self.stating
+        {
+            // Not `frame` itself either: it may be stepped in this very tick, and stated it would be below what is named in the next one, so that they counted there for some and not for others (@chunks-reviewer).
+            s.statements.states_from(self.me, frame.next());
+            self.announced_next.set(self.announced_next.get().max(frame));
+        }
     }
 
     /// What the others state at `frame` that goes into this member's own statement there.
@@ -204,7 +224,11 @@ impl Node {
     /// Of whom something is still held back it says so ([`With::not_in_yet`]), whatever the replica has counted.
     pub fn state(&mut self, mut stated: Stated, heard: Heard) -> bool {
         let present = self.sig_present();
-        if self.awaiting || !self.cfg.members.contains(&self.me) || stated.frame > self.own_next() {
+        if self.awaiting
+            || !self.cfg.members.contains(&self.me)
+            || stated.frame > self.own_next()
+            || stated.frame < self.states_from()
+        {
             return false;
         }
         for w in stated.with.iter_mut().filter(|w| self.holding.is_not_in_yet(&w.member, stated.frame)) {
@@ -480,17 +504,43 @@ impl Node {
         let Some(s) = &self.stating else { return Vec::new() };
         let silent = self.silent_now();
         let complete = self.complete_without(&silent).unwrap_or(Frame(0));
-        let Some((f, waits)) = s.statements.held_up(before, complete, |f| self.counts_at(f), &silent, ranges) else {
-            return Vec::new();
-        };
+        let held_up = s.statements.held_up(before, complete, |f| self.counts_at(f), &silent, ranges);
+        held_up.map_or_else(Vec::new, |(f, waits)| self.in_words(f, &waits, &silent))
+    }
+
+    /// What `f` waits for, each with whom it is about: actions with everybody whose aren't here up to there.
+    fn in_words(&self, f: Frame, waits: &[Wait], silent: &BTreeSet<MemberKey>) -> Vec<(MemberKey, &'static str)> {
         let late = self.cfg.members.iter().filter(|m| !silent.contains(*m) && self.member_horizon(m) < f);
         let late: Vec<MemberKey> = late.copied().collect();
         let mut out = BTreeSet::new();
-        for w in &waits {
+        for w in waits {
             let (who, what) = w.about();
             out.extend(who.iter().chain(late.iter().filter(|_| *w == Wait::Actions)).map(|m| (*m, what)));
         }
         out.into_iter().collect()
+    }
+
+    /// [`pe_seams::statement::Stating::how_far`]: whoever has stated nothing from `before` on hasn't for a while.
+    pub fn how_far(&self, before: Frame, ranges: &dyn Ranges) -> Option<HowFar> {
+        let s = self.stating.as_ref()?;
+        let silent = self.silent_now();
+        let complete = self.complete_without(&silent).unwrap_or(Frame(0));
+        let first = s.statements.first_held_up(before, complete, |f| self.counts_at(f), &silent, ranges);
+        let there: Vec<MemberKey> = self.cfg.members.iter().copied().filter(|m| !silent.contains(m)).collect();
+        let of: Vec<_> = there.iter().map(|m| (*m, self.member_horizon(m), s.statements.newest_frame(m))).collect();
+        let behind: Vec<MemberKey> = of.iter().filter(|(.., f)| f.is_none_or(|f| f < before)).map(|x| x.0).collect();
+        let mut sets = vec![Vec::new()];
+        sets.extend(there.iter().map(|m| vec![*m]));
+        if behind.len() > 1 {
+            sets.push(behind);
+        }
+        sets.retain(|but| there.len() >= but.len() + 2);
+        let fit = |but: &Vec<MemberKey>| {
+            let but = silent.iter().chain(but).copied().collect();
+            s.statements.others_fit(&but, |f| self.counts_at(f), ranges)
+        };
+        let without = sets.into_iter().map(|but| (fit(&but), but)).map(|(f, but)| (but, f)).collect();
+        Some(HowFar { first: first.map(|(f, waits)| (f, self.in_words(f, &waits, &silent))), of, without })
     }
 
     /// [`pe_seams::statement::Stating::waits_for_me_alone`].
@@ -883,6 +933,14 @@ impl pe_seams::Stating for Node {
 
     fn held_up_by(&self, before: Frame, ranges: &dyn Ranges) -> Vec<(MemberKey, &'static str)> {
         Node::held_up_by(self, before, ranges)
+    }
+
+    fn take_came(&mut self) -> Vec<pe_seams::statement::Came> {
+        Node::take_came(self)
+    }
+
+    fn how_far(&self, before: Frame, ranges: &dyn Ranges) -> Option<HowFar> {
+        Node::how_far(self, before, ranges)
     }
 
     fn waits_for_me_alone(&self, ranges: &dyn Ranges) -> Option<Frame> {

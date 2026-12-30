@@ -559,13 +559,18 @@ mod tests {
             while r.frame.0 < upto {
                 r.step(&[], true);
             }
-            assert!(r.world.part_world().is_none(), "it tests nothing");
+            // Whoever steps up to that frame again has it from there on, without anybody laying it (point 21).
+            assert_eq!(r.world.part_world().is_some(), upto > at.0, "at {upto}: whether it has one by itself");
+            assert_eq!(r.cells.laid, Some(at), "at {upto}: since when");
             goes_back_to = match upto == at.0 + 30 {
                 true => {
                     // The first state is pinned until the floor moves on.
                     r.ring.pin(None);
                     r.ring.drop_range(Frame(0), at.next());
                     assert!(r.ring.frames().all(|k| k > at), "it tests nothing");
+                    // One that lacks it all the same.
+                    r.world.set_here(pe_world::here::Here::default());
+                    assert!(r.world.part_world().is_none(), "it tests nothing");
                     let vector = r.vector.clone();
                     let (world, image) = r.save_state().expect("a state");
                     (r.frame, world, image, vector)

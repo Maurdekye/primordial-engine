@@ -310,6 +310,44 @@ fn many_things_come_back_in_portions() {
     assert_eq!([r.x(in_the_way), r.x(beside)], [None; 2]);
 }
 
+/// Something made since lies in things of two portions: they come back as one, which takes it out. Had the first alone taken it out and been
+/// refused after the second was there, the second would stand in it. Red with the first alone taking it out.
+#[test]
+fn what_lies_in_two_portions_makes_them_one() {
+    let mut c = pe_world::test_util::big_home(1_000, 0, 0);
+    (0..1_000).for_each(|k| assert!(c.move_top(k, f64::from(k % 100) * 2.0, f64::from(k / 100) * 2.0)));
+    let w = open(&c);
+    let c = Content::whole(&w, &w.content_roots(&scenery_ids()), Pos::ORIGIN, None).unwrap();
+    let (was, ids) = (open(&c), by_place(&w, &c));
+    let places = was.places();
+    let cells: BTreeSet<CellKey> = ids.iter().filter_map(|x| places.cell(*x)).collect();
+    let cells: Vec<CellKey> = cells.into_iter().collect();
+    let of = Place { cells: &cells, parted: PARTED, removed: &[], piles: &[] };
+    let mut r = Run::new(open(&c));
+    for (k, some) in ids.chunks(500).enumerate() {
+        let ops = some.iter().map(|&id| Op::Delete { id: on(id) }).collect();
+        r.ops(1, NOW - 100 + k as u64, ops).unwrap();
+    }
+    let its = |b: &Back, id: ObjectId| b.portions.iter().position(|p| p.ids.contains(&id)).expect("it comes back");
+    let before = Back::of(&r.w, &was, &of);
+    // Two side by side in the first row, in two portions.
+    let k = (0..99).find(|&k| its(&before, ids[k]) != its(&before, ids[k + 1])).expect("two portions");
+    let ball = r.makes(NOW - 50, k as f64 * 2.0 + 1.0);
+    let wide = pe_world::components::Collider {
+        kind: pe_world::components::shape_kind::SPHERE,
+        size: [0.8, 0.0, 0.0],
+        ..Default::default()
+    };
+    r.ops(1, NOW - 49, vec![Op::SetRow { id: on(ball), row: row(wide) }]).unwrap();
+    let back = Back::of(&r.w, &was, &of);
+    assert_eq!(its(&back, ids[k]), its(&back, ids[k + 1]));
+    let takes_out = |tx: &Transaction| tx.ops.iter().any(|op| matches!(op, Op::Delete { id: x } if *x == on(ball)));
+    assert!(takes_out(&back.portions[its(&back, ids[k])].edit));
+    assert_eq!(back.portions.iter().filter(|p| takes_out(&p.edit)).count(), 1);
+    r.puts_back(&was, &of, NOW);
+    assert_eq!((r.x(ball), Back::of(&r.w, &was, &of).is_empty()), (None, true));
+}
+
 /// What somebody protected comes back protected, with what is below it, though the admin made none of it; but nobody can be made its owner who
 /// didn't make it. What lay in a group that somebody protects by now comes back beside it, where it stood. Red with an admin's own
 /// rule for a protection asked, and with the group taken as any other.

@@ -645,6 +645,8 @@ pub struct AgreeCounts {
     pub range_answers_above: u64,
     pub sig_own_off_grid: u64,
     pub rebased: Rebased,
+    /// How many actions of others were taken in so far. It never falls, though they leave memory once they are on disk.
+    pub heard: u64,
 }
 
 /// (S3 v1.30; a diagnostic.) One kind of file call's running totals: how many, their time, how many took over 5 ms,
@@ -893,6 +895,14 @@ pub trait Agreement: EntrySource + Send {
         let _ = chains;
     }
 
+    /// Actions that let members in or take them out, which this member lacks and others report, their signatures checked. Until the
+    /// next call. They count for nobody here. But where a world's heads have one that takes somebody out, nobody lacks what
+    /// that one did afterwards: [`EntrySource::entries_past`] and [`Agreement::lost_with`] leave it out. Else whoever holds it could
+    /// never take the world that has the kick.
+    fn hear_of_members(&mut self, reported: Vec<SignedEntry>) {
+        let _ = reported;
+    }
+
     /// (S3 v1.33; M3 A8, 1c-4) The chains a world with `line` ([`crate::LiveLine::heads`]; a chain it doesn't name counts
     /// from its start) lacks part of, from an action stamped below `below` on: what is here past the head, and what isn't
     /// here yet. Not a place left out on purpose (void, or held by the member filter), and of an author who is no member
@@ -923,9 +933,11 @@ pub trait Agreement: EntrySource + Send {
     }
 
     /// (S3 v1.33; M3 A8, 1c-4) The settled frame with the held chains ([`Self::hold_fetch`]) left out, and the members
-    /// nothing has come from for a while: how far this member has everything but them. Only an upper bound to ask a world
-    /// at; nothing is signed or final by it.
-    fn horizon_but_held(&self) -> Option<Frame> {
+    /// nothing has come from for a while: how far this member has everything but them. So are those who are `gone`: others
+    /// report that they were taken out by an action this member lacks. They sign nothing more, and would hold it where they
+    /// stopped. Only an upper bound to ask a world at; nothing is signed or final by it.
+    fn horizon_but_held(&self, gone: &std::collections::BTreeSet<MemberKey>) -> Option<Frame> {
+        let _ = gone;
         self.horizon()
     }
 
@@ -1012,6 +1024,19 @@ pub trait Agreement: EntrySource + Send {
     /// ahead, and is no fault).
     fn stepped(&mut self, frame: Frame) {
         let _ = frame;
+    }
+
+    /// (Regions; agreement.md 3b) At `frame` this player still loads the domain, or works out what was done since it was given. The driver stamps nothing below that any more, though it has stepped less far, and states
+    /// nothing up to it either. Both are announced and hold for good, so the others settle on meanwhile; without it they would settle nothing from the frame that let this player in until they are in.
+    /// Nothing in a world that isn't stated in parts.
+    fn loads_at(&mut self, frame: Frame) {
+        let _ = frame;
+    }
+
+    /// Whether `who` still loads the domain, by their own last word ([`Self::loads_at`]): then they can give it to nobody.
+    fn loads(&self, who: &MemberKey) -> bool {
+        let _ = who;
+        false
     }
 
     /// (S3 v1.14; agreement.md 8, "Silent members".) A payload this member's agreement asks the driver to sign as a

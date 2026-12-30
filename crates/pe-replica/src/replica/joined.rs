@@ -786,6 +786,16 @@ pub(super) mod tests {
         boxes_and(body, other, more, &[], |_| ())
     }
 
+    /// The same with people there from the first frame on, by what they sign in it.
+    pub(in super::super) fn with_people(
+        body: (f64, f64),
+        other: (f64, f64),
+        more: &[(ObjectId, (f64, f64))],
+        people: &[pe_seams::SignedEntry],
+    ) -> ReplicaImpl<PeWorld> {
+        boxes_and(body, other, more, people, |_| ())
+    }
+
     /// The same with people there from the first frame on, by what they sign in it, and with what `also` puts there from the start, so the physics has it too. Without anybody all of it is stopped after its first
     /// step, and somebody who comes later finds a place where time stands still until its state is brought in: nothing in it would move.
     pub(in super::super) fn boxes_and(

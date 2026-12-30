@@ -4,12 +4,13 @@
 //! - **What the version has comes back as it was,** if it isn't still so here: whole things, brought by an edit
 //!   ([`crate::edit::Op::Bring`]) and called back from everywhere else in the same frame ([`crate::called`]). One that is here just as
 //!   the version has it isn't touched, so a pile that nobody moved stands on.
-//! - **In portions,** each with its call, and the next only once the one before has settled. So at most one can hang, and whatever
+//! - **In portions,** each with its call. None needs the one before it to be final, so whoever signs them waits for nobody. Whatever
 //!   ends it halfway, every thing is as it was before or as the version has it. The rest is worked out anew then, from the world as it
 //!   is ([`Back::of`] again), and pressing once more does it too.
 //! - **What touches or is linked in the version is one portion,** or the top of a tower would be there before its foot.
 //! - **What was made since goes,** also what was made elsewhere and brought here, and what the version's side had removed: at the
-//!   end, but what overlaps a thing that comes back goes with that portion, or the two would throw each other apart.
+//!   end, but what overlaps a thing that comes back goes with that portion, or the two would throw each other apart. If it overlaps things of
+//!   two portions, they are one: had the first been refused afterwards, the second would stand in it.
 //! - **What is older and isn't in the version stays:** somebody brought it here from elsewhere.
 //! - **What somebody holds and isn't in the version stays,** and so do players' bodies.
 //! - **What hangs on something that goes, and stays itself,** stays where it is, without a parent.
@@ -31,6 +32,8 @@ use crate::world::World;
 
 /// About how many bytes of rows and blobs a portion has at the most, unless what belongs together has more.
 const PORTION: usize = 64 << 10;
+/// About how many bytes it has at the most where something made since joins two: one entry has to carry it.
+const MOST: usize = pe_seams::MAX_PAYLOAD / 4 * 3;
 /// A cell up to this wide, m, counts with everything smaller in it: what was made since may lie in one that nobody had anything in.
 const WITH_SMALLER: f64 = 128.0;
 
@@ -231,6 +234,9 @@ impl Back {
             let cells = cells.into_iter().take(crate::called::MOST_CELLS).collect();
             out.portions.push(Portion { edit, ids: ids.into_iter().collect(), cells });
         };
+        // What comes back together, and what has to go before.
+        let mut parts: Vec<Together> = Vec::new();
+        let mut goes_with: BTreeMap<ObjectId, usize> = BTreeMap::new();
         for together in groups(was, &things, &called, place.piles) {
             let spheres: Vec<_> = together.iter().flat_map(|x| was.bounds(*x)).collect();
             let meets = |x: &ObjectId| {
@@ -240,8 +246,25 @@ impl Back {
                 now.bounds(*x).iter().any(near)
             };
             let first: Vec<ObjectId> = going.keys().copied().filter(meets).collect();
-            let mut ops: Vec<Op> = first.iter().flat_map(|x| going.remove(x).unwrap_or_default()).collect();
-            ops.extend(together.iter().flat_map(|x| things.remove(x).unwrap_or_default()));
+            let ops: Vec<Op> = together.iter().flat_map(|x| things.remove(x).unwrap_or_default()).collect();
+            let mut its = Together { size: size(&ops, now), brings: ops, goes: Vec::new() };
+            let others: BTreeSet<usize> = first.iter().filter_map(|x| goes_with.get(x).copied()).collect();
+            for x in first.into_iter().filter(|x| !goes_with.contains_key(x)) {
+                its.size += size(&going[&x], now);
+                its.goes.push(x);
+            }
+            // Only where they'd be too much for one entry the first of them alone takes out what both meet.
+            for k in others.into_iter().filter(|_| !apart) {
+                if parts[k].size + its.size <= MOST && parts[k].brings.len() + its.brings.len() <= MAX_OPS / 2 {
+                    its.join(std::mem::take(&mut parts[k]));
+                }
+            }
+            goes_with.extend(its.goes.iter().map(|x| (*x, parts.len())));
+            parts.push(its);
+        }
+        for part in parts {
+            let mut ops: Vec<Op> = part.goes.iter().flat_map(|x| going.remove(x).unwrap_or_default()).collect();
+            ops.extend(part.brings);
             if batch.is_full_with(&ops, now, apart) {
                 portion(&mut batch);
             }
@@ -383,6 +406,23 @@ fn groups(
     out.into_values().collect()
 }
 
+/// What has to be in one portion: what brings its things, and the tops of what goes before, as it overlaps them.
+#[derive(Default)]
+struct Together {
+    brings: Vec<Op>,
+    goes: Vec<ObjectId>,
+    /// About how many bytes both take.
+    size: usize,
+}
+
+impl Together {
+    fn join(&mut self, other: Together) {
+        self.brings.extend(other.brings);
+        self.goes.extend(other.goes);
+        self.size += other.size;
+    }
+}
+
 /// The edit that is being filled.
 #[derive(Default)]
 struct Batch {
@@ -430,12 +470,6 @@ impl crate::WorldSnapshot {
     /// [`Back::of_rest`] of this world.
     pub fn back(&self, was: &World, place: &Place<'_>, over: &BTreeSet<ObjectId>, apart: bool) -> Back {
         Back::of_rest(&self.world, was, place, over, apart)
-    }
-
-    /// Whether any of `ids` is what the edit `by` made of it, so that the edit counted: it is one thing, all of it or nothing.
-    pub fn has_of(&self, by: pe_core::EntryRef, ids: &[ObjectId]) -> bool {
-        let s = self.world.store();
-        ids.iter().any(|&x| s.exists(x) && s.node(x).version_entry == by.0.0)
     }
 
     /// What `was` has in the place and this world knows to be deleted, in order. Not what was only carried away: whoever puts the place back

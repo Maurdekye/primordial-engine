@@ -61,7 +61,7 @@ struct Lists {
     answers: BTreeMap<Frame, Vec<Arc<GoesIn>>>,
     /// Of whose end, by the frame at which it began, this machine has said what it has.
     said_of: BTreeSet<(MemberKey, Frame)>,
-    /// No frame before this one is ever stepped again.
+    /// The live line never steps a frame before this one again.
     kept_from: Frame,
     /// Some line put one of them back to go in sooner: the live one has to step again from there.
     back_to: Option<Frame>,
@@ -92,11 +92,11 @@ impl Shared {
         self.with(|l| l.said_of.insert((who, begun)));
     }
 
-    /// No frame before `f` is ever stepped again.
-    pub(super) fn forget_below(&self, f: Frame) {
+    /// No frame before `f` is ever stepped again, and none before `live` by the live line: an answer goes in no sooner than that.
+    pub(super) fn forget_below(&self, f: Frame, live: Frame) {
         self.with(|l| {
             l.answers = l.answers.split_off(&f);
-            l.kept_from = l.kept_from.max(f);
+            l.kept_from = l.kept_from.max(live);
         });
     }
 
@@ -1185,7 +1185,7 @@ fn only_these(b: &Arrival, cells: &BTreeSet<CellKey>, at: &dyn Fn(&CellKey) -> F
 mod tests {
     use pe_seams::test_util::TestKeys;
 
-    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes};
+    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes, with_people};
     use super::*;
     use crate::PeWorld;
 
@@ -1208,6 +1208,77 @@ mod tests {
         fn around(&self, _: Pos, _: f32) -> bool {
             false
         }
+    }
+
+    /// (Point 21) Somebody holds the whole domain, and has a map of what is right as of when since frame 30. Whatever is stepped again from a state of before that has it from the same frame on, too, and what somebody
+    /// said of a place far away goes in there as it did the first time. Before that frame nothing has one. Red without: then it goes by a whole world, which takes in nothing.
+    #[test]
+    fn what_is_stepped_from_before_the_map_has_it_from_the_same_frame_on() {
+        let keys = TestKeys::new(5, 2);
+        let at = Frame(50);
+        let scene = |x: f64| {
+            let mut r = with_people((-12.3, 0.25), (x, 0.25), &[], &since_ever(&keys, -200.0, 10.0));
+            r.step(&[&is_away(&keys)], false);
+            (31..at.0).for_each(|_| _ = r.step(&[], false));
+            r.keyframe(at);
+            assert!(r.count_as_stated(at), "it is kept");
+            r
+        };
+        let giver = scene(19.3);
+        let x_of = |r: &ReplicaImpl<PeWorld>| {
+            let w = r.world.pe_world().expect("a world");
+            w.store().get::<pe_sim::Transform>(BOX).expect("the box").pos[0]
+        };
+        for (since, goes_in) in [(30, true), (60, false)] {
+            let mut r = scene(18.3);
+            assert_eq!(r.cells.laid, Some(Frame(30)), "since when it has its map");
+            // As it comes from a state of before that.
+            r.world.set_here(pe_world::here::Here::default());
+            r.cells.laid = Some(Frame(since));
+            assert!(r.world.part_world().is_none() && r.world.in_parts(), "it tests nothing");
+            r.tell_others(keys.key(0), 60);
+            r.world.pe_world_mut().expect("a world").set_others(Some(Arc::new(NobodyNear)));
+            let brings = Some(Arrival { cells: Vec::new(), ..giver.things_at(at, [BOX]).expect("it is kept") });
+            let (places, stood, also) = (Vec::new(), BTreeSet::new(), BTreeSet::from([BOX]));
+            let (alone, log, counted, from) = (BTreeSet::new(), Arc::default(), Arc::default(), keys.key(1));
+            let a = GoesIn { from, at, since: None, places, alone, log, also, brings, stood, counted };
+            r.cells.arrivals.far().with(|l| l.answers.insert(at, vec![Arc::new(a)]));
+            r.step(&[], false);
+            assert_eq!(r.world.part_world().is_some(), goes_in, "since {since}: whether it has a map at 50");
+            let x = x_of(&r);
+            assert_eq!((x - x_of(&giver)).abs() < 0.01, goes_in, "since {since}: whether the box went in, {x}");
+            (at.next().0..=60).for_each(|_| _ = r.step(&[], false));
+            let holds = r.world.pe_world().expect("a world").holds_all();
+            assert_eq!(holds, Some(Frame(since)), "since when all of it is held");
+        }
+    }
+
+    /// (Point 21) A copy steps on another thread while the live line lets go of what is behind it: it still finds what others said of places far away. Red if only the live line counts.
+    #[test]
+    fn no_answer_is_forgotten_that_a_copy_still_steps_past() {
+        let live = super::super::cells::Arrivals::default();
+        let keys = TestKeys::new(1, 2);
+        let says = |at: u64| GoesIn {
+            from: keys.key(1),
+            at: Frame(at),
+            since: None,
+            places: Vec::new(),
+            alone: BTreeSet::new(),
+            log: Arc::default(),
+            also: BTreeSet::new(),
+            brings: None,
+            stood: BTreeSet::new(),
+            counted: Arc::default(),
+        };
+        live.far().with(|l| [2, 5].into_iter().for_each(|f| _ = l.answers.insert(Frame(f), vec![Arc::new(says(f))])));
+        let copy = live.held_from(Frame(3));
+        live.forget_below(Frame(10));
+        assert_eq!([2, 5].map(|f| copy.far().at(Frame(f)).len()), [0, 1], "it begins only after the first one");
+        let to = Arc::clone(&copy.far().at(Frame(5))[0]);
+        assert!(!copy.far().sooner(&to, Frame(5), Frame(4)), "the live line can't put it in there any more");
+        drop(copy);
+        live.forget_below(Frame(10));
+        assert!(live.far().at(Frame(5)).is_empty(), "nobody needs it any more");
     }
 
     /// (The game with the 2 km box; @light-bounce, @vdw-physics) Where nobody is, a box and a crate lie against each other, and something that runs here has pushed both 30 cm since frame 50. Then somebody says
@@ -1637,9 +1708,26 @@ mod tests {
 
     /// `who` says that they are there. Without that they are nowhere, and nothing moves where nobody is.
     fn is_at(keys: &TestKeys, who: usize, at: Pos) -> pe_seams::SignedEntry {
+        is_at_from(Frame(30), keys, who, at)
+    }
+
+    fn is_at_from(f: Frame, keys: &TestKeys, who: usize, at: Pos) -> pe_seams::SignedEntry {
         let centres = pe_seams::presence::Centres::of(at, pe_seams::presence::ORDINARY).expect("a place");
         let input = pe_world::Input::Present { centres, jumps: false };
-        pe_seams::test_util::EntryBuilder::new(keys, who).next(pe_seams::Class::Input, Frame(30), input.encode().into())
+        pe_seams::test_util::EntryBuilder::new(keys, who).next(pe_seams::Class::Input, f, input.encode().into())
+    }
+
+    /// Both players are where they are from the first frame on ([`with_people`]): this one at `me`, the other one at `other`. The floor reaches 32 m from the middle to each side. What lies on it from 0 on is none of
+    /// this player's own places if they are far away, at -200, and it runs since the other one is there. Only from when they sign that in a part of a world on ([`is_away`]): what is
+    /// signed in the first frame leaves everybody everywhere, and no answer goes in for one's own places.
+    fn since_ever(keys: &TestKeys, me: f64, other: f64) -> [pe_seams::SignedEntry; 2] {
+        let spot = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 1.0, 16.3])).expect("in range");
+        [is_at_from(Frame(0), keys, 0, spot(me)), is_at_from(Frame(0), keys, 1, spot(other))]
+    }
+
+    /// This player says once more that they are far away, for frame 30, the first one after [`with_people`].
+    fn is_away(keys: &TestKeys) -> pe_seams::SignedEntry {
+        is_at(keys, 0, Pos::ORIGIN.checked_add(Offset([-200.0, 1.0, 16.3])).expect("in range"))
     }
 
     /// (Case 19, `l19-1068a`) Somebody puts a ball into a group, and it falls. Then an answer goes in that is from before that: it has the group otherwise, and doesn't have the ball. The ball goes on falling as
@@ -2172,7 +2260,10 @@ mod tests {
             w.set_others(Some(Arc::new(Beside(true))));
             if starts {
                 let vote = Op::AttestBuild { script: asset, version: versions[1], module: Hash([3; 32]) };
-                (1..3).for_each(|who| applied(w, &edit(who, vec![vote.clone()])));
+                // Whoever was never anywhere since they were let in may be left out, and the version's author has voted by it.
+                let voters = w.pending()[&asset].voters.clone();
+                let others = (1..3).filter(|who| voters.contains(&keys.key(*who)));
+                others.for_each(|who| applied(w, &edit(who, vec![vote.clone()])));
                 assert_eq!(w.end_frame(Frame(170)).activated.len(), 1, "it starts");
             }
             let has =
