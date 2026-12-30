@@ -959,6 +959,13 @@ pub trait Agreement: EntrySource + Send {
         let _ = owed;
     }
 
+    /// How many bytes of actions of any size wait to go out to each player ([`crate::LinkStats::queued`]), said together with [`Agreement::answers_owed`]. How many entries went to somebody is said to them before those
+    /// entries are out, so whatever is still in line counts there as missing and is asked for. While there is much in line, such a question goes unanswered. Without that it was all lined up again with every question, and what
+    /// waited for a player who had been cut off grew to 36 MB (case 49 without a limit).
+    fn in_line(&mut self, actions: std::collections::BTreeMap<MemberKey, u64>) {
+        let _ = actions;
+    }
+
     /// All of it, for what is shown or logged now and then: some of it is summed over every frame that isn't settled yet, so
     /// no tick reads it ([`Agreement::counts`]).
     fn stats(&self) -> AgreeStats;

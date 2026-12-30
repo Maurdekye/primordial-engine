@@ -468,6 +468,35 @@ const CUT_OFF: &str = "Your game closed before your work was merged. Both versio
 /// Said on the page of a saved version part of whose file was damaged.
 const VERSION_HURT: &str = "Part of this saved version was damaged. You see everything that could be read.";
 
+/// What a session of this machine's own is called that isn't a home.
+fn unnamed(shipped: Option<Shipped>, builtins: bool, safe: bool) -> String {
+    match shipped {
+        _ if builtins => crate::mydomain::BUILTINS.to_string(),
+        None if safe => crate::mydomain::SAFE_MODE.to_string(),
+        of => of.map_or(WORLD_NAME, Shipped::name).to_string(),
+    }
+}
+
+/// Reads what a version is merged from later ([`crate::home::apart`]), beside the game, and says on the console whether all of it is there. Nothing is said of a version that has none.
+fn look_at_apart(dir: &std::path::Path) {
+    let file = dir.join(crate::home::apart::FILE);
+    let look = move || {
+        crate::world::step_back();
+        let bytes = match std::fs::read(&file) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => return crate::err!("version: can't be merged later: {e}"),
+        };
+        match crate::home::apart::readable(&bytes, &pe_net_crypto::identity::StrictVerifier) {
+            Ok(line) => crate::out!("version: {line}"),
+            Err(why) => crate::err!("version: can't be merged later: {why}"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("apart".into()).spawn(look) {
+        crate::err!("version: what it is merged from later wasn't looked at: {e}");
+    }
+}
+
 /// A saved version as a session opens it. Its lock comes first, and nothing is written.
 fn open_version(spec: &Spec, v: Version) -> Result<Home, Failed> {
     if spec.safe {
@@ -478,6 +507,7 @@ fn open_version(spec: &Spec, v: Version) -> Result<Home, Failed> {
     let lock = versions.lock(&v).map_err(|e| Failed(e.to_string()))?;
     let (content, settings, health) = versions.open(&v).map_err(|e| Failed(e.to_string()))?;
     crate::out!("versions: opened as {health:?} ({})", store.dir().display());
+    look_at_apart(store.dir());
     let mended = health == crate::home::versions::Health::Hurt;
     Ok(Home {
         version: Some(v),
@@ -727,7 +757,7 @@ pub fn start_with(
         None => builtins.then(|| Arc::new(pe_world::preset::home::starter())),
     };
     let mut voice_end = None;
-    // Whose home this session joined, if it is one, for versions of its places.
+    // The domain of a session that isn't one's own home, for versions of it: another player's, a built-in room, safe mode's courtyard.
     let mut visited: Option<crate::home::Settings> = None;
     // What of the home couldn't be opened.
     let mut home_left = pe_world::content::Placed::default();
@@ -807,6 +837,7 @@ pub fn start_with(
                 .open_alone(&p, INVITE_VALID, SESSION_T_JOIN, runner)
                 .map_err(|e| Failed(format!("the session did not start: {e}")))?;
             home_line = Some(opened.genesis.line());
+            visited = Some(crate::home::Settings { domain: Some(opened.genesis.domain), ..Default::default() });
             home_left = opened.genesis.home_left.clone();
             line = home_line;
             let mut s = opened.session;
@@ -884,10 +915,8 @@ pub fn start_with(
                 .record
                 .empty_replica(cj.me, cj.frames.clone(), runner)
                 .map_err(|e| Failed(format!("the replica did not start: {e}")))?;
-            if cj.record.preset().is_ok_and(|p| matches!(p, pe_world::preset::Preset::Home)) {
-                let (label, domain) = (net::domain_label(&cj.record), Some(cj.record.domain));
-                visited = Some(crate::home::Settings { label, domain, ..crate::home::Settings::default() });
-            }
+            let (label, domain) = (net::domain_label(&cj.record), Some(cj.record.domain));
+            visited = Some(crate::home::Settings { label, domain, ..crate::home::Settings::default() });
             let linked = cj.members.iter().copied().filter(|m| *m != cj.me).collect();
             let sim = Sim::new(Box::new(cj.node), replica, cj.frames, kept.slot.clone(), Budget::new(rate))
                 .with_session_routing()
@@ -912,14 +941,20 @@ pub fn start_with(
         }
     };
     let sim = decorate(sim, kept, ordinal, rate)?.with_local_scripts(&inbox);
-    // (Regions, step 4) Where versions of places are kept: in a home, one's own or another's.
-    let of_domain = match (&home, &visited) {
-        (Some(h), _) if h.lock.is_ok() => Some(h.settings.clone()),
-        (None, Some(v)) => Some(v.clone()),
-        _ => None,
+    // (Regions, step 4) Where versions are kept that a player goes out from, or of single places. In every session that others can join: nobody is sent out with nothing saved (the user, 2026-12-28), so
+    // also in a built-in room, in safe mode, and in one's own home while another game has it open. None of them touches the home's own files.
+    let of_domain = match (&home, visited) {
+        (Some(h), Some(v)) => {
+            Some(crate::home::Settings { domain: h.settings.domain.or(v.domain), ..h.settings.clone() })
+        }
+        (_, v) => v,
     };
+    let of_domain = of_domain.map(|s| match s.label.is_empty() {
+        true => crate::home::Settings { label: unnamed(shipped, builtins, safe && spec.safe), ..s },
+        false => s,
+    });
     let sim = match (of_domain, line) {
-        (Some(settings), Some(line)) if !spec.safe => {
+        (Some(settings), Some(line)) => {
             let versions = crate::home::versions::Versions::beside(&spec.identity);
             sim.with_place_versions(crate::joining::Place { versions, settings, built: (line, WORLD_SEED) })
         }
@@ -939,10 +974,8 @@ pub fn start_with(
     let label = match &home {
         Some(h) if version.is_some() => crate::home::versions::title(&h.settings),
         Some(h) => h.settings.label.clone(),
-        None if builtins => crate::mydomain::BUILTINS.to_string(),
-        None if safe && spec.safe => crate::mydomain::SAFE_MODE.to_string(),
-        None if safe => crate::mydomain::COURTYARD.to_string(),
-        None => shipped.map_or(WORLD_NAME, Shipped::name).to_string(),
+        None if safe && !spec.safe => crate::mydomain::COURTYARD.to_string(),
+        None => unnamed(shipped, builtins, safe),
     };
     let ports = {
         let arrival = wake.arrival();
@@ -6337,8 +6370,8 @@ mod tests {
         };
         assert!(until(LIVENESS, in_a), "{:?}", ask.view());
         let (world, there) = (kept_b.slot.world(), 2);
-        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, to: a_key });
-        assert!(ask.ask(Want::Ended(there, end, crate::way_out::line(true))));
+        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, later: true, to: a_key });
+        assert!(ask.ask(Want::Ended(there, end, crate::way_out::line(true, true))));
         assert!(until(LIVENESS, || kept_b.slot.world() > world && in_a()), "{:?}", ask.view());
         let said = ask.view().failure.unwrap_or_default();
         assert!(
@@ -6350,8 +6383,8 @@ mod tests {
 
         // Nobody answers there any more: B is at home, reads the same, and can try again.
         let _ = a.stop(&AtomicBool::new(false));
-        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, to: a_key });
-        assert!(ask.ask(Want::Ended(3, end, crate::way_out::line(true))));
+        let end = End::Removed(crate::join::OwnEnd::Apart { saved: true, later: true, to: a_key });
+        assert!(ask.ask(Want::Ended(3, end, crate::way_out::line(true, true))));
         assert!(until(LIVENESS, || ask.view().rejoin.is_some() && ask.view().step.is_none()), "{:?}", ask.view());
         assert!(matches!(ask.view().role, Some(Role::Opener { .. })), "{:?}", ask.view());
         m.quit();

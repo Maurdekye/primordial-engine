@@ -546,6 +546,32 @@ fn it_does_its_work() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A game that itself runs at a low priority starts it all the same: it stays as low there, and is never higher than 10.
+fn it_starts_in_a_slow_game() {
+    #[cfg(target_os = "linux")]
+    for own in [12, 19] {
+        // A thread's priority is its own on Linux, and this one ends with the test.
+        let run = move || {
+            // SAFETY: this thread's own priority, only ever lowered; then that of a child not waited for yet.
+            let of = |id: u32| unsafe { libc::getpriority(libc::PRIO_PROCESS, id) };
+            // The tests may themselves run lower than that.
+            let own = of(0).max(own);
+            assert_eq!(
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, own) },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            let c = start(&me(), &args_of(&["threads"]), nothing(), &Limits::default());
+            let c = c.unwrap_or_else(|e| panic!("in a game at {own}: {e}"));
+            assert_eq!((of(0), of(c.id())), (own, own));
+            let (said, code) = end_of(c);
+            assert!(said.starts_with("did"), "in a game at {own}: {said} ({code:?})");
+        };
+        std::thread::spawn(run).join().expect("it runs there");
+    }
+}
+
 fn it_ends_when_told_and_a_crash_is_seen() {
     let (_, code) = attempt(&["crash"], nothing(), ALL);
     assert!(code.is_some_and(|c| c != 0), "{code:?}");
@@ -605,8 +631,9 @@ fn main() {
         return;
     }
     let only: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 11] = [
         ("it_does_its_work", it_does_its_work),
+        ("it_starts_in_a_slow_game", it_starts_in_a_slow_game),
         ("no_files", no_files),
         ("no_network", no_network),
         ("no_processes", no_processes),

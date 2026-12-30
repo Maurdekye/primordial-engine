@@ -738,6 +738,10 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
         self.begin_all(w, old, own, news, lacks)
     }
 
+    fn snapshot_at(&self, at: Frame) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        Some(self.state_of(at)?.0.snapshot(at))
+    }
+
     fn gone_from(&self, last: Frame) -> BTreeSet<CellKey> {
         let Some(at) = self.given_frames().find(|f| *f <= last) else { return BTreeSet::new() };
         // That state may be from before it was found, or from before it was heard that it's gone.
@@ -769,7 +773,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
 
     fn give_to_store(
         &self,
-        (asker, horizon): (MemberKey, Frame),
+        (asker, horizon, most): (MemberKey, Frame, usize),
         cells: &[CellAsk],
         zone: &Zone,
         sure: &dyn Fn(&CellKey, Frame) -> bool,
@@ -779,7 +783,7 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
             return Gave::none(cells.len(), Says::NotYet);
         };
         self.give_for(
-            &Wanted { asker, at, cells, zone, guessed: &[], only_hashes: false, alone: true, most: 0 },
+            &Wanted { asker, at, cells, zone, guessed: &[], only_hashes: false, alone: true, most },
             sure,
             &|_| false,
             true,

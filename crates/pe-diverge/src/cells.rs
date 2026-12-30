@@ -207,7 +207,7 @@ pub enum CellEvent {
         only_hashes: bool,
         /// An older copy will do ([`Cells::ask_old`]).
         old: bool,
-        /// It is to be stored, as of the newest frame there is ([`Cells::ask_far`]).
+        /// It is to be stored, as of the newest frame there is ([`Cells::ask_far`]). With `old` it is for a merge much later, as of `at` or later ([`Cells::ask_real`]).
         far: bool,
         /// About how many bytes may come, 0 for any number.
         most: usize,
@@ -251,6 +251,15 @@ pub enum CellEvent {
         proof: Option<CellsProof>,
         arrival: Bytes,
     },
+    /// `from`'s answer to [`Cells::ask_real`], whatever it says, of the frame that they chose.
+    Real {
+        from: MemberKey,
+        at: Frame,
+        zone: Zone,
+        cells: Vec<(CellAsk, Says)>,
+        proof: Option<CellsProof>,
+        arrival: Bytes,
+    },
     /// Nobody of those to ask for it has it, as of the frame `at`. `silent`: one of them may have it all the same, since they didn't
     /// answer, or only "not yet".
     Nobody { cell: CellKey, at: Frame, silent: bool },
@@ -275,6 +284,8 @@ enum For {
     Old,
     /// The disk ([`Cells::ask_far`]).
     Far,
+    /// What is kept for a merge much later ([`Cells::ask_real`]).
+    Real,
 }
 
 /// A request under way.
@@ -404,6 +415,17 @@ impl Cells {
         self.not_yet.get(&(*cell, *m)).copied()
     }
 
+    /// Who said "not yet" of this cell when they were asked last (`true`), or nothing, each with since when they have said nothing at all.
+    pub fn unsaid(&self, cell: &CellKey) -> Vec<(MemberKey, HostTime, bool)> {
+        let all = (*cell, MemberKey([0; 32]))..=(*cell, MemberKey([0xff; 32]));
+        self.silent.range(all).map(|((_, m), since)| (*m, *since, self.said_not_yet(m, cell).is_some())).collect()
+    }
+
+    /// Since when this cell is wanted, if it is and hasn't come.
+    pub fn wanted_since(&self, cell: &CellKey) -> Option<HostTime> {
+        self.since.get(cell).copied()
+    }
+
     /// How long a cell takes from being wanted to being here, seconds, lately: the wait for a request to be free is in it, or
     /// nobody would look far enough ahead when the line is full (@voice-eng).
     pub fn takes(&self) -> f64 {
@@ -468,6 +490,26 @@ impl Cells {
             let asks = cells.iter().map(|c| CellAsk { cell: *c, within: false, have: None }).collect();
             let zone = Zone { centres: centres.clone(), cells: 0 };
             self.request(line, from, (Frame(0), zone), asks, (false, For::Far, 0), now);
+        }
+    }
+
+    /// Asks `from` for places as they really were, for a merge much later: as of `at` if they can go back to it, or else as of the newest frame that they have a state of. `most`: about how many bytes may come.
+    /// Whoever is asked takes nothing from it about where this member is or what they have. The answer is a [`CellEvent::Real`], or nothing.
+    pub fn ask_real(
+        &mut self,
+        line: LineId,
+        from: MemberKey,
+        at: Frame,
+        cells: &[(CellKey, bool)],
+        most: usize,
+        now: HostTime,
+    ) {
+        // Nothing is asked for by where it lies.
+        let centres = Centres::of(Pos::ORIGIN, ORDINARY).expect("a place");
+        for cells in cells.chunks(MAX_CELLS) {
+            let asks = cells.iter().map(|&(cell, within)| CellAsk { cell, within, have: None }).collect();
+            let zone = Zone { centres: centres.clone(), cells: 0 };
+            self.request(line, from, (at, zone), asks, (false, For::Real, most), now);
         }
     }
 
@@ -572,7 +614,8 @@ impl Cells {
             CellEvent::Came { cells, .. }
             | CellEvent::Hashes { cells, .. }
             | CellEvent::Old { cells, .. }
-            | CellEvent::Far { cells, .. } => cells.iter().any(|(a, _)| starts(&a.cell)),
+            | CellEvent::Far { cells, .. }
+            | CellEvent::Real { cells, .. } => cells.iter().any(|(a, _)| starts(&a.cell)),
             CellEvent::Nobody { cell, .. } | CellEvent::TooMuch { cell } => starts(cell),
             CellEvent::Wanted { .. }
             | CellEvent::Refused { .. }
@@ -740,6 +783,8 @@ impl Cells {
         (only_hashes, what, most): (bool, For, usize),
         now: HostTime,
     ) {
+        let is_once = |(n, a): (usize, &CellAsk)| cells[..n].iter().all(|b| (b.cell, b.within) != (a.cell, a.within));
+        debug_assert!(cells.iter().enumerate().all(is_once), "a place twice in one message is refused: {cells:?}");
         self.last_re = self.last_re.wrapping_add(1);
         let re = self.last_re;
         // What was asked of them before comes first on the line.
@@ -755,8 +800,8 @@ impl Cells {
             root,
             re,
             only_hashes,
-            old: what == For::Old,
-            far: what == For::Far,
+            old: matches!(what, For::Old | For::Real),
+            far: matches!(what, For::Far | For::Real),
             zone: near,
             cells: cells.clone(),
             guessed,
@@ -821,7 +866,7 @@ impl Cells {
         now: HostTime,
     ) -> bool {
         // Of whoever could name no frame, the answer does. So does an older copy: it may be from before a return.
-        let any = |f: &Flight| f.at == Frame(0) || f.what == For::Old;
+        let any = |f: &Flight| f.at == Frame(0) || matches!(f.what, For::Old | For::Real);
         let named = |f: &Flight| f.at == at || any(f) && !f.got.has_any();
         let Some(f) = self.flights.get_mut(&re).filter(|f| f.to == from && named(f)) else { return false };
         // The lane brings each once. One that comes twice says nothing against what is here.
@@ -884,6 +929,7 @@ impl Cells {
             let (cells, arrival) = (cells.into_iter().zip(says).collect(), came);
             self.events.push(match what {
                 For::Old => CellEvent::Old { from, only_age: only_hashes, at, zone, cells, proof, arrival },
+                For::Real => CellEvent::Real { from, at, zone, cells, proof, arrival },
                 _ => CellEvent::Far { from, at, zone, cells, proof, arrival },
             });
             return;
@@ -1409,6 +1455,7 @@ mod tests {
         c.tick(LINE, s(18.0));
         assert!(since(&c, 7.9));
         assert_eq!(c.said_not_yet(&A, &cell(1)), Some(s(7.9)));
+        assert_eq!(c.unsaid(&cell(1)), [(A, s(7.9), true)]);
         // One says nothing and the other one no. Once the first has left it is a no.
         let mut c = Cells::default();
         c.want(F, near(), vec![want(1, &[A, B])], Vec::new(), s(0.0));
@@ -1438,6 +1485,8 @@ mod tests {
         assert_eq!(asks, [A, B]);
         assert!(ended.is_some_and(|t| (6.0..7.5).contains(&t)), "{ended:?}");
         assert!(c.may_come(&cell(1), &|m, since| *m == A && since < s(4.0)), "since they were given up first");
+        assert!(matches!(c.unsaid(&cell(1))[..], [(A, _, false), (B, _, false)]));
+        assert_eq!((c.wanted_since(&cell(1)), c.wanted_since(&cell(2))), (Some(s(0.0)), None));
 
         let many: Vec<MemberKey> = (1..=20).map(|n| MemberKey([n; 32])).collect();
         for soon in [false, true] {
@@ -1805,5 +1854,20 @@ mod tests {
         assert_eq!((cells[0].1, cells[1].1, arrival.len()), (Says::Here(hash(1)), Says::NotWhole, 10));
         c.want(F, near(), vec![want(2, &[A])], vec![], s(0.2));
         assert_eq!(asked(&c.tick(LINE, s(0.2))), [(A, 2, F, vec![2])], "asked at once");
+    }
+
+    #[test]
+    fn a_place_for_a_merge_later_is_asked_for_apart_from_all_others() {
+        let mut c = Cells::default();
+        c.ask_real(LINE, A, Frame(7), &[(cell(1), true)], 1_000, s(0.0));
+        let out = c.tick(LINE, s(0.0));
+        let [(A, m)] = &out[..] else { panic!("{out:?}") };
+        let back = Msg::decode(&m.encode().unwrap()).unwrap();
+        let Msg::CellsRequest { at, far: true, old: true, most: 1_000, cells, .. } = back else { panic!("{m:?}") };
+        assert_eq!((at.frame, cells[0].within), (Frame(7), true));
+        // Of another frame than the one asked for.
+        assert!(answer(&mut c, A, 1, vec![Says::Here(hash(1))], 10, s(0.1)));
+        let [CellEvent::Real { from: A, at: F, cells, .. }] = &c.events()[..] else { panic!("an answer") };
+        assert_eq!(cells[0].1, Says::Here(hash(1)));
     }
 }
