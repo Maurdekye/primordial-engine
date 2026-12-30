@@ -173,6 +173,8 @@ pub struct Starting {
     alone: Option<HostTime>,
     /// Whose link was closed on purpose ([`Self::left_for_good`]).
     gone: BTreeSet<MemberKey>,
+    /// Who is asked before others that were asked as often ([`Self::asks_first`]).
+    first_asked: BTreeSet<MemberKey>,
     /// What each last said instead of giving anything ([`Self::refused`]).
     refused: BTreeMap<MemberKey, Says>,
     /// Lines for the log.
@@ -205,6 +207,7 @@ impl Starting {
             all_failed: 0,
             alone: None,
             gone: BTreeSet::new(),
+            first_asked: BTreeSet::new(),
             refused: BTreeMap::new(),
             said: Vec::new(),
         }
@@ -218,6 +221,17 @@ impl Starting {
     /// For somebody who joins: they have no other world to be in, so whoever says that they can't tell is asked again, for [`PATIENCE`].
     pub fn patient(self) -> Starting {
         Starting { patient: true, ..self }
+    }
+
+    /// Whether nobody has been asked yet.
+    pub fn is_new(&self) -> bool {
+        self.asked.is_none() && self.first.is_none() && self.tries.is_empty() && self.turns.is_empty()
+    }
+
+    /// These are asked before others that were asked as often: they know something already that the others will only hear ([`crate::leap::Leap::waits_to_ask`]). Whether there are none.
+    pub fn asks_first(&mut self, who: BTreeSet<MemberKey>) -> bool {
+        self.first_asked = who;
+        self.first_asked.is_empty()
     }
 
     pub fn got(&self) -> Option<&Got> {
@@ -487,9 +501,16 @@ impl Starting {
         if self.asked.is_some_and(|(_, t)| now < t.plus(ANSWER)) || now < self.rests {
             return Act::Wait;
         }
-        // Whoever let them in first, then whoever was asked least.
+        // Whoever was asked least, and of those whoever let them in, then one of [`Self::asks_first`].
         let tries = |k: &MemberKey| self.tries.get(k).copied().unwrap_or(0);
-        let of = |k: &MemberKey| (tries(k) + self.turns.get(k).copied().unwrap_or(0), Some(*k) != self.inviter, *k);
+        let of = |k: &MemberKey| {
+            (
+                tries(k) + self.turns.get(k).copied().unwrap_or(0),
+                Some(*k) != self.inviter,
+                !self.first_asked.contains(k),
+                *k,
+            )
+        };
         match linked.iter().copied().filter(|k| tries(k) < TRIES).min_by_key(of) {
             Some(k) => self.ask(k, now),
             None if linked.is_empty() => Act::Wait,

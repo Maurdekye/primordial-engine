@@ -279,6 +279,11 @@ pub fn set_spill_root(data_dir: &Path) {
     let _ = SPILL_ROOT.set(root);
 }
 
+/// The per-user data folder that [`set_spill_root`] was given, for what outlives the game. `None` where none was named.
+pub fn data_folder() -> Option<PathBuf> {
+    SPILL_ROOT.get()?.parent().map(Path::to_path_buf)
+}
+
 /// The file a live session holds open in its spill folder ([`SpillLock`]).
 pub const SPILL_LOCK: &str = "live.lock";
 
@@ -4608,6 +4613,9 @@ mod tests {
             [(false, false, false), (true, false, false), (true, false, true), (true, true, false), (true, true, true)]
         {
             let (mut d, mut b, mut hook, mut node) = awaiting_donor(false);
+            // B's new game only joins, as in play: it welcomes nobody. One that did could do so before D's network hears that B is
+            // gone, and its link would count as a member's, and be closed as removed.
+            b.command(Command::SetMember(false)).unwrap();
             let (me, them) = (d.me, b.me);
             let (_, invite, _, g) = a_running_welcome();
             let invite = Invite { tag: d.tag(), key: me.0, addrs: d.addrs.clone(), pin: None, ..invite };
@@ -4634,12 +4642,8 @@ mod tests {
             while refused.is_none() && up.is_none_or(|t| t.elapsed() < Duration::from_millis(500)) {
                 assert!(Instant::now() < until, "counts {counts}: asked {asked}, up {}", up.is_some());
                 for e in b.handle.events() {
-                    match e {
-                        NetEvent::JoinRequest { peer, .. } => {
-                            b.command(Command::Admit { peer, welcome: hook.welcome.clone() }).unwrap();
-                        }
-                        NetEvent::LinkUp { .. } => up = Some(Instant::now()),
-                        _ => {}
+                    if matches!(e, NetEvent::LinkUp { .. }) {
+                        up = Some(Instant::now());
                     }
                 }
                 for e in d.handle.events() {
@@ -4650,6 +4654,10 @@ mod tests {
                         }
                         e => e,
                     };
+                    // D's game hears of it at its next tick, which is late on a busy PC.
+                    if matches!(e, NetEvent::JoinRequest { .. }) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                     hook.on_event(&e, &mut node, &Empty);
                     if matches!(e, NetEvent::JoinRequest { .. }) && !std::mem::replace(&mut asked, true) {
                         let i = hook.inviter.as_ref().expect("D invites");

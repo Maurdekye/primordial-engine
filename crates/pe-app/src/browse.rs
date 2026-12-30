@@ -307,6 +307,8 @@ pub struct Listing {
     pub domains: Vec<DomainRow>,
     /// The saved versions of domains on this machine, newest first ([`crate::home::versions`]).
     pub saved: Vec<crate::home::versions::Listed>,
+    /// What is kept on this PC for a merge later beside those ([`crate::home::kept`]).
+    pub logs: Vec<crate::home::kept::Listed>,
     /// One that couldn't be deleted, and why.
     pub kept: Option<(crate::home::versions::Version, String)>,
     pub version: u64,
@@ -324,6 +326,8 @@ pub struct Browser {
     listing: Arc<Mutex<Listing>>,
     /// Saved versions to delete, for the poller's thread: a large one takes a while.
     deletes: Arc<Mutex<Vec<crate::home::versions::Version>>>,
+    /// The same of [`Listing::logs`].
+    drops: Arc<Mutex<Vec<PathBuf>>>,
     open: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -360,11 +364,26 @@ impl Browser {
         let (d, m, p) = (dir.clone(), domains.clone(), friends.clone());
         let deletes = Arc::new(Mutex::new(Vec::new()));
         let del = deletes.clone();
+        let drops = Arc::new(Mutex::new(Vec::new()));
+        let dr = drops.clone();
         let thread = std::thread::Builder::new().name("pe-browse".into()).spawn(move || {
-            let versions = Saved { versions: crate::home::versions::Versions::in_data(&d), deletes: del };
+            let versions = crate::home::versions::Versions::in_data(&d);
+            let versions = Saved { versions, deletes: del, data: d.clone(), drops: dr };
             poll(&f, &r, &p, &m, &l, &o, &s, me, &d, &versions)
         })?;
-        Ok(Browser { dir, favourites, recent, friends, domains, listing, deletes, open, stop, thread: Some(thread) })
+        Ok(Browser {
+            dir,
+            favourites,
+            recent,
+            friends,
+            domains,
+            listing,
+            deletes,
+            drops,
+            open,
+            stop,
+            thread: Some(thread),
+        })
     }
 
     /// The page opened or closed: the poller runs only while it is open.
@@ -444,6 +463,11 @@ impl Browser {
     /// Delete a saved version for good, on the poller's thread. The listing says so if it can't be ([`Listing::kept`]).
     pub fn delete_saved(&self, v: crate::home::versions::Version) {
         self.deletes.lock().unwrap_or_else(|e| e.into_inner()).push(v);
+    }
+
+    /// Delete a log that is kept for a merge, on the poller's thread.
+    pub fn delete_log(&self, dir: PathBuf) {
+        self.drops.lock().unwrap_or_else(|e| e.into_inner()).push(dir);
     }
 
     /// Recheck the visit before forgetting it. A new admission can reach
@@ -555,6 +579,8 @@ fn fill(row: &mut Row, card: &StatusCard, at: SocketAddr, rtt: Duration, now_uni
 struct Saved {
     versions: crate::home::versions::Versions,
     deletes: Arc<Mutex<Vec<crate::home::versions::Version>>>,
+    data: PathBuf,
+    drops: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl Saved {
@@ -564,13 +590,16 @@ impl Saved {
         for v in std::mem::take(&mut *self.deletes.lock().unwrap_or_else(|e| e.into_inner())) {
             kept = Some(self.versions.delete(&v).err().map(|e| (v, e.to_string())));
         }
-        let list = self.versions.list();
+        for dir in std::mem::take(&mut *self.drops.lock().unwrap_or_else(|e| e.into_inner())) {
+            crate::home::kept::delete(&self.data, &dir);
+        }
+        let (list, logs) = (self.versions.list(), crate::home::kept::list(&self.data));
         let mut l = listing.lock().unwrap_or_else(|e| e.into_inner());
         let kept = kept.unwrap_or_else(|| l.kept.clone());
         // A folder that can't be read just now says nothing of what is in it.
         let list = list.unwrap_or_else(|_| l.saved.clone());
-        if l.saved != list || l.kept != kept {
-            (l.saved, l.kept) = (list, kept);
+        if l.saved != list || l.kept != kept || l.logs != logs {
+            (l.saved, l.kept, l.logs) = (list, kept, logs);
             l.version += 1;
         }
     }

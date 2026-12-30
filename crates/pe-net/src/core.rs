@@ -1559,8 +1559,8 @@ impl Core {
         let redial = self.redials.values().map(|r| r.until.map_or(r.next, |u| r.next.min(u))).min();
         let ping = (!self.conns.is_empty()).then_some(self.next_ping);
         let t_degraded = self.cfg.t_degraded;
-        let degraded =
-            self.conns.values().filter(|c| c.state == LinkState::Up).map(|c| c.heard_at.plus(t_degraded)).min();
+        let up = self.conns.values().filter(|c| !c.closed && c.state == LinkState::Up);
+        let degraded = up.map(|c| c.heard_at.plus(t_degraded)).min();
         let t_welcome = self.cfg.t_welcome;
         let welcome = self
             .conns
@@ -2291,9 +2291,11 @@ impl Core {
             }
         }
         let Some(c) = self.conns.get_mut(&h) else { return };
-        // Link states (6.5): anything received keeps a link Up; `T_degraded` of silence makes it Degraded.
+        // Link states (6.5): anything received keeps a link Up; `T_degraded` of silence makes it Degraded. One that is closed says
+        // nothing more: while it drains, another may have taken its place (6.2), and its silence would pass for that one's. That one
+        // is up and stays so, so nothing took it back, and the app counted the player as unheard for as long as the link stood.
         let rx = c.q.stats().udp_rx.datagrams;
-        if rx != c.rx_seen {
+        if rx != c.rx_seen && !c.closed {
             c.rx_seen = rx;
             c.heard_at = now;
             if c.state == LinkState::Degraded
@@ -2303,6 +2305,7 @@ impl Core {
                 self.events.push(NetEvent::LinkUp { peer });
             }
         } else if c.state == LinkState::Up
+            && !c.closed
             && now >= c.heard_at.plus(self.cfg.t_degraded)
             && let Some(peer) = c.peer
         {
