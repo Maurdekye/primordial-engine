@@ -8,7 +8,7 @@
 //! ([`Verdict::Freeze`], kept for F3's package work's automatic catch-up). pe-app freezes nobody: it tells the member
 //! and it keeps playing (the user's). If it is still slow, it says so again after another
 //! [`FREEZE_AFTER_S`]. The whole time it is behind by [`SHOW_S`] or more, its status
-//! line says how far.
+//! line says how far. What a return brings in beside the game is left out of all that for its first two minutes ([`BRINGS_IN_S`]).
 
 use pe_seams::HostTime;
 
@@ -164,6 +164,16 @@ impl AwayNote {
 /// The status line while the member is behind.
 pub fn behind_status(behind_s: f64) -> String {
     format!("Behind by {behind_s:.1} s")
+}
+
+/// (Regions) For how long that is said instead of how far behind it is. A return that takes longer may never end, and then the player reads it as
+/// they would of any other late action (@engine-architect).
+pub const BRINGS_IN_S: f64 = 120.0;
+
+/// (Regions) The status line while a return's actions go into the running world beside the game: what the others did since the two sides parted
+/// isn't in it yet. Without seconds, since this player's own game goes on at the present (@engine-architect).
+pub fn brings_in_status() -> String {
+    "Bringing in what the others did".to_string()
 }
 
 /// The status line while a late action's re-run can't catch up (replica.md, P5): its copy runs at most 1.25x real

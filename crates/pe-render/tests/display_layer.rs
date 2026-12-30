@@ -80,6 +80,7 @@ fn view(frame: u64, sim_time: HostTime, objects: Vec<ViewObject>) -> Arc<FrameVi
         hits_from: None,
         unlisted_corrections: None,
         heads: Vec::new(),
+        places: None,
     })
 }
 

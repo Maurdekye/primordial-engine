@@ -88,6 +88,8 @@ pub enum Kind {
     Started,
     /// What happened to each object (agreement.md 3b): one's running hash.
     Happened,
+    /// What an object looked for and nobody had (3.5c): since when.
+    Sought,
     /// The newest arrival of each member (8.2a): its frame.
     Arrived,
     /// Since when a group has stood still (3.5a): the step.
@@ -103,7 +105,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 27] = [
+    pub const ALL: [Kind; 28] = [
         Kind::Field,
         Kind::Governance,
         Kind::Roles,
@@ -125,6 +127,7 @@ impl Kind {
         Kind::Presence,
         Kind::Started,
         Kind::Happened,
+        Kind::Sought,
         Kind::Arrived,
         Kind::Stops,
         Kind::Agreed,
@@ -248,9 +251,10 @@ pub fn five_kinds() -> World {
     Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
     Arc::make_mut(&mut w.cleared).insert(MemberKey([9; 32]), 3);
     crate::components::register_sim_range(&mut w.store);
-    w.insert(lamp, crate::components::SimRange { cells: 2 }).expect("live object");
+    w.insert(lamp, crate::components::SimRange { cells: 2, largest: 0 }).expect("live object");
     w.present = crate::presence::Present::sample(a, b);
     w.happened.insert(lamp, crate::happened::Trace(pe_seams::Short([7; 16])));
+    w.sought.insert(lamp, Arc::new([(gone, Frame(4))].into()));
     let came = crate::arrive::Arrived { at: Frame(3), body: lamp, at_spot: true };
     Arc::make_mut(&mut w.arrivals).insert(b, came);
     w.stops.insert(lamp, crate::still::Since(7));
@@ -258,9 +262,14 @@ pub fn five_kinds() -> World {
     let said = crate::agreed::Said { answer: crate::agreed::Answer::Join, by: a, at: Frame(3), entry };
     let whose = crate::agreed::Whose::Return { who: b, began: Frame(2) };
     Arc::make_mut(&mut w.agreed).insert(whose, crate::agreed::Agreed { join: Some(said), keep: None });
-    Arc::make_mut(&mut w.called).insert(ObjectId::from_u128(77), 3);
-    Arc::make_mut(&mut w.freed).insert(ObjectId::from_u128(78), (4, crate::freed::Whose::Of(b)));
+    w.called.insert(ObjectId::from_u128(77), (3, ()));
+    w.freed.insert(ObjectId::from_u128(78), (4, crate::freed::Whose::Of(b)));
     w
+}
+
+/// Players can have a body in `w`.
+pub fn give_bodies(w: &mut World) {
+    crate::components::register_player(&mut w.store);
 }
 
 /// Makes `w` a domain of which everybody has only what is near them, without a frame's end for it.
@@ -433,11 +442,13 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             Some(LeafKey::Table(table::AGREED))
         }
         Kind::Called => {
-            *Arc::make_mut(&mut w.called).values_mut().next()? += 1;
+            let (x, (step, ())) = w.called.iter().next()?;
+            w.called.insert(x, (step + 1, ()));
             Some(LeafKey::Table(table::CALLED))
         }
         Kind::Freed => {
-            Arc::make_mut(&mut w.freed).values_mut().next()?.0 += 1;
+            let (x, (step, whose)) = w.freed.iter().next()?;
+            w.freed.insert(x, (step + 1, whose));
             Some(LeafKey::Table(table::FREED))
         }
         Kind::Presence => w.present.spoil().then_some(LeafKey::Table(table::PRESENCE)),
@@ -453,6 +464,13 @@ pub fn divergence(w: &mut World, kind: Kind) -> Option<LeafKey> {
             let s = crate::still::Since(s.0 + 1);
             w.stops.insert(id, s);
             Some(rows_leaf(w, table::STOPS, id))
+        }
+        Kind::Sought => {
+            let (&id, r) = w.sought.iter().next()?;
+            let mut r = Arc::clone(r);
+            Arc::make_mut(&mut r).values_mut().next()?.0 += 1;
+            w.sought.insert(id, r);
+            Some(rows_leaf(w, table::SOUGHT, id))
         }
         Kind::Started => w.present.spoil_started().then_some(LeafKey::Table(table::STARTED)),
         Kind::RowVersion => {
@@ -616,6 +634,12 @@ fn shape(kind: u32, size: [f32; 3]) -> crate::edit::Row {
 
 fn folder() -> crate::edit::Row {
     row(crate::components::Folder::default())
+}
+
+/// As if `who` had come in at `at` with this body, which isn't made.
+pub fn came_in(w: &mut World, who: MemberKey, body: ObjectId, at: Frame) {
+    let came = crate::arrive::Arrived { at, body, at_spot: true };
+    Arc::make_mut(&mut w.arrivals).insert(who, came);
 }
 
 /// Makes `w` a domain of cells, `n` on every side of the one a player is in, with each of `stand` where they signed to be.

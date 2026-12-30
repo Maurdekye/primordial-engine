@@ -26,6 +26,8 @@ use pe_world::guests::{Change, Counted, Place};
 use pe_world::here::about;
 use pe_world::script::{AssetId, ScriptTouch};
 
+use super::boxes::Boxes;
+use super::script_runs::ScriptRuns;
 use super::*;
 use crate::world::Effects;
 
@@ -48,6 +50,11 @@ impl Area {
             Area { lo: at.map(|v| v - r), hi: at.map(|v| v + r) }
         });
         balls.reduce(Area::with)
+    }
+
+    /// Whether all of `o` is in it.
+    pub fn has(&self, o: &Area) -> bool {
+        (0..3).all(|i| self.lo[i] <= o.lo[i] && o.hi[i] <= self.hi[i])
     }
 
     /// Whether the two meet; touching counts.
@@ -176,8 +183,8 @@ const PIECE: u64 = 64;
 /// The frames that were written down.
 #[derive(Clone, Debug, Default)]
 pub struct Notes {
-    /// By frame; of an older one no trails, which are in `pieces`.
-    frames: BTreeMap<Frame, FrameNotes>,
+    /// By frame; of an older one no trails, which are in `pieces`. Shared, as a copy of all of them is taken in the tick ([`super::noted::NotesOf`]).
+    frames: BTreeMap<Frame, Arc<FrameNotes>>,
     /// The trails of [`PIECE`] frames each, by the first of these.
     pieces: BTreeMap<Frame, Vec<Trail>>,
     /// Up to which frame the trails are put together.
@@ -191,6 +198,17 @@ pub struct Notes {
     made: BTreeMap<Frame, Vec<Made>>,
     /// Of that, by thing, what came and went here.
     counted: BTreeMap<Frame, Vec<Counted>>,
+    /// What the scripts on each object went by beside its own rows.
+    runs: ScriptRuns,
+}
+
+/// What was put together already has none, and is shared.
+fn without_trails(n: &Arc<FrameNotes>) -> Arc<FrameNotes> {
+    if n.trails.is_empty() {
+        Arc::clone(n)
+    } else {
+        Arc::new(FrameNotes { trails: Vec::new(), ..FrameNotes::clone(n) })
+    }
 }
 
 fn add_new<T: PartialEq>(to: &mut Vec<T>, more: Vec<T>) {
@@ -222,29 +240,75 @@ struct Now {
     woke: Woke,
 }
 
+/// How long after somebody fell silent the states are kept close to each other ([`Close`]).
+const CLOSE_S: u64 = 10;
+
+/// Two who don't hear each other any more never say so of the same frame: one of them had the other's last statement, or heard them for a moment longer. What
+/// both did is worked out from a state that both have, from after both partings. Usually each keeps the last one from before its own, and then one in ten
+/// seconds: whatever both did before that couldn't be worked out at all, and that is where it happens most, as neither has noticed yet (@light-bounce). So in
+/// the first ten seconds there is one each half second, at the same frames on every machine.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Close {
+    every: u64,
+    /// One of each so many frames every machine keeps anyway, long after somebody fell silent.
+    slot: u64,
+    long: u64,
+    from: BTreeSet<Frame>,
+}
+
+impl Close {
+    /// What a re-run keeps of what it passes.
+    pub(crate) fn stays(&self, k: Frame) -> bool {
+        self.keeps(k) || self.from.first().is_some_and(|a| *a <= k) && k.0.is_multiple_of(self.slot)
+    }
+
+    pub(super) fn keeps(&self, k: Frame) -> bool {
+        let soon = self.from.range(..=k).next_back().is_some_and(|a| k.0 - a.0 <= self.long);
+        soon && k.0.is_multiple_of(self.every)
+    }
+}
+
 impl Notes {
     /// What happened in frame `f`, but for the trails ([`Self::trails`]).
     pub fn at(&self, f: Frame) -> Option<&FrameNotes> {
-        self.frames.get(&f)
+        self.frames.get(&f).map(|n| &**n)
     }
 
-    /// The trails that hold in some frame from `from` to `to`, that itself with it. One thing may have several.
+    /// What the scripts on each object went by beside its own rows, and what they did to others.
+    pub fn runs(&self) -> &ScriptRuns {
+        &self.runs
+    }
+
+    /// The trails that hold in some frame from `from` to `to`, that itself with it. One thing may have several. None if `to` lies before `from`.
     pub fn trails(&self, from: Frame, to: Frame) -> impl Iterator<Item = &Trail> + '_ {
-        let piece = Frame(from.0 / PIECE * PIECE);
-        let old = self.pieces.range(piece..=to).flat_map(|(_, t)| t);
-        let new = self.frames.range(from..=to).flat_map(|(_, n)| &n.trails);
-        old.chain(new).filter(move |t| t.from <= to && t.to >= from)
+        // A map panics at a range that ends before it begins.
+        let (piece, end) = (Frame(from.0 / PIECE * PIECE), to.max(from));
+        let old = self.pieces.range(piece..=end).flat_map(|(_, t)| t);
+        let new = self.frames.range(from..=end).flat_map(|(_, n)| &n.trails);
+        old.chain(new).filter(move |t| from <= to && t.from <= to && t.to >= from)
     }
 
-    /// What happened in each frame from `from` to `to`, that itself with it, but for the trails.
+    /// Those of `trails(k, f)` that aren't in `trails(k, f - 1)`. It costs what moved in the frames around `f`, however far back `k` lies.
+    fn trails_from(&self, k: Frame, f: Frame) -> impl Iterator<Item = &Trail> + '_ {
+        let begins = Frame(f.0 / PIECE * PIECE);
+        // Of a piece that begins here nothing was asked for before.
+        let old = self.pieces.get(&begins).into_iter().flatten().filter(move |t| begins == f || t.from == f);
+        let new = self.frames.get(&f).into_iter().flat_map(|n| &n.trails);
+        old.chain(new).filter(move |t| t.from <= f && t.to >= k)
+    }
+
+    /// What happened in each frame from `from` to `to`, that itself with it, but for the trails. Nothing if `to` lies before `from`.
     pub fn frames(&self, from: Frame, to: Frame) -> impl Iterator<Item = (Frame, &FrameNotes)> + '_ {
-        self.frames.range(from..=to).map(|(f, n)| (*f, n))
+        self.frames.range(from..=to.max(from)).map(|(f, n)| (*f, &**n)).filter(move |(f, _)| *f <= to)
     }
 
     /// Puts the trails of all frames before `f` together, those that are never stepped again. A thing's box goes on as long as
     /// that makes it no more than `slack` metres wider than the widest it is made of. It costs what moved in those frames, and in the
     /// others of the same piece.
     pub fn fold(&mut self, f: Frame, slack: f64) {
+        if f <= self.folded {
+            return;
+        }
         // Where the last trail of each thing is in a piece.
         let mut last: Option<(Frame, BTreeMap<ObjectId, usize>)> = None;
         for (&at, n) in self.frames.range_mut(self.folded..f) {
@@ -257,14 +321,17 @@ impl Notes {
                 Some((of, all)) if *of == begins => all,
                 other => &mut other.insert((begins, piece.iter().enumerate().map(|(i, t)| (t.id, i)).collect())).1,
             };
-            for t in std::mem::take(&mut n.trails) {
+            for t in std::mem::take(&mut Arc::make_mut(n).trails) {
                 let goes_on = last.get(&t.id).map(|&i| &mut piece[i]).filter(|p| {
                     let wide = p.area.with(t.area);
                     wide.widest() <= p.area.widest().max(t.area.widest()) + slack
                 });
                 match goes_on {
-                    // From the frame before on it lay where it was last.
-                    Some(p) => (p.to, p.area, p.changed) = (t.to, p.area.with(t.area), p.changed | t.changed),
+                    // From the frame before on it lay where it was last. What was taken in may be of later frames than `t`.
+                    Some(p) => {
+                        (p.from, p.to) = (p.from.min(t.from), p.to.max(t.to));
+                        (p.area, p.changed) = (p.area.with(t.area), p.changed | t.changed);
+                    }
                     None => {
                         last.insert(t.id, piece.len());
                         piece.push(t);
@@ -272,7 +339,7 @@ impl Notes {
                 }
             }
         }
-        self.folded = self.folded.max(f);
+        self.folded = f;
     }
 
     /// The step of `at` changed this in the counts of what guests made. A step made again is noted anew.
@@ -314,6 +381,7 @@ impl Notes {
         self.made = self.made.split_off(&f);
         self.counted = self.counted.split_off(&f);
         self.pieces.retain(|at, _| at.0 + PIECE > f.0);
+        self.runs.forget_below(f);
         self.whole_from = self.whole_from.max(f);
     }
 
@@ -331,6 +399,7 @@ impl Notes {
         let _ = self.counted.split_off(&from);
         self.counted.extend(by.counted.range(from..to).map(|(f, all)| (*f, all.clone())));
         self.counted.extend(after);
+        self.runs.replace(from, to, &by.runs);
         // What was put together already stays: it names more than there was.
         self.folded = self.folded.min(from);
         if by.whole_from <= from && self.whole_from <= to {
@@ -339,16 +408,17 @@ impl Notes {
     }
 
     /// Of the frames from `from` to `to`, that itself with it, what is about `things`, or about something in the cells that `lies` holds
-    /// for: for another machine ([`super::past`]).
+    /// for, and what scripts elsewhere searched there (`meets`): for another machine ([`super::past`]).
     pub(super) fn part(
         &self,
         from: Frame,
         to: Frame,
         things: &BTreeSet<ObjectId>,
         lies: impl Fn(&CellKey) -> bool,
+        meets: impl Fn(&Area) -> bool,
     ) -> Notes {
         let of = |x: &ObjectId| things.contains(x);
-        let mut frames: BTreeMap<Frame, FrameNotes> = BTreeMap::new();
+        let mut frames: Vec<(Frame, FrameNotes)> = Vec::new();
         for (f, n) in self.frames(from, to) {
             let went = |w: &&Went| of(&w.id) || w.was.iter().chain(&w.is).any(&lies);
             let act = |a: &&Act| {
@@ -362,28 +432,40 @@ impl Notes {
                 ..FrameNotes::default()
             };
             if one != FrameNotes::default() {
-                frames.insert(f, one);
+                frames.push((f, one));
             }
         }
         let trails = self.trails(from, to).filter(|t| of(&t.id)).copied().collect();
-        Notes::of(from, to, trails, frames.into_iter().collect())
+        let runs = self.runs.part(from, to, |x, by| {
+            of(&x) || by.asked.iter().chain(&by.did).any(of) || by.around.as_ref().is_some_and(&meets)
+        });
+        Notes::of(from, to, trails, frames, runs)
     }
 
-    /// What [`Self::part`] made, from its `trails` and the rest of its `frames`.
-    pub(super) fn of(from: Frame, to: Frame, trails: Vec<Trail>, frames: Vec<(Frame, FrameNotes)>) -> Notes {
+    /// What [`Self::part`] made, from its `trails`, the rest of its `frames` and its `runs`.
+    pub(super) fn of(
+        from: Frame,
+        to: Frame,
+        trails: Vec<Trail>,
+        frames: Vec<(Frame, FrameNotes)>,
+        runs: ScriptRuns,
+    ) -> Notes {
         let mut pieces: BTreeMap<Frame, Vec<Trail>> = BTreeMap::new();
         for t in trails {
             pieces.entry(Frame(t.from.0 / PIECE * PIECE)).or_default().push(t);
         }
-        let frames = frames.into_iter().collect();
-        Notes { frames, pieces, folded: to.next(), whole_from: from, ..Notes::default() }
+        let frames = frames.into_iter().map(|(f, n)| (f, Arc::new(n))).collect();
+        // `to` may be whatever somebody else wrote.
+        Notes { frames, pieces, folded: Frame(to.0.saturating_add(1)), whole_from: from, runs, ..Notes::default() }
     }
 
     /// What happened before frame `f`.
     pub(super) fn below(&self, f: Frame) -> Notes {
         let Some(last) = f.0.checked_sub(1).map(Frame) else { return Notes::default() };
-        let frames = self.frames.range(..f).map(|(g, n)| (*g, FrameNotes { trails: Vec::new(), ..n.clone() }));
-        Notes::of(self.whole_from, last, self.trails(Frame(0), last).copied().collect(), frames.collect())
+        let frames = self.frames.range(..f).map(|(g, n)| (*g, without_trails(n)));
+        let runs = self.runs.part(Frame(0), last, |_, _| true);
+        let trails = self.trails(Frame(0), last).copied().collect();
+        Notes { frames: frames.collect(), ..Notes::of(self.whole_from, last, trails, Vec::new(), runs) }
     }
 
     /// The time from `since` to `r`, that not with it, was worked out anew, with what another side did in it or without some edits: `small` is
@@ -428,7 +510,8 @@ impl Notes {
     /// yet. How far back it goes for each place is said by the states that come with it ([`super::past`]).
     pub(super) fn take_in(&mut self, more: Notes, first: bool) {
         for (f, n) in more.frames {
-            let own = self.frames.entry(f).or_default();
+            let own = Arc::make_mut(self.frames.entry(f).or_default());
+            let n = Arc::unwrap_or_clone(n);
             for w in n.went {
                 // Whoever has both cells names both.
                 match own.went.iter_mut().find(|o| o.id == w.id) {
@@ -458,7 +541,9 @@ impl Notes {
                 }
             });
         }
-        self.folded = self.folded.max(more.folded);
+        self.runs.take_in(more.runs);
+        // `folded` stays: this side's own frames from there on still have to be put together, or [`Self::forget_below`] would lose
+        // their trails.
         self.whole_from = if first { more.whole_from } else { self.whole_from.min(more.whole_from) };
     }
 
@@ -474,8 +559,9 @@ impl Notes {
 
     /// How many lines it holds: a diagnostic.
     pub fn len(&self) -> usize {
-        let of = |n: &FrameNotes| n.trails.len() + n.went.len() + n.acts.len() + n.written.len();
-        self.frames.values().map(of).sum::<usize>() + self.pieces.values().map(Vec::len).sum::<usize>()
+        let of = |n: &Arc<FrameNotes>| n.trails.len() + n.went.len() + n.acts.len() + n.written.len();
+        let frames = self.frames.values().map(of).sum::<usize>();
+        frames + self.pieces.values().map(Vec::len).sum::<usize>() + self.runs.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -519,7 +605,7 @@ fn what_is(physics: &pe_physics::PhysicsWorld, w: &World, x: ObjectId) -> Hash {
 }
 
 /// Every row of `x`, but for what the physics writes into it.
-fn rows_of(w: &World, x: ObjectId) -> Hash {
+pub(super) fn rows_of(w: &World, x: ObjectId) -> Hash {
     let mut h = Hasher::new("pe-replica what a script left");
     h.write(&x.to_u128().to_le_bytes());
     for (c, row, _) in w.store().object_rows(x).into_iter().filter(|(c, ..)| *c != BODY_STATE) {
@@ -543,14 +629,58 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.diary.as_deref_mut()
     }
 
-    /// Writes down all that happens from `back` on, which is stepped again from there, and keeps the states from there on.
-    pub(super) fn note_from(&mut self, back: Frame) {
+    /// Writes down all that happens from `back` on, which is stepped again from there, and keeps the states from there on. In fact from the last frame
+    /// before that at which every machine keeps one ([`Close`]), which it returns: both players mostly go on acting without a pause, so the first action that the two
+    /// don't share comes right at the parting, and what comes of it is worked out from a state that both have from before (found by @provenance-eng in a trace).
+    pub(super) fn note_from(&mut self, back: Frame) -> Frame {
         if self.apart.is_none() {
             self.forget_before();
+            self.partings.clear();
+            self.parted_at.clear();
         }
+        let from = self.close_every().map_or(back, |every| Frame(back.0 / every * every));
+        // From further back than it can step it stays as it is.
+        let from = if from >= self.tail() && self.import_at.is_none_or(|at| from >= at) { from } else { back };
+        self.partings.insert(from);
+        self.parted_at.push(back);
         self.apart = Some(self.apart.map_or(back, |a| a.min(back)));
         self.telling.parted_at(back, &self.cells.arrivals.ends());
-        self.write_down_from(back);
+        self.write_down_from(from);
+        from
+    }
+
+    /// [`pe_seams::returning::Returns::shares_up_to`]. This machine's states from before `at` went as that joining came in. As long as it went by the first parting all the same, what came of a second one was
+    /// to begin from a state that nobody kept any more, and never could.
+    pub(super) fn shares_up_to(&mut self, at: Frame, partings: usize) {
+        let others = self.parted_at.iter().skip(partings).any(|f| *f <= at);
+        // Nor may anybody be silent since before that. Who is silent is known here and in agreement each by itself, so that one may have known of them a moment later (@chunks-reviewer).
+        let silent = self.cells.arrivals.4.now().is_any_since(at);
+        if others || silent || self.before.is_some() || self.apart.is_none_or(|a| a >= at) {
+            return;
+        }
+        if !self.telling.goes_on_from(at) {
+            return;
+        }
+        self.partings = self.partings.split_off(&at.next());
+        self.partings.insert(at);
+        self.apart = Some(at);
+    }
+
+    /// How many frames lie between two that are kept close to each other: at such as this machine keeps with all its rows anyway, and the same ones on every
+    /// machine. `None` where the policy names none.
+    fn close_every(&self) -> Option<u64> {
+        let (spacing, cut, hz) = (self.config.policy.spacing.max(1), self.config.cut_every.max(1), self.rate.hz());
+        let least = (1..=cut).map(|n| n * spacing).find(|f| f.is_multiple_of(cut))?;
+        Some((u64::from(hz) / 2 / least).max(1) * least)
+    }
+
+    /// Which states are kept close to each other, in the first seconds after somebody fell silent.
+    pub(super) fn close_states(&self) -> Close {
+        if self.partings.is_empty() {
+            return Close::default();
+        }
+        let (Some(every), slot) = (self.close_every(), self.config.kept.every.max(1)) else { return Close::default() };
+        Close { every, slot, long: CLOSE_S * u64::from(self.rate.hz()), from: self.partings.clone() }
     }
 
     /// The notes begin there, or go on from further back: whoever says so has that stepped again.
@@ -562,14 +692,33 @@ impl<W: WorldModel> ReplicaImpl<W> {
         notes.whole_from = notes.whole_from.min(back);
     }
 
+    /// [`Self::noted_since`], but from the state on that is kept for it: of a parting the last one that every machine keeps from before it.
+    pub(super) fn states_since(&self) -> Option<Frame> {
+        let since = self.noted_since()?;
+        Some(self.partings.first().map_or(since, |f| since.min(*f)))
+    }
+
     /// The first frame that somebody who fell silent and this side don't share, until [`Self::together`].
     pub fn apart(&self) -> Option<Frame> {
         self.apart
     }
 
+    /// From which frame on this machine knows all that was done on its side, but for what is noted: that begins where it came to have somebody else's
+    /// world, or where what it had noted of a time apart went. What was done before that it can't tell anybody who was away then.
+    pub(super) fn knows_from(&self) -> Frame {
+        // While somebody else is still away, the notes of both sides are kept over a joining.
+        let world = if self.before.is_some() { self.began_at } else { self.import_at };
+        world.max(self.together_at).unwrap_or_default()
+    }
+
     /// All that happened apart is worked out and in: nothing of it is needed any more.
     pub fn together(&mut self) {
-        self.apart = None;
+        self.partings.clear();
+        self.parted_at.clear();
+        self.missed_by.clear();
+        if self.apart.take().is_some() {
+            self.together_at = Some(self.frame);
+        }
         if self.was_apart.is_none() {
             self.telling.parted = None;
         }
@@ -578,14 +727,15 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 self.before = None;
                 self.take_notes(false);
             }
-            Some(since) => self.forget_notes_before(since),
+            Some(_) => self.forget_notes_before(),
         }
     }
 
-    /// It is written down from `since` on: what is from before the state that is kept for that ([`Self::trim_derived`]) goes, or the notes would
-    /// grow for as long as there is always something new to write down for (@chunks-reviewer). Up to that state and not to `since` itself:
+    /// It is written down from [`Self::states_since`] on: what is from before the state that is kept for that ([`Self::trim_derived`]) goes, or the notes would
+    /// grow for as long as there is always something new to write down for (@chunks-reviewer). Up to that state and not to the frame itself:
     /// a small world begins there, and needs notes from there on.
-    fn forget_notes_before(&mut self, since: Frame) {
+    fn forget_notes_before(&mut self) {
+        let Some(since) = self.states_since() else { return };
         let own = self.derived.range(..=since).next_back().map(|(k, _)| *k);
         let before = self.before.as_ref().and_then(|b| b.states.range(..=since).next_back()).map(|(k, _)| *k);
         if let (Some(hold), Some(notes)) = (own.max(before), self.diary.as_deref_mut()) {
@@ -638,18 +788,29 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Some(now) if was.is_none_or(|w| now < w) => {
                 self.write_down_from(now);
                 if now < self.frame {
-                    self.go_back_to(now);
+                    self.go_back_to(now, "it is to be written down from there on");
                 }
             }
-            Some(now) => self.forget_notes_before(now),
+            Some(_) => self.forget_notes_before(),
         }
     }
 
     /// The notes, if they are of the history that this machine goes on with. Not while something is to be stepped again: then
     /// that is still wrong.
+    ///
+    /// Up to the frame from which it is stepped again nothing changes, though: what is asked for only up to there goes by [`Self::changes_from`].
     pub(super) fn sure_notes(&self) -> Option<&Notes> {
         let known = self.late_low().is_none() && !self.steps_again();
         self.notes().filter(|_| known)
+    }
+
+    /// The first frame of this machine's history that may still become another: from there on something is stepped again beside the running world, or will be by the next advance. `None`: nothing is.
+    /// It names also one that no job has taken up yet, but not what only a mark says that is looked at in the next advance (as [`Self::steps_again_from`] doesn't either).
+    pub(super) fn changes_from(&self) -> Option<Frame> {
+        let job = self.rerun.is_some().then_some(self.rerun_base);
+        let all = [self.late_low(), self.steps_again_from().filter(|f| *f < self.frame), job];
+        let kept = [self.rerun_pending, self.rerun_followup, self.deferred];
+        all.into_iter().chain(kept).flatten().min()
     }
 
     /// The start of a step, once what arrives is in.
@@ -839,15 +1000,116 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Mostly it is as in the frame before.
         let last = notes.frames.range(..f).next_back().map(|(_, n)| &n.awake).filter(|a| ***a == awake);
         out.awake = last.cloned().unwrap_or_else(|| Arc::new(awake));
+        // A script that goes by its own rows alone has no line.
+        notes.runs.set(f, script_runs::ran_by(&self.ran.runs, [before, after], origin));
         out.presences = after.presences();
         out.were = Some(before.presences()).filter(|were| *were != out.presences);
-        notes.frames.insert(f, out);
+        notes.frames.insert(f, Arc::new(out));
+    }
+}
+
+/// What moved in a history from a kept state on, up to a frame, that itself with it. A small world looks at it after each step: gathered anew each time that cost more the further back the
+/// state lies, and after some minutes apart that's far ([`Self::go_on`]).
+#[derive(Clone)]
+pub(super) struct Since {
+    pub(super) from: Frame,
+    /// `None` as long as nothing is gathered.
+    pub(super) to: Option<Frame>,
+    pub(super) trails: Vec<Trail>,
+    /// Where they lie, each by its number.
+    pub(super) looked: Boxes,
+    /// The cells each thing went between in that time.
+    pub(super) went: BTreeMap<ObjectId, BTreeSet<CellKey>>,
+}
+
+impl Since {
+    pub(super) fn new(from: Frame) -> Since {
+        Since { from, to: None, trails: Vec::new(), looked: Boxes::default(), went: BTreeMap::new() }
+    }
+
+    /// Takes in what `notes` name up to `f`, which doesn't lie before what is in already: always the same notes. Gives how many trails and moves were taken in.
+    pub(super) fn go_on(&mut self, notes: &Notes, f: Frame) -> usize {
+        let mut many = 0;
+        let mut add = |t: &Trail| {
+            many += 1;
+            self.looked.push(t.area);
+            self.trails.push(*t);
+        };
+        let next = match self.to {
+            None => {
+                notes.trails(self.from, f).for_each(&mut add);
+                self.from
+            }
+            Some(to) => {
+                (to.0 + 1..=f.0).for_each(|f| notes.trails_from(self.from, Frame(f)).for_each(&mut add));
+                to.next()
+            }
+        };
+        for w in notes.frames(next, f).flat_map(|(_, n)| &n.went) {
+            many += 1;
+            self.went.entry(w.id).or_default().extend([w.was, w.is].into_iter().flatten());
+        }
+        self.to = Some(f);
+        many
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (Case 4, @provenance-eng, @engine-architect) What moved since a state is the same whether it was gathered up to a frame at once or went on frame by frame, with notes that are put together only up to some
+    /// frame, and from a state in the middle of a piece. All in all each trail and each move is taken in once. Red with everything gathered anew for each frame, as it was: a step cost
+    /// more the longer ago the last kept state was.
+    #[test]
+    fn what_moved_since_a_state_goes_on_from_frame_to_frame() {
+        const LAST: u64 = 5 * PIECE;
+        let mut notes = Notes::default();
+        let mut n: u64 = 11;
+        let mut next = |below: u64| {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (n >> 33) % below
+        };
+        let cell = |x: u64| CellKey { level: -5, c: [i128::from(x), 0, 0] };
+        for f in 0..=LAST {
+            let mut trails = Vec::new();
+            for id in 1..=5 {
+                let x = next(400) as f64 / 10.0;
+                let area = Area { lo: [x, 0.0, 0.0], hi: [x + 1.0, 1.0, 1.0] };
+                let t = Trail { id: ObjectId::from_u128(id), from: Frame(f), to: Frame(f), area, changed: false };
+                trails.extend((next(4) > 0).then_some(t));
+            }
+            let id = ObjectId::from_u128(1 + u128::from(next(5)));
+            let went = Went { id, was: Some(cell(next(6))), is: Some(cell(next(6))), what: Hash([0; 32]) };
+            let went = if next(3) == 0 { vec![went] } else { Vec::new() };
+            notes.frames.insert(Frame(f), Arc::new(FrameNotes { trails, went, ..FrameNotes::default() }));
+        }
+        notes.fold(Frame(3 * PIECE + 20), 5.0);
+        let sorted = |s: &Since| {
+            let mut all: Vec<String> = s.trails.iter().map(|t| format!("{t:?}")).collect();
+            all.sort_unstable();
+            all
+        };
+        for k in [0, 10, PIECE, 2 * PIECE + 33, 3 * PIECE + 40] {
+            let mut on = Since::new(Frame(k));
+            let mut many = 0;
+            for f in k..=LAST {
+                many += on.go_on(&notes, Frame(f));
+                let mut once = Since::new(Frame(k));
+                let all = once.go_on(&notes, Frame(f));
+                assert_eq!((sorted(&on), &on.went), (sorted(&once), &once.went), "from {k} to {f}");
+                assert_eq!(many, all, "from {k} to {f}: each once");
+                let area = Area { lo: [f as f64 % 40.0, 0.0, 0.0], hi: [f as f64 % 40.0 + 2.0, 1.0, 1.0] };
+                let ids =
+                    |s: &Since| s.looked.meeting(&area).into_iter().map(|i| s.trails[i].id).collect::<BTreeSet<_>>();
+                assert_eq!(ids(&on), ids(&once), "from {k} to {f}");
+            }
+            // And several frames at once.
+            let mut some = Since::new(Frame(k));
+            (k..=LAST).step_by(7).chain([LAST]).for_each(|f| _ = some.go_on(&notes, Frame(f)));
+            assert_eq!((sorted(&some), some.went), (sorted(&on), on.went), "from {k}, seven at a time");
+        }
+    }
 
     /// Put together a few frames at a time, each trail goes on from the last one of the same thing in its piece, as if that were looked for from
     /// the end. Red with the first one of the thing taken instead.
@@ -880,7 +1142,7 @@ mod tests {
                     None => piece.push(*t),
                 }
             }
-            notes.frames.insert(Frame(f), FrameNotes { trails, ..FrameNotes::default() });
+            notes.frames.insert(Frame(f), Arc::new(FrameNotes { trails, ..FrameNotes::default() }));
             if next(3) == 0 {
                 notes.fold(Frame(f), SLACK);
             }
@@ -889,5 +1151,72 @@ mod tests {
         assert_eq!(notes.pieces, right);
         let all: usize = right.values().map(Vec::len).sum();
         assert!(all > 30 && all < 600, "{all}: some go on and some don't");
+    }
+
+    /// Two sides are together again as of a frame that is later than the last one put together: this side's own frames up to there are
+    /// put together all the same, each with what the small world noted in the same piece. Three failing versions: with `folded` taken over
+    /// from the small world it panics; with only a guard against that, what moved at 80 is lost; with a box that goes on until the
+    /// frame it was given last, what the small world noted up to 120 is lost.
+    #[test]
+    fn what_moved_before_two_sides_were_together_again_stays_noted() {
+        const SLACK: f64 = 0.5;
+        let area = Area { lo: [0.0; 3], hi: [1.0; 3] };
+        let trail = |id: u128, from, to| Trail {
+            id: ObjectId::from_u128(id),
+            from: Frame(from),
+            to: Frame(to),
+            area,
+            changed: false,
+        };
+        let mut notes = Notes::default();
+        for f in 0..=200 {
+            let trails = if f == 80 { vec![trail(1, f, f), trail(2, f, f)] } else { Vec::new() };
+            notes.frames.insert(Frame(f), Arc::new(FrameNotes { trails, ..FrameNotes::default() }));
+        }
+        notes.fold(Frame(50), SLACK);
+        let small = Notes::of(
+            Frame(20),
+            Frame(149),
+            vec![trail(1, 100, 120), trail(3, 70, 75)],
+            Vec::new(),
+            Default::default(),
+        );
+        notes.join_below((Frame(20), Frame(150)), &small, &BTreeMap::new(), |_, _| true);
+        notes.fold(Frame(100), SLACK);
+        notes.fold(Frame(200), SLACK);
+        notes.forget_below(Frame(121));
+        let at = |f| -> Vec<u128> {
+            let mut all: Vec<u128> = notes.trails(Frame(f), Frame(f)).map(|t| t.id.to_u128()).collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!((at(72), at(80), at(120)), (vec![3], vec![1, 2], vec![1]));
+    }
+
+    /// Asked about a time that ends before it begins, the notes have nothing: also not a trail that holds in both frames. And they can be read
+    /// up to the last frame there is. Red without the look at which comes first: the map panics, and the game ends.
+    #[test]
+    fn a_time_that_ends_before_it_begins_holds_nothing() {
+        let trail = |f: u64| Trail {
+            id: ObjectId::from_u128(1),
+            from: Frame(f),
+            to: Frame(f + 60),
+            area: Area { lo: [0.0; 3], hi: [1.0; 3] },
+            changed: false,
+        };
+        let one = |f: u64| (Frame(f), FrameNotes { trails: vec![trail(f)], ..FrameNotes::default() });
+        for last in [2 * PIECE, u64::MAX] {
+            let frames = [10, PIECE + 10].map(one).to_vec();
+            let notes =
+                Notes::of(Frame(0), Frame(last), vec![trail(20), trail(PIECE + 20)], frames, Default::default());
+            assert_eq!(
+                (notes.frames(Frame(0), Frame(last)).count(), notes.trails(Frame(0), Frame(last)).count()),
+                (2, 4)
+            );
+            for (from, to) in [(40, 39), (PIECE + 40, 40), (PIECE + 40, PIECE + 39), (u64::MAX, 40)] {
+                let (from, to) = (Frame(from), Frame(to));
+                assert_eq!((notes.frames(from, to).count(), notes.trails(from, to).count()), (0, 0), "{from:?} {to:?}");
+            }
+        }
     }
 }

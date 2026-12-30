@@ -11,7 +11,7 @@ use pe_seams::{Class, Outcome, Reason};
 use pe_sim::{Component, ComponentId, Transform};
 use pe_world::back::{Back, Place};
 use pe_world::called::Calls;
-use pe_world::components::Name;
+use pe_world::components::{Folder, Name, Protection, RigidBody, body_kind};
 use pe_world::content::Content;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::preset::home::{home_on, scenery_ids};
@@ -202,6 +202,39 @@ fn a_place_goes_back_to_how_a_version_has_it() {
     assert_eq!(r.x(made_before), None);
 }
 
+/// A folder comes back with what was in it, whether it was moved or deleted since or something was taken out of it, and what is in it is
+/// kept with the place before it is put back. Red with what lies in a folder left out: a moved one would come back empty, and its things lie loose.
+#[test]
+fn a_folder_comes_back_with_what_is_in_it() {
+    let (c, ids) = start();
+    let into = |r: &mut Run, frame, id, parent| {
+        r.ops(1, frame, vec![Op::Reparent { id: on(id), parent, index: None, keep_world: true }]).unwrap();
+    };
+    let since: [&dyn Fn(&mut Run); 3] = [
+        &|r| r.goes_to(1, NOW - 900, ids[0], 4.5),
+        &|r| drop(r.ops(1, NOW - 900, vec![Op::Delete { id: on(ids[0]) }]).unwrap()),
+        &|r| into(r, NOW - 900, ids[1], Target::Root),
+    ];
+    for (k, change) in since.into_iter().enumerate() {
+        let mut r = Run::new(open(&c));
+        r.ops(1, PARTED - 200, vec![Op::SetRow { id: on(ids[0]), row: row(Folder::default()) }]).unwrap();
+        into(&mut r, PARTED - 100, ids[1], on(ids[0]));
+        assert!(r.w.inert(ids[1]));
+        // A folder is as large as what lies in it, and so it lies in another cell than the box alone.
+        let place = cells(&r.w, &ids);
+        let was = r.w.clone();
+        let of = Place { cells: &place, parted: PARTED, removed: &[], piles: &[] };
+        let kept = r.w.snapshot(Frame(PARTED)).as_it_is(&of).unwrap();
+        assert_eq!(kept.store().parent(ids[1]), Some(ids[0]), "it is kept too");
+        change(&mut r);
+        r.w.set_frame(Frame(NOW));
+        r.puts_back(&was, &of, NOW);
+        assert_eq!([r.x(ids[0]), r.x(ids[1])], [Some(0.0), Some(1.0)], "case {k}");
+        assert_eq!(r.w.store().parent(ids[1]), Some(ids[0]), "case {k}: it is in the folder");
+        assert!(r.w.is_folder(ids[0]) && Back::of(&r.w, &was, &of).is_empty(), "case {k}");
+    }
+}
+
 /// Only an admin brings things and calls them back. What the edit brought stays at the call behind it, and anything else that is
 /// called goes: so nothing is there twice, whichever of its places a machine has. Red with the brought ones taken as well.
 #[test]
@@ -275,6 +308,119 @@ fn many_things_come_back_in_portions() {
     assert_eq!(r.puts_back(&was, &of, NOW + 10), back.portions.len() - 2);
     assert!(Back::of(&r.w, &was, &of).is_empty());
     assert_eq!([r.x(in_the_way), r.x(beside)], [None; 2]);
+}
+
+/// What somebody protected comes back protected, with what is below it, though the admin made none of it; but nobody can be made its owner who
+/// didn't make it. What lay in a group that somebody protects by now comes back beside it, where it stood. Red with an admin's own
+/// rule for a protection asked, and with the group taken as any other.
+#[test]
+fn what_was_protected_comes_back_protected() {
+    let (c, ids) = start();
+    let mut w = Run::new(open(&c));
+    let maker = w.keys.key(1);
+    // As the version has it: one with a thing below it, protected; and one in a group whose own place is elsewhere.
+    let (house, wall) = (w.makes(10, 2.2), w.makes(10, 2.6));
+    let (group, lamp) = (w.makes(10, FAR), w.makes(10, 4.6));
+    // What moves freely is a thing of its own, and lies in a cell of its own, whatever it hangs in.
+    let free = RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() };
+    w.ops(1, 15, vec![Op::SetRow { id: on(lamp), row: row(free) }]).unwrap();
+    for (x, under) in [(wall, house), (lamp, group)] {
+        w.ops(1, 20, vec![Op::Reparent { id: on(x), parent: on(under), index: None, keep_world: true }]).unwrap();
+    }
+    let protected = |id| Op::SetRow { id: on(id), row: row(Protection { owner: maker }) };
+    w.ops(1, 30, vec![protected(house)]).unwrap();
+    let was = w.w.clone();
+    let place: Vec<CellKey> = {
+        let places = was.places();
+        let all = ids[..6].iter().chain([&house, &wall, &lamp]).map(|x| places.cell(*x).expect("a place"));
+        all.collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    w.ops(1, NOW - 200, vec![Op::Delete { id: on(house) }]).unwrap();
+    w.ops(1, NOW - 200, vec![Op::Delete { id: on(lamp) }]).unwrap();
+    w.ops(1, NOW - 100, vec![protected(group)]).unwrap();
+    w.w.set_frame(Frame(NOW));
+
+    let of = Place { cells: &place, parted: PARTED, removed: &[], piles: &[] };
+    w.puts_back(&was, &of, NOW);
+    assert_eq!((w.x(house), w.x(wall)), (was_x(&was, house), was_x(&was, wall)));
+    assert_eq!(w.w.store().get::<Protection>(house).map(|p| p.owner), Some(maker));
+    assert_eq!((w.w.store().parent(wall), w.x(lamp)), (Some(house), was_x(&was, lamp)));
+    assert_eq!(w.w.store().parent(lamp), None, "nobody but its owner puts anything into the group");
+    let other = Op::Bring {
+        id: house,
+        parent: Target::Root,
+        index: None,
+        creator: maker,
+        made: 3,
+        rows: vec![row(at(1.0)), row(Protection { owner: w.keys.key(0) })],
+    };
+    assert_eq!(w.ops(0, NOW + 9, vec![other]), Err(Reason::Protected { owner: maker }));
+}
+
+fn was_x(w: &World, id: ObjectId) -> Option<f64> {
+    Some((w.store().world_transform(id).expect("it has a place").pos - Pos::ORIGIN).0[0].round())
+}
+
+/// Since the parting somebody built a house and protects it, and an older lamp of a third player hangs in it. Nobody but the owner takes the
+/// lamp out, so both stay, and that is counted; all else in the place comes back and goes. A protected house with nothing older in it
+/// goes. A thing of the version that hangs in one is brought back first, and then the house goes. Red with the lamp taken out: the edit
+/// is refused, and with it every other one of the same portion.
+#[test]
+fn a_protected_house_with_an_older_lamp_in_it_stays() {
+    let (c, ids) = start();
+    let was = open(&c);
+    let mut w = Run::new(open(&c));
+    let maker = w.keys.key(1);
+    w.w.set_member(w.keys.key(2), perm::EDITOR);
+    let lamp = w.makes(10, 2.4);
+    let new: Vec<ObjectId> = (0..20).map(|k| w.makes(NOW - 400, 0.1 + f64::from(k) * 0.2)).collect();
+    let (house, second, third) = (w.makes(NOW - 400, 2.0), w.makes(NOW - 400, 3.0), w.makes(NOW - 400, 4.0));
+    for (x, under) in [(lamp, house), (ids[2], third)] {
+        w.ops(0, NOW - 300, vec![Op::Reparent { id: on(x), parent: on(under), index: None, keep_world: true }])
+            .unwrap();
+    }
+    for x in [house, second, third] {
+        w.ops(1, NOW - 200, vec![Op::SetRow { id: on(x), row: row(Protection { owner: maker }) }]).unwrap();
+    }
+    w.ops(1, NOW - 100, ids[3..6].iter().map(|x| Op::Delete { id: on(*x) }).collect()).unwrap();
+    w.w.set_frame(Frame(NOW));
+    let place: Vec<CellKey> = {
+        let places = w.w.places();
+        let of = |x: &ObjectId| was.places().cell(*x).or_else(|| places.cell(*x)).expect("a place");
+        ids[..6].iter().chain(&new).chain([&lamp, &house, &second, &third]).map(of).collect::<BTreeSet<_>>()
+    }
+    .into_iter()
+    .collect();
+    let of = Place { cells: &place, parted: PARTED, removed: &[], piles: &[] };
+    let first = Back::of(&w.w, &was, &of);
+    assert_eq!((first.back, first.stuck, first.gone), (4, 1, new.len() + 2));
+    let apart = Back::of_rest(&w.w, &was, &of, &BTreeSet::new(), true);
+    assert!(apart.portions.len() > first.portions.len() || apart.goes.len() > first.goes.len(), "one by one");
+    w.puts_back(&was, &of, NOW);
+    let s = w.w.store();
+    assert!(s.exists(house) && s.parent(lamp) == Some(house) && s.get::<Protection>(house).is_some());
+    assert!(!new.iter().chain([&second, &third]).any(|x| s.exists(*x)));
+    assert!(ids[..6].iter().all(|x| w.x(*x) == was_x(&was, *x)));
+}
+
+/// What came back once and has moved since isn't brought again, and all that comes after it still is. Red with everything compared anew.
+#[test]
+fn what_was_brought_is_left_as_it_is() {
+    let (c, ids) = start();
+    let was = open(&c);
+    let mut r = Run::new(open(&c));
+    let place = cells(&was, &ids);
+    r.ops(1, NOW - 100, ids[..3].iter().map(|x| Op::Delete { id: on(*x) }).collect()).unwrap();
+    r.w.set_frame(Frame(NOW));
+    let of = Place { cells: &place, parted: PARTED, removed: &[], piles: &[] };
+    let first = Back::of(&r.w, &was, &of);
+    assert_eq!(first.back, 3);
+    let deleted = r.w.snapshot(Frame(NOW)).deleted_of(&was, &of);
+    assert_eq!(deleted, BTreeSet::from([ids[0], ids[1], ids[2]]).into_iter().collect::<Vec<_>>());
+    let brought = BTreeSet::from([ids[0]]);
+    let rest = Back::of_rest(&r.w, &was, &of, &brought, false);
+    assert_eq!(rest.back, 2);
+    assert!(rest.portions.iter().all(|p| !p.ids.contains(&ids[0])));
 }
 
 /// Whoever has only a far place loses there what was called back from it, at once, or as its time goes on if it stood still. What came

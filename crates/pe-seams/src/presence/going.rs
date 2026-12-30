@@ -41,17 +41,20 @@ impl Going {
         }
     }
 
+    /// The cells they are in, who were in `had` before: a centre stays while they are only a little past its border.
+    pub fn centres(&self, had: Option<&Centres>) -> Option<Centres> {
+        let floor = self.floor(had.map(Centres::floor));
+        Centres::new(floor, |level| {
+            let is = self.at.cell(level)?;
+            Some(had.and_then(|c| c.at(level)).filter(|c| stays(self.at, &is, c)).unwrap_or(is))
+        })
+    }
+
     /// Where they are to sign that they are at `frame`, if it is time to: something changed since `last`, and either a quarter
     /// of a second has gone by, or they are more than a cell away from where they said. So their own cell is always in the
     /// range they signed, however fast they are.
     pub fn signs(&self, last: Option<(&Centres, Frame)>, frame: Frame, hz: u32) -> Option<Centres> {
-        let had = last.map(|(c, _)| c);
-        let floor = self.floor(had.map(Centres::floor));
-        let of = |level: i32| {
-            let is = self.at.cell(level)?;
-            Some(had.and_then(|c| c.at(level)).filter(|c| stays(self.at, &is, c)).unwrap_or(is))
-        };
-        let centres = Centres::new(floor, of)?;
+        let centres = self.centres(last.map(|(c, _)| c))?;
         let Some((had, when)) = last else { return Some(centres) };
         let far = || {
             (had.floor()..=MAX_LEVEL).any(|level| match (self.at.cell(level), had.at(level)) {

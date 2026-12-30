@@ -197,6 +197,31 @@ fn threads(pid: u32) -> usize {
     }
 }
 
+/// The process's OS threads by their ids, each with its name where that can be read from outside; `None` where the ids can't.
+fn threads_by_id(pid: u32) -> Option<std::collections::BTreeMap<u64, String>> {
+    #[cfg(windows)]
+    {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &format!("(Get-Process -Id {pid}).Threads.Id")])
+            .output()
+            .expect("powershell");
+        let ids = String::from_utf8_lossy(&out.stdout);
+        Some(ids.lines().filter_map(|l| Some((l.trim().parse().ok()?, String::new()))).collect())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let all = std::fs::read_dir(format!("/proc/{pid}/task")).expect("/proc").flatten();
+        let name = |t: &std::fs::DirEntry| std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        let of = |t: std::fs::DirEntry| Some((t.file_name().to_str()?.parse().ok()?, name(&t).trim().to_string()));
+        Some(all.filter_map(of).collect())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// The process's child processes, read from outside it.
 fn children(pid: u32) -> Vec<String> {
     #[cfg(windows)]
@@ -256,11 +281,11 @@ fn a_process_older_than_the_one_it_names_as_parent_is_not_its_child() {
     assert_eq!(born_after(1_000, ""), Vec::<String>::new());
 }
 
-/// The steady thread count: the lowest of a few readings a moment apart, since short-lived threads (a clock sample, a
-/// rayon pool warming) come and go.
+/// The steady thread count: the lowest of some readings a moment apart, since short-lived threads (a clock sample, a
+/// rayon pool warming, a state's root being taken, which goes on most of the time in a debug build) come and go.
 fn steady_threads(pid: u32) -> usize {
     std::thread::sleep(Duration::from_secs(2));
-    (0..3)
+    (0..10)
         .map(|_| {
             std::thread::sleep(Duration::from_millis(300));
             threads(pid)
@@ -274,7 +299,9 @@ fn steady_threads(pid: u32) -> usize {
 fn threads_in_session(b: &Run, n: u32) -> usize {
     let set = || {
         let console = b.console();
-        console.rsplit_once(&format!("session {n}: open")).is_some_and(|(_, since)| since.contains("address: Network:"))
+        console
+            .rsplit_once(&format!("session {n}: open"))
+            .is_some_and(|(_, since)| since.contains("address: LAN and VPN only:"))
     };
     let end = Instant::now() + Duration::from_secs(30);
     while !set() && Instant::now() < end {
@@ -299,6 +326,7 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     let mut b = Run::open("b", free_port());
     let pid = b.child.id();
     let first = threads_in_session(&b, 1);
+    let at_first = threads_by_id(pid);
     for n in 2..=21 {
         b.type_line("new");
         b.wait_for(&format!("session {n}: open"), Duration::from_secs(60));
@@ -306,6 +334,7 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     b.type_line(&format!("join 127.0.0.1:{a_port}"));
     b.wait_for("session 22: joining", Duration::from_secs(60));
     std::thread::sleep(Duration::from_millis(500));
+    let before = threads_by_id(pid);
     b.type_line("cancel");
     // A admits an address joiner at once, so the cancel can land on any side of the join: before B said it is ready
     // (taken: session 23 opens), after it (refused: LET_IN), or once the join is over, which on a fast loopback can
@@ -328,8 +357,19 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
         b.type_line("new");
         b.wait_for("session 23: open", Duration::from_secs(60));
     }
-    // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too.
+    // Now, with session 23's own such thread at most: the ended sessions' ended with them. Then without it too. A new session has
+    // others for a moment as well, so where there are more, none may be from before it opened.
     let soon = steady_threads(pid);
+    let old = before.zip(at_first).zip(threads_by_id(pid)).map(|((before, first), now)| {
+        let name = |id: &u64| {
+            format!("{id} {}{}", now[id], if before.contains_key(id) { ", from an ended session" } else { "" })
+        };
+        eprintln!(
+            "not there in session 1: {:?}",
+            now.keys().filter(|id| !first.contains_key(id)).map(name).collect::<Vec<_>>()
+        );
+        now.keys().filter(|id| before.contains_key(id) && !first.contains_key(id)).map(name).collect::<Vec<_>>()
+    });
     let last = threads_in_session(&b, 23);
     let left = children(pid);
     let console = b.console();
@@ -337,7 +377,10 @@ fn twenty_new_sessions_and_a_cancelled_join_leave_no_thread_or_process_behind() 
     if console.contains("isn't responding") {
         eprintln!("B said A wasn't responding; A's console:\n{}", a.console());
     }
-    assert!(soon <= first + 1, "ended sessions' threads: {first} after session 1, {soon} as 23 opened\n{console}");
+    assert!(
+        soon <= first + 1 || old.as_ref().is_some_and(Vec::is_empty),
+        "ended sessions' threads: {first} after session 1, {soon} as 23 opened, of them {old:?}\n{console}"
+    );
     assert!(last <= first, "threads left behind: {first} after session 1, {last} after 23\n{console}");
     assert!(left.is_empty(), "child processes left: {left:?}");
     assert!(!console.contains("was busy"), "a swap used D8's fallback port\n{console}");

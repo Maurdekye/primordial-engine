@@ -218,6 +218,16 @@ impl Giver {
         Giver { key: s.node(object).creator, guest: counted(s, object).is_some(), at }
     }
 
+    /// The giver of what a script does for an object that isn't here: guest `who`'s, or nobody's whom that would limit.
+    pub fn elsewhere(who: Option<MemberKey>) -> Giver {
+        Giver { key: who.unwrap_or(MemberKey([0; 32])), guest: who.is_some(), at: Some(Place::NotHere) }
+    }
+
+    /// The object's maker, if a guest.
+    pub fn guest(&self) -> Option<MemberKey> {
+        self.guest.then_some(self.key)
+    }
+
     pub(crate) fn is_guest(&self) -> bool {
         self.guest
     }

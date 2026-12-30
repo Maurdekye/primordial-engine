@@ -23,7 +23,8 @@
 //!   in arrival order. Each runner takes what is new at its next frame start, so the merge's off-loop copies O and W
 //!   each get every module the build service loads, with their own per-frame state. A copy about to step into a frame
 //!   whose version it lacks waits for it ([`ScriptRunner::wait_loaded`]): until the module arrives, the build service
-//!   reports that it failed ([`ModuleInbox::fail`]), or the merge is cancelled.
+//!   reports that it failed ([`ModuleInbox::fail`]), or the merge is cancelled. It asks for it first
+//!   ([`ModuleInbox::asked`]): the build service can't know of it from the running world, which may not have the script.
 //! - **The thread** that steps a replica with this runner needs [`LogicRunner::thread_stack`] of native stack:
 //!   wasmtime checks its own stack limit against the stack it entered on (pe-logic `Settings::thread_stack`).
 
@@ -40,7 +41,8 @@ use pe_logic::runtime::{self, LoadError, Script, Settings};
 use pe_sdk::layout::Stage as SdkStage;
 use pe_seams::Stage;
 use pe_sim::{ComponentDesc, ComponentId, Registry, SimStore};
-use pe_world::script::{AssetId, ENGINE_COMPONENTS, ScriptTouch, script_component_id, tag_desc};
+use pe_world::BlobStore;
+use pe_world::script::{AssetId, ENGINE_COMPONENTS, ModuleRow, ScriptTouch, script_component_id, tag_desc};
 
 use super::{Modules, ScriptEvent, ScriptRow, ScriptRunner, StageOutcome, StageWorld, Waited};
 
@@ -95,6 +97,16 @@ struct Shelf {
     failed: BTreeMap<Hash, String>,
     /// The builds the build service has under way ([`ModuleInbox::build_started`]), until each loads or fails.
     building: BTreeSet<Hash>,
+    /// What copies wait for ([`ModuleInbox::asked`]), by module, until each loads or fails.
+    asked: BTreeMap<Hash, Asked>,
+}
+
+/// A script whose module a copy waits for: its row in the copy's world, and where its source is.
+#[derive(Clone)]
+pub struct Asked {
+    pub asset: AssetId,
+    pub row: ModuleRow,
+    pub blobs: BlobStore,
 }
 
 /// One module set: its shelf, and the signal a waiting runner sleeps on.
@@ -116,6 +128,7 @@ fn shelve(arrived: &Arrived, hash: Hash, held: Held) {
     let mut shelf = lock(arrived);
     shelf.failed.remove(&hash);
     shelf.building.remove(&hash);
+    shelf.asked.remove(&hash);
     shelf.modules.push((hash, held));
     drop(shelf);
     arrived.arrived.notify_all();
@@ -151,9 +164,15 @@ impl ModuleInbox {
     pub fn fail(&self, module: Hash, why: String) {
         let mut shelf = lock(&self.arrived);
         shelf.building.remove(&module);
+        shelf.asked.remove(&module);
         shelf.failed.insert(module, why);
         drop(shelf);
         self.arrived.arrived.notify_all();
+    }
+
+    /// The scripts whose modules copies wait for ([`ScriptRunner::ask_for`]) and that have neither loaded nor failed here.
+    pub fn asked(&self) -> Vec<Asked> {
+        lock(&self.arrived).asked.values().cloned().collect()
     }
 
     /// (M2 F6 E, @engine-architect's ruling on F5 row 1, part 2) The build service has started this machine's build
@@ -832,6 +851,10 @@ impl ScriptRunner for LogicRunner {
         self.stopped_on.iter().map(|(a, s)| (*a, (s.objects, s.why.clone()))).collect()
     }
 
+    fn asking(&self) -> Vec<(ComponentId, Vec<ComponentId>)> {
+        self.logic.scripts().filter(|l| l.asks()).map(|l| (l.tag(), l.component_ids().to_vec())).collect()
+    }
+
     fn no_room(&self) -> BTreeMap<AssetId, String> {
         self.no_room.iter().map(|(a, (_, why))| (*a, why.clone())).collect()
     }
@@ -920,6 +943,14 @@ impl ScriptRunner for LogicRunner {
         out
     }
 
+    fn ask_for(&self, asset: AssetId, row: &ModuleRow, blobs: &BlobStore) {
+        let module = row.author_module;
+        let mut shelf = lock(&self.arrived);
+        if !shelf.failed.contains_key(&module) && !shelf.modules.iter().any(|(m, _)| *m == module) {
+            shelf.asked.entry(module).or_insert_with(|| Asked { asset, row: row.clone(), blobs: blobs.clone() });
+        }
+    }
+
     fn waited(&self) -> Duration {
         self.waited
     }
@@ -962,10 +993,17 @@ impl ScriptRunner for LogicRunner {
         let faulted: BTreeSet<Hash> = world.faulted.iter().map(|a| Hash(*a)).collect();
         let mut ctx = StageCtx::new(world.line, world.rate_hz, sdk_stage, &faulted);
         ctx.touches = world.touches;
+        ctx.afar = world.elsewhere.map(|e| &e.runs);
+        ctx.spoken_for = world.elsewhere.map(|e| &*e.spoken_for as &dyn Fn(pe_core::ObjectId) -> bool);
+        ctx.others = world.elsewhere.and_then(|e| e.others.clone());
+        ctx.stands = world.elsewhere.and_then(|e| e.stands.clone());
+        // Also for whoever writes down what happened: what a script asked for says when it has to run again.
+        ctx.note_runs = world.elsewhere.is_some_and(|e| e.tells) || world.touches;
         ctx.steps_before = world.steps_before;
         ctx.guard = Some(Arc::clone(world.guard));
         ctx.validate = Some(Arc::clone(world.check));
         ctx.acts = world.acts;
+        ctx.cells = world.acts.and_then(|a| a.cells.clone()).map(|c| Arc::new(move |o| c.cell(o)) as run::CellOf);
         ctx.per_player = world.per_player.map(|v| Arc::new(View(v.clone())) as Arc<dyn pe_logic::feed::PerPlayer>);
         ctx.members = Some(Arc::new(world.members.clone()));
         ctx.physics = Some(physics_fields());
@@ -985,6 +1023,15 @@ impl ScriptRunner for LogicRunner {
             near_missed: u64::from(r.near_missed),
         };
         let mut out = StageOutcome { missing, fp_resets: r.fp_resets, looks, ..StageOutcome::default() };
+        out.report.wants = r.wants;
+        out.ran = crate::logic::Ran {
+            runs: r.runs,
+            onward: r.onward,
+            lacks: r.lacks,
+            refused: r.afar_refused,
+            differs: r.afar_differs,
+            room: r.room,
+        };
         self.faults.retain(|a, _| world.faulted.contains(a));
         for f in &r.faults {
             let at = (f.fault.of_all())
@@ -1016,6 +1063,8 @@ impl ScriptRunner for LogicRunner {
         out.report.copied = r.copied;
         out.report.launched = r.launched;
         out.report.placed = r.placed;
+        out.report.open = r.open.into_iter().collect();
+        out.report.open_by = r.open_by;
         out.report.scripts = (r.touches.into_iter())
             .map(|t| ScriptTouch { script: t.script.0, reads_other: t.reads_other, touched: t.touched, reads: t.reads })
             .collect();

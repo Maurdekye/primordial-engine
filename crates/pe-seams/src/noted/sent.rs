@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::presence::{read_cell, read_varint, write_cell, write_varint};
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 4;
 /// How much of a hash goes.
 const SHORT: usize = 12;
 /// The level whose cells are an eighth of a metre wide, and how many of them a chunk has on an axis.
@@ -208,21 +208,23 @@ fn once<T: PartialEq, K: Ord>(all: &mut Vec<T>, by: impl FnMut(&T) -> K) {
 }
 
 impl Noted {
-    /// It as bytes: `version u8 ‖ the first frame ‖ the cells ‖ the things ‖ the members ‖ each list in the order of its fields`, all numbers
+    /// It as bytes: `version u8 ‖ the first frame ‖ from when on it is whole ‖ up to when ‖ the cells ‖ the things ‖ the members ‖ each list in the order of its fields`, all numbers
     /// as varints. `None` for a box that ends outside the space.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
-        let mut cells: BTreeSet<CellKey> = self.now.keys().chain(self.started.keys()).copied().collect();
+        let mut cells: BTreeSet<CellKey> =
+            self.now.keys().chain(self.started.keys()).chain(&self.lacks).copied().collect();
         cells.extend(self.present.iter().chain(&self.moving).map(|(c, _)| *c));
         cells.extend(self.groups.iter().flat_map(|(g, _)| g));
         cells.extend(self.happened.iter().map(|(c, ..)| *c));
         cells.extend(self.lay.values().flatten().filter_map(|(_, c)| *c));
+        cells.extend(self.lay_first.values().map(|(_, c)| *c));
         cells.extend(self.reads.iter().map(|(c, ..)| *c));
         cells.extend(self.searched.iter().map(|(c, ..)| *c));
         cells.extend(self.counted.iter().map(|(c, ..)| *c));
         cells.extend(self.acted.iter().chain(&self.made).map(|(c, ..)| *c));
         cells.extend(self.scripts.iter().map(|(c, ..)| *c));
         let mut things: BTreeSet<ObjectId> =
-            self.changed.iter().map(|c| c.id).chain(self.lay.keys().copied()).collect();
+            self.changed.iter().map(|c| c.id).chain(self.lay.keys().chain(self.lay_first.keys()).copied()).collect();
         things.extend(self.aimed.iter().map(|(x, ..)| *x).chain(self.reads.iter().map(|(_, x, _)| *x)));
         let mut who: BTreeSet<MemberKey> = self.counted.iter().map(|(_, m, _)| *m).collect();
         who.extend(self.counts.iter().map(|(m, _)| *m));
@@ -242,6 +244,8 @@ impl Noted {
             base: base.unwrap_or(0),
         };
         out.n(out.base);
+        out.n(self.since.0);
+        out.n(self.reaches.0);
         out.many(out.cells.len());
         out.cells.iter().for_each(|c| write_cell(&mut out.bytes, c));
         out.many(out.things.len());
@@ -295,6 +299,12 @@ impl Noted {
                     None => out.n(0),
                 }
             }
+        }
+        out.many(self.lay_first.len());
+        for (x, (f, c)) in &self.lay_first {
+            out.thing(x);
+            out.frame(*f);
+            out.cell(c);
         }
         out.many(self.reads.len());
         for (c, x, s) in &self.reads {
@@ -350,6 +360,8 @@ impl Noted {
                 }
             }
         }
+        out.many(self.lacks.len());
+        self.lacks.iter().for_each(|c| out.cell(c));
         out.many(self.now.len());
         for (c, h) in &self.now {
             out.cell(c);
@@ -372,6 +384,8 @@ impl Noted {
         let mut b = In { b: bytes, cells: Vec::new(), things: Vec::new(), who: Vec::new(), base: 0 };
         (b.bytes::<1>()? == [VERSION]).then_some(())?;
         b.base = b.n()?;
+        let since = Frame(b.n()?);
+        let reaches = Frame(b.n()?);
         b.cells = b.all(4, |b| read_cell(&mut b.b))?;
         b.things = b.all(16, |b| Some(ObjectId::from_u128(u128::from_le_bytes(b.bytes()?))))?;
         b.who = b.all(32, |b| Some(MemberKey(b.bytes()?)))?;
@@ -384,6 +398,8 @@ impl Noted {
         let of_members = |b: &mut In<'_>| b.all(4, |b| Some((b.cell()?, b.member()?, b.span()?)));
         let cells = |b: &mut In<'_>| b.all(1, In::cell);
         let out = Noted {
+            since,
+            reaches,
             present: spans(&mut b)?,
             moving: spans(&mut b)?,
             groups: b.all(3, |b| Some((cells(b)?, b.span()?)))?,
@@ -408,6 +424,7 @@ impl Noted {
                 })?;
                 all.into_iter().collect()
             },
+            lay_first: b.all(3, |b| Some((b.thing()?, (b.frame()?, b.cell()?))))?.into_iter().collect(),
             reads: b.all(4, |b| Some((b.cell()?, b.thing()?, b.span()?)))?,
             searched: b.all(9, |b| {
                 let (c, (lo, hi)) = (b.cell()?, b.area()?);
@@ -431,6 +448,7 @@ impl Noted {
                 })?;
                 all.into_iter().collect()
             },
+            lacks: b.all(1, |b| b.cell())?.into_iter().collect(),
             real: BTreeMap::new(),
             now: b.all(33, |b| Some((b.cell()?, Hash(b.bytes()?))))?.into_iter().collect(),
             guests: b.all(7, |b| {
@@ -453,7 +471,7 @@ impl Noted {
     }
 
     /// Takes in what another member of the same side noted, who may have been elsewhere. Of a cell that the two don't have the same of,
-    /// the hash is like nobody else's.
+    /// the hash is like nobody else's. [`Noted::since`] and [`Noted::reaches`] stay as they were.
     pub fn with(&mut self, other: Noted) {
         let place = |p: &Pos| p.cell(FINE).map(|c| c.c);
         self.present.extend(other.present);
@@ -475,6 +493,13 @@ impl Noted {
             lay.sort_by_key(|(f, c)| (*f, c.is_none(), *c));
             lay.dedup_by(|b, a| a == b || a.0 == b.0 && b.1.is_none());
         }
+        for (x, first) in other.lay_first {
+            let was = self.lay_first.entry(x).or_insert(first);
+            *was = first.min(*was);
+        }
+        // Where one of them saw it come from nowhere earlier than that, it wasn't there before.
+        let lay = &self.lay;
+        self.lay_first.retain(|x, (f, _)| lay.get(x).and_then(|l| l.first()).is_none_or(|(g, _)| *f <= *g));
         self.reads.extend(other.reads);
         once(&mut self.reads, |r| *r);
         self.searched.extend(other.searched);
@@ -499,6 +524,9 @@ impl Noted {
                 *had = new.max(*had);
             }
         }
+        // If the other one has the place, it is as it was when the two sides parted, but for what is noted here: so nothing is lost by
+        // working it out.
+        self.lacks.extend(other.lacks);
         self.guests.extend(other.guests);
         once(&mut self.guests, |m| *m);
         for (c, h) in other.now {
@@ -542,6 +570,8 @@ mod tests {
     fn some() -> Noted {
         let span = |a: u64, b: Option<u64>| Span::new(Frame(a), b.map(Frame));
         Noted {
+            since: Frame(88),
+            reaches: Frame(301),
             present: vec![(cell(1), span(100, None)), (cell(-7), span(90, Some(130)))],
             groups: vec![(vec![cell(1), cell(2)], span(105, Some(105)))],
             happened: vec![(cell(1), Frame(120), h(1)), (cell(3), Frame(99), h(2))],
@@ -552,6 +582,7 @@ mod tests {
             ],
             aimed: vec![(x(6), Frame(130), h(3))],
             lay: [(x(5), vec![(Frame(120), Some(cell(1))), (Frame(140), None)])].into(),
+            lay_first: [(x(5), (Frame(120), cell(4)))].into(),
             reads: vec![(cell(2), x(7), span(100, None))],
             searched: vec![(
                 cell(2),
@@ -572,6 +603,7 @@ mod tests {
             scripts: vec![(cell(1), [9; 32], span(100, None))],
             made: vec![(cell(3), who(2), span(100, None))],
             started: [(cell(3), HowNew::of(700, h(6))), (cell(1), HowNew::Empty)].into(),
+            lacks: [cell(3)].into(),
             real: BTreeMap::new(),
             now: [(cell(1), h(4)), (cell(3), h(5))].into(),
             guests: vec![
@@ -593,10 +625,12 @@ mod tests {
     fn what_is_sent_names_no_less() {
         let a = some();
         let b = a.as_sent().expect("in range");
-        assert_eq!((b.present, b.groups, b.moving, b.lay), (a.present, a.groups, a.moving, a.lay));
+        assert_eq!((b.since, b.present, b.groups, b.moving, b.lay), (a.since, a.present, a.groups, a.moving, a.lay));
+        assert_eq!(b.reaches, a.reaches);
+        assert_eq!(b.lay_first, a.lay_first);
         assert_eq!((b.reads, b.counted, b.counts, b.common), (a.reads, a.counted, a.counts, a.common));
         assert_eq!((b.acted, b.scripts, b.made), (a.acted, a.scripts, a.made));
-        assert_eq!((b.started, b.now, b.guests), (a.started, a.now, a.guests));
+        assert_eq!((b.started, b.lacks, b.now, b.guests), (a.started, a.lacks, a.now, a.guests));
         assert_eq!(b.happened[0], (cell(1), Frame(120), short(&h(1))));
         assert_eq!(b.aimed, [(x(6), Frame(130), short(&h(3)))]);
         for (a, b) in a.changed.iter().zip(&b.changed) {
@@ -653,6 +687,14 @@ mod tests {
         assert_eq!(a.lay[&x(5)], [(Frame(120), Some(cell(1))), (Frame(140), Some(cell(2)))]);
         assert_eq!(a.counts, [(who(1), Frame(7)), (who(2), Frame(4))]);
         assert_eq!((&a.now, &a.lay, &a.counts), (&b.now, &b.lay, &b.counts), "in either order");
+        assert_eq!((&a.lay_first, &b.lay_first), (&all.lay_first, &all.lay_first));
+        // A third one saw it being made before that.
+        let made = Noted { lay: [(x(5), vec![(Frame(110), Some(cell(2)))])].into(), ..Noted::default() };
+        let mut first = made.clone();
+        first.with(all.clone());
+        let mut last = all.clone();
+        last.with(made);
+        assert!(first.lay_first.is_empty() && last.lay_first.is_empty(), "in either order");
         assert!(a.now[&cell(1)] != h(4) && a.now[&cell(1)] != h(6) && a.now[&cell(2)] == h(7));
     }
 

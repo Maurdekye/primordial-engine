@@ -134,6 +134,11 @@ impl Acting {
         self.of.get(cell).and_then(|v| v.last()).map_or(0, |(_, seq)| *seq)
     }
 
+    /// The stamp of the entry `seq` if it acts in `cell` and isn't forgotten.
+    pub fn stamp_in(&self, cell: &CellKey, seq: u64) -> Option<Frame> {
+        self.of.get(cell)?.iter().rev().find(|(_, s)| *s == seq).map(|(f, _)| *f)
+    }
+
     /// Those stamped before `before` that act in `cell`, ascending, but for the ones forgotten.
     pub fn acted_in(&self, cell: &CellKey, before: Frame) -> impl Iterator<Item = (Frame, u64)> + '_ {
         self.of.get(cell).into_iter().flatten().copied().take_while(move |(f, _)| *f < before)

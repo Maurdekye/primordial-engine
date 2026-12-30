@@ -27,6 +27,14 @@ pub struct Woken {
     pub waits: Vec<Waits>,
 }
 
+/// What of a state in which time stood still goes on ([`World::woken_together`]): these of its things, and the groups in which its bodies stop.
+#[derive(Clone, Copy)]
+pub struct Stood<'a> {
+    pub world: &'a World,
+    pub ids: &'a BTreeSet<ObjectId>,
+    pub islands: &'a [Vec<ObjectId>],
+}
+
 /// Things that go on together at a step of the domain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Waits {
@@ -36,6 +44,27 @@ pub struct Waits {
     pub groups: Vec<Vec<ObjectId>>,
     /// They with all that hangs on them, and what has no body.
     pub all: BTreeSet<ObjectId>,
+}
+
+impl Woken {
+    /// It doesn't go on yet: nobody is there. It stands as of `at`, with the marks that say since when, so whoever comes later wakes it as
+    /// any place that is here. What went in the meantime is gone already.
+    pub fn stands_on(mut self, at: Frame) -> (World, BTreeSet<ObjectId>) {
+        let w = &mut self.world;
+        let (places, since) = (w.places(), w.steps());
+        let there = self.ids.iter().filter(|x| w.store.exists(**x)).filter_map(|x| places.cell(*x));
+        let full: BTreeSet<CellKey> = there.filter(|c| w.here.has(c)).collect();
+        let full: Vec<CellKey> = full.into_iter().collect();
+        w.stands_from(&full, since);
+        for at in &self.waits {
+            for least in at.groups.iter().filter_map(|g| g.iter().min()) {
+                w.stops.insert(*least, crate::still::Since(at.step));
+            }
+        }
+        w.set_frame(at);
+        self.ids.extend(full.iter().map(crate::still::mark_of));
+        (self.world, self.ids)
+    }
 }
 
 impl World {
@@ -52,8 +81,8 @@ impl World {
     /// the step at which it stopped ([`World::stands_since`]; for one that nothing says it of, `stood`'s own): if that lies before
     /// `goes_on`, now, with its times moved, else once it comes ([`Woken::waits`]). `here` is its map, the cells that go on and no
     /// others, also where this machine has more. So it follows from what everybody has who does the same, and what it can't say
-    /// is no guess: a group whose rest lies elsewhere stays, for all of them. Refused, as [`World::put_in`] is, for another registry: scripts' components have to
-    /// be brought to the present first.
+    /// is no guess: a group whose rest lies elsewhere stays, for all of them. Scripts' data goes on under the versions that run here, and refused is only data of a type
+    /// that isn't here, as by [`World::put_in`].
     pub fn woken(
         &self,
         stood: &World,
@@ -62,31 +91,41 @@ impl World {
         goes_on: Frame,
         islands: &[Vec<ObjectId>],
     ) -> Result<Woken, ImportError> {
-        // Its frames may be another session's, which began at another step of the domain.
-        let mut then = stood.clone();
-        then.move_times(stood.steps_before() as i64 - self.steps_before() as i64);
-        then.set_frame(goes_on);
+        self.woken_together(&[Stood { world: stood, ids, islands }], here, goes_on)
+    }
+
+    /// [`Self::woken`] for several states of the same place, with nothing in common: what somebody kept of it, say, and what came there since,
+    /// while it was here on no machine. They go on together, each thing from the step at which it stopped.
+    pub fn woken_together(&self, all: &[Stood<'_>], here: Here, goes_on: Frame) -> Result<Woken, ImportError> {
         let mut w = self.part([])?;
         w.set_frame(goes_on);
         w.set_here(here);
-        w.put_in(&then, ids)?;
-
-        let last = stood.steps();
         let mut from: BTreeMap<u64, Waits> = BTreeMap::new();
-        let mut left = ids.clone();
-        for g in islands.iter().filter(|g| g.iter().any(|x| ids.contains(x))) {
-            // Of that state, with who was present in it: what ran on there stopped with it.
-            let step = then.stands_since(g).unwrap_or(last);
-            let at = from.entry(step).or_default();
-            at.all.extend(w.with_all_below(g.iter().copied()).into_iter().filter(|x| left.remove(x)));
-            at.groups.push(g.clone());
+        for Stood { world, ids, islands } in all {
+            // Its frames may be another session's, which began at another step of the domain.
+            let mut then = World::clone(world);
+            then.move_times(world.steps_before() as i64 - self.steps_before() as i64);
+            then.set_frame(goes_on);
+            w.put_in(&then, ids)?;
+
+            let last = world.steps();
+            let mut left = BTreeSet::clone(ids);
+            for g in islands.iter().filter(|g| g.iter().any(|x| ids.contains(x))) {
+                // Of that state, with who was present in it: what ran on there stopped with it.
+                let step = then.stands_since(g).unwrap_or(last);
+                let at = from.entry(step).or_default();
+                at.all.extend(w.with_all_below(g.iter().copied()).into_iter().filter(|x| left.remove(x)));
+                at.groups.push(g.clone());
+            }
+            let places = w.places();
+            for x in left {
+                let cell = places.cell(x).or_else(|| w.tombstones.cell_of(&x));
+                let step = cell.and_then(|c| w.cell_stands(&c)).unwrap_or(last);
+                from.entry(step).or_default().all.insert(x);
+            }
         }
-        let places = w.places();
-        for x in left {
-            let cell = places.cell(x).or_else(|| w.tombstones.cell_of(&x));
-            let step = cell.and_then(|c| w.cell_stands(&c)).unwrap_or(last);
-            from.entry(step).or_default().all.insert(x);
-        }
+        let ids: &BTreeSet<ObjectId> = &all.iter().flat_map(|s| s.ids).copied().collect();
+        let last = all.first().map_or_else(|| self.steps(), |s| s.world.steps());
         // They are awake from here on, and those that wait are named.
         let marked: Vec<CellKey> = ids.iter().filter_map(|x| w.tombstones.cell_of(x)).collect();
         w.wake_cells(&marked);
