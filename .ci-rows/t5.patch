@@ -1,0 +1,1091 @@
+diff --git a/crates/pe-app/src/returning.rs b/crates/pe-app/src/returning.rs
+index dedf5cbd8438d642386773f3a1ddf3f649678c89..a798950216acd661c577dd7b966f053100823127 100644
+--- a/crates/pe-app/src/returning.rs
++++ b/crates/pe-app/src/returning.rs
+@@ -42,6 +42,7 @@ use crate::their_world::{SOON, Theirs};
+ use crate::walking::{Awaited, Guessed, Join, OnceMore, Step, Walking, has_since};
+ 
+ mod alike;
++mod asked;
+ pub mod card;
+ mod copies;
+ mod giving;
+@@ -716,6 +717,8 @@ pub struct Returning {
+     /// Histories that others asked for and that are being gathered.
+     giving: giving::Giving,
+     giving_notes: giving::Giving,
++    /// For the log: what becomes of what others ask for.
++    asked: asked::Asked,
+     waited: Waited,
+ }
+ 
+@@ -1268,6 +1271,9 @@ impl Returning {
+         for e in apart.events() {
+             self.hear(e, now, &side, replica, agree, (&mut *apart, walking.trail()));
+         }
++        for (asker, what, why) in apart.take_unanswered() {
++            self.said.extend(self.asked.unanswered(asker, &what, why, s.now));
++        }
+         self.give_histories(now, &side, replica, agree, apart, walking.trail());
+         self.step_copies(now, replica, apart);
+         self.guessed = walking.gave_as_guess();
+@@ -1299,6 +1305,7 @@ impl Returning {
+             r.others_may_be_out(self.alike.may_be_out());
+             r.others_behind(self.alike.behind(s.now));
+             r.puts_words_aside(self.joins_as_of());
++            r.looks_at_words_again(s.linked);
+         }
+         let joined = self.doing.as_ref().map(|d| {
+             let worked = match d.stage {
+@@ -2097,9 +2104,15 @@ impl Returning {
+                 let r = replica.returns().map(|r| &*r);
+                 if self.gives_beside() && self.may_give(&what, s.me, r, (holds.clone(), whole)).is_ok() {
+                     match what.ask {
+-                        ApartAsk::Past { .. } => return self.giving.add((asker, re), what),
++                        ApartAsk::Past { .. } => {
++                            self.asked.came((asker, re), s.now);
++                            return self.giving.add((asker, re), what);
++                        }
+                         // Apart from the histories: nobody can plan before they are there.
+-                        ApartAsk::Noted { .. } => return self.giving_notes.add((asker, re), what),
++                        ApartAsk::Noted { .. } => {
++                            self.asked.came((asker, re), s.now);
++                            return self.giving_notes.add((asker, re), what);
++                        }
+                         ApartAsk::Worked | ApartAsk::Copy { .. } => {}
+                     }
+                 }
+@@ -2307,6 +2320,8 @@ impl Returning {
+             let mut sign = |words: &[u8]| agree.carries()?.sign_given(words);
+             let (word, bytes) = said(s.line, &what, holds, bytes, &mut sign);
+             self.is_told(asker.0, &what, None, s);
++            let given = matches!(word, Word::Here(_)).then_some(bytes.len());
++            self.said.extend(self.asked.done(asker, &what, given, s.now));
+             self.counts.given += u64::from(matches!(word, Word::Here(_)));
+             apart.give(s.line, asker, word, bytes);
+         }
+@@ -2341,6 +2356,7 @@ impl Returning {
+                     // Nobody can plan before the notes are there, so those don't wait for a core that has nothing else to do.
+                     let notes = matches!(what.ask, ApartAsk::Noted { .. });
+                     let giving = if notes { &mut self.giving_notes } else { &mut self.giving };
++                    self.said.extend(self.asked.begins(asker, &what, s.now));
+                     giving.begin(asker, what, holds, gathers, !notes);
+                 }
+                 Err(word) => {
+@@ -2351,6 +2367,7 @@ impl Returning {
+                     {
+                         r.is_asked_since(&asker.0, from);
+                     }
++                    self.said.extend(self.asked.done(asker, &what, None, s.now));
+                     apart.give(s.line, asker, word, Bytes::new());
+                 }
+             }
+diff --git a/crates/pe-app/src/returning/asked.rs b/crates/pe-app/src/returning/asked.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5a3ac2cffd6a1e9e414ac4714d5cfc864eb10e7
+--- /dev/null
++++ b/crates/pe-app/src/returning/asked.rs
+@@ -0,0 +1,136 @@
++//! For the log: what becomes of a request for this player's history or notes. In `l45-1417a` a player asked for both for ten minutes and was
++//! never answered, and nothing said here that they had asked, nor why they got nothing.
++
++use std::collections::BTreeMap;
++use std::time::Duration;
++
++use pe_diverge::{ApartAsk, ApartOf, Unanswered};
++use pe_seams::{HostTime, MemberKey};
++
++use crate::leave::player;
++
++/// The same about the same player is said again only after this long: they may ask each second.
++const AGAIN: Duration = Duration::from_secs(5);
++
++/// A history or notes that somebody asked for.
++struct Came {
++    at: HostTime,
++    begun: Option<HostTime>,
++}
++
++#[derive(Default)]
++pub(super) struct Asked {
++    came: BTreeMap<(MemberKey, u32), Came>,
++    /// When it was said last that somebody got no answer, for which reason, and how often it was so since.
++    told: BTreeMap<(MemberKey, &'static str), (HostTime, u32)>,
++}
++
++fn what_of(what: &ApartOf) -> String {
++    let from = what.from.0;
++    match &what.ask {
++        ApartAsk::Past { to, cubes } => format!("history of {} places, frames {from} to {}", cubes.len(), to.0),
++        ApartAsk::Noted { .. } => format!("notes since frame {from}"),
++        ApartAsk::Worked => format!("outcome of the return as of frame {from}"),
++        ApartAsk::Copy { .. } => "copy of a place".into(),
++    }
++}
++
++fn secs(from: HostTime, to: HostTime) -> f64 {
++    (to.0 - from.0) as f64 / 1.0e9
++}
++
++impl Asked {
++    /// It was asked for, and this machine can give it.
++    pub(super) fn came(&mut self, asker: (MemberKey, u32), now: HostTime) {
++        self.came.insert(asker, Came { at: now, begun: None });
++    }
++
++    /// It is being gathered from now on.
++    pub(super) fn begins(&mut self, asker: (MemberKey, u32), what: &ApartOf, now: HostTime) -> Option<String> {
++        let c = self.came.get_mut(&asker)?;
++        c.begun = Some(now);
++        let (who, what, waited) = (player(asker.0), what_of(what), secs(c.at, now));
++        Some(format!("regions: this player's {what}, is being gathered for {who}, {waited:.1} s after they asked"))
++    }
++
++    /// It goes out, with so many bytes; `None`: they are told that there is nothing to give, now or ever.
++    pub(super) fn done(
++        &mut self,
++        asker: (MemberKey, u32),
++        what: &ApartOf,
++        bytes: Option<usize>,
++        now: HostTime,
++    ) -> Option<String> {
++        let c = self.came.remove(&asker)?;
++        let (who, what) = (player(asker.0), what_of(what));
++        let took = c.begun.map_or("not begun".into(), |b| format!("gathered in {:.1} s", secs(b, now)));
++        let got = bytes.map_or("nothing".into(), |n| format!("{n} bytes"));
++        let all = secs(c.at, now);
++        Some(format!("regions: {who} gets {got} for this player's {what}: {took}, {all:.1} s after they asked"))
++    }
++
++    /// They get no answer to it, and hear nothing of that.
++    pub(super) fn unanswered(
++        &mut self,
++        asker: (MemberKey, u32),
++        what: &ApartOf,
++        why: Unanswered,
++        now: HostTime,
++    ) -> Option<String> {
++        let why = match why {
++            Unanswered::NotLinked => {
++                self.came.remove(&asker);
++                "they don't count as linked here"
++            }
++            Unanswered::TooMany => "too many requests of theirs are waiting already",
++            Unanswered::Known => "they have asked for it before, and that is still being answered",
++            Unanswered::OnItsWay => "they have asked for it before, and the answer is still in their line",
++        };
++        let told = self.told.entry((asker.0, why)).or_insert((HostTime(i64::MIN), 0));
++        told.1 += 1;
++        if told.0.0 != i64::MIN && now < told.0.plus(AGAIN) {
++            return None;
++        }
++        let times = std::mem::replace(told, (now, 0)).1;
++        let more = if times > 1 { format!(" ({times} times since that was said last)") } else { String::new() };
++        let (who, what) = (player(asker.0), what_of(what));
++        Some(format!("regions: {who} asked for this player's {what}, and gets no answer: {why}{more}"))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use pe_seams::{CellKey, Frame};
++
++    use super::*;
++
++    const A: MemberKey = MemberKey([1; 32]);
++
++    fn at(s: f64) -> HostTime {
++        HostTime((s * 1.0e9) as i64)
++    }
++
++    /// What was asked, when it was begun and what came of it is said once each. Whoever gets no answer is named with the reason, and with how often
++    /// it was so, but not each time. Once they don't count as linked nothing more comes of what they had asked for.
++    #[test]
++    fn it_is_said_what_becomes_of_a_request() {
++        let cubes = vec![(CellKey { level: 0, c: [1, 2, 3] }, false); 7];
++        let past = ApartOf { of: A, old: None, from: Frame(60), ask: ApartAsk::Past { to: Frame(90), cubes } };
++        let mut l = Asked::default();
++        l.came((A, 1), at(10.0));
++        let begins = l.begins((A, 1), &past, at(12.0)).expect("it is said");
++        assert!(begins.contains("history of 7 places, frames 60 to 90") && begins.contains("2.0 s"), "{begins}");
++        let done = l.done((A, 1), &past, Some(500), at(15.5)).expect("it is said");
++        assert!(["500 bytes", "gathered in 3.5 s", "5.5 s after"].iter().all(|w| done.contains(w)), "{done}");
++        assert_eq!(l.done((A, 1), &past, Some(500), at(16.0)), None, "once");
++
++        l.came((A, 2), at(20.0));
++        let says: Vec<Option<String>> =
++            [20.1, 21.0, 24.0, 25.2].map(|s| l.unanswered((A, 2), &past, Unanswered::NotLinked, at(s))).into();
++        assert!(says[0].as_ref().is_some_and(|l| l.contains("don't count as linked")), "{says:?}");
++        assert!(says[1].is_none() && says[2].is_none(), "{says:?}");
++        assert!(says[3].as_ref().is_some_and(|l| l.contains("3 times")), "{says:?}");
++        assert!(l.unanswered((A, 3), &past, Unanswered::TooMany, at(25.3)).is_some(), "another reason");
++        assert_eq!(l.done((A, 2), &past, Some(500), at(26.0)), None);
++    }
++}
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bc90479b6385c3e555e9002027e7d78476a60a82..029f6b2111ae63e7a9e95f32c4fdb89213e1a8e7 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -1195,6 +1195,7 @@ pub struct Sim {
+     holds: pe_diverge::Holds,
+     /// Who may lose touch with the others if this member leaves now.
+     unlinked: crate::unlinked::Watch,
++    not_counted: crate::unlinked::NotCounted,
+     /// The held chains agreement asks nobody for, as last told; and whether a re-base this tick has yet to tell again
+     /// which chains lie below it.
+     unasked: std::collections::BTreeSet<pe_seams::ChainId>,
+@@ -2421,6 +2422,7 @@ impl Sim {
+             agree_base: Frame(0),
+             holds: Default::default(),
+             unlinked: Default::default(),
++            not_counted: Default::default(),
+             unasked: Default::default(),
+             held_retold: false,
+             served: BTreeMap::new(),
+@@ -3682,6 +3684,13 @@ impl Sim {
+             };
+             let (replica, agree) = (&mut *self.replica, &mut *self.agree);
+             beat.enter(stall::sim_phase::RETURN);
++            if let Some(net) = &self.net {
++                let line = |who: &MemberKey| {
++                    let l = net.link(*who);
++                    (l.repair_out, l.repair_owed)
++                };
++                d.d.apart().left_the_line(step.now, line);
++            }
+             self.returning.step(&now, replica, agree, d.d.apart(), &mut self.walking);
+             for l in self.returning.take_lacking() {
+                 self.driver.acts_named(l.by, l.first, l.last);
+@@ -6824,6 +6833,12 @@ impl Sim {
+     pub(crate) fn unlinked(&mut self, now: HostTime) -> crate::unlinked::Unlinked {
+         let (present, linked, mut passed_on) =
+             (self.agree.present(), self.links_now(), self.agree.passes_messages_on());
++        if let Some(net) = &self.net {
++            let up = present.iter().copied().filter(|m| net.link(*m).state == pe_seams::LinkState::Up);
++            for line in self.not_counted.look(&up.collect::<Vec<_>>(), &linked, now) {
++                crate::out!("{line}");
++            }
++        }
+         passed_on.extend(self.net.as_mut().map(|n| n.through().without_a_link()).unwrap_or_default());
+         passed_on.sort_unstable();
+         passed_on.dedup();
+diff --git a/crates/pe-app/src/unlinked.rs b/crates/pe-app/src/unlinked.rs
+index 1ead3dbf9cdb507c618e8187f1b16ef94c040fe6..9042c087a3f2a921636e9126623da47c6de9da1e 100644
+--- a/crates/pe-app/src/unlinked.rs
++++ b/crates/pe-app/src/unlinked.rs
+@@ -82,6 +82,46 @@ impl Unlinked {
+     }
+ }
+ 
++/// The log says it if somebody's link stands and the game takes them for not linked all the same: then they get no history and no notes from here, and
++/// aren't asked for places either. In `l45-1417a` it was so for ten minutes, and nobody could see it (@chunks-reviewer).
++#[derive(Default)]
++pub struct NotCounted {
++    /// Since when it is so, and when it was said last.
++    since: BTreeMap<MemberKey, (HostTime, Option<HostTime>)>,
++}
++
++impl NotCounted {
++    /// For a moment it may be so: the one hears of a link before the other. After this long, seconds, it is said, and again each [`Self::AGAIN_S`].
++    const AFTER_S: f64 = 5.0;
++    const AGAIN_S: f64 = 60.0;
++
++    /// `up`: those whose link stands, as the transport has it; `linked`: those whom the game takes for linked.
++    pub fn look(&mut self, up: &[MemberKey], linked: &[MemberKey], now: HostTime) -> Vec<String> {
++        let mut says = Vec::new();
++        let is = |m: &MemberKey| up.contains(m) && !linked.contains(m);
++        for (m, (since, _)) in self.since.extract_if(.., |m, (_, told)| !is(m) && told.is_some()) {
++            says.push(format!(
++                "net: {}'s link and this game agree again, after {:.0} s",
++                crate::leave::player(m),
++                now.secs_since(since)
++            ));
++        }
++        self.since.retain(|m, _| is(m));
++        for m in up.iter().filter(|m| is(m)) {
++            let (since, told) = self.since.entry(*m).or_insert((now, None));
++            let long = now.secs_since(*since);
++            if long >= Self::AFTER_S && told.is_none_or(|at| now.secs_since(at) >= Self::AGAIN_S) {
++                *told = Some(now);
++                says.push(format!(
++                    "net: {}'s link has been up for {long:.0} s, but this game takes them for not linked: they get nothing they ask for",
++                    crate::leave::player(*m)
++                ));
++            }
++        }
++        says
++    }
++}
++
+ /// Two of the others, as this member sees them.
+ #[derive(Default)]
+ struct Pair {
+@@ -365,6 +405,24 @@ mod tests {
+         }
+     }
+ 
++    /// Red without the time before it is said, and with it said each time.
++    #[test]
++    fn a_link_that_stands_and_doesn_t_count_is_said() {
++        let (a, b) = (MemberKey([1; 32]), MemberKey([2; 32]));
++        let at = |s: f64| HostTime((s * 1.0e9) as i64);
++        let mut n = NotCounted::default();
++        assert!(n.look(&[a, b], &[a], at(0.0)).is_empty() && n.look(&[a, b], &[a], at(4.9)).is_empty());
++        let says = n.look(&[a, b], &[a], at(5.0));
++        assert!(matches!(&says[..], [l] if l.contains("player 02020202") && l.contains("for 5 s")), "{says:?}");
++        assert!(n.look(&[a, b], &[a], at(64.9)).is_empty());
++        assert_eq!(n.look(&[a, b], &[a], at(65.0)).len(), 1);
++        let says = n.look(&[a, b], &[a, b], at(70.0));
++        assert!(matches!(&says[..], [l] if l.contains("agree again, after 70 s")), "{says:?}");
++        // For a moment only, or with the link down: nothing.
++        assert!(n.look(&[a, b], &[a], at(80.0)).is_empty() && n.look(&[a], &[a], at(84.0)).is_empty());
++        assert!(n.look(&[a, b], &[a], at(86.0)).is_empty() && n.look(&[a, b], &[a, b], at(90.0)).is_empty());
++    }
++
+     /// Two who are connected, with messages passed on for 11 s several times, as on ordinary lines: no question. For more
+     /// than a minute: it comes, and goes with it.
+     /// Red: with 5 s for every pair, one player was asked for 46 s in ten ordinary minutes.
+diff --git a/crates/pe-diverge/src/apart.rs b/crates/pe-diverge/src/apart.rs
+index b406f5a92a9f0e592b3e14254f973515b65945aa..e3e811afd7c2264277afa73ed251ea15d8c08f2c 100644
+--- a/crates/pe-diverge/src/apart.rs
++++ b/crates/pe-diverge/src/apart.rs
+@@ -42,6 +42,10 @@ const HISTORY: Duration = Duration::from_secs(60);
+ const WAITED: Duration = Duration::from_secs(600);
+ /// Requests of one member that wait for this one's driver.
+ const MOST_ASKED: usize = 8;
++/// An answer is in its line for certain so long after it was given, and the line's figures say so: then it is looked at how much waits there.
++const IN_LINE: Duration = Duration::from_secs(1);
++/// So many dropped requests are kept to be told of, should nobody take them.
++const MOST_TOLD: usize = 64;
+ 
+ /// What is wanted of a time apart.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+@@ -85,6 +89,29 @@ pub enum Word {
+     Not,
+ }
+ 
++/// Why somebody's request was dropped here. They hear nothing of it, so it has to be in this member's log.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Unanswered {
++    /// They don't count as linked here ([`ApartPlayers::are_linked`]).
++    NotLinked,
++    /// [`MOST_ASKED`] of theirs are waiting.
++    TooMany,
++    /// The same request came once more, and the first one is still waiting.
++    Known,
++    /// The same request came once more, and the answer to the first one is still in their line ([`ApartPlayers::left_the_line`]).
++    OnItsWay,
++}
++
++/// An answer that was given, until it has left for whoever asked.
++#[derive(Clone, Debug)]
++struct Given {
++    what: ApartOf,
++    /// When its line was looked at first.
++    at: Option<HostTime>,
++    /// It has left once this many bytes have, on a connection of which so many had when that was looked at last. `None`: it wasn't looked at yet.
++    left: Option<(u64, u64)>,
++}
++
+ /// What the member signs in whose game this was made.
+ pub fn signed_bytes(line: LineId, what: &ApartOf, holds: &Holds, bytes: &[u8]) -> Vec<u8> {
+     let mut h = Hasher::new("pe-diverge/apart/v1");
+@@ -204,6 +231,10 @@ pub struct ApartPlayers {
+     /// When something of an answer last came, by whose.
+     heard: BTreeMap<MemberKey, HostTime>,
+     asked: BTreeMap<(MemberKey, u32), ApartOf>,
++    /// The answers that may still wait in somebody's line.
++    given: BTreeMap<(MemberKey, u32), Given>,
++    /// Those that were dropped, for the log ([`ApartPlayers::take_unanswered`]).
++    unanswered: Vec<((MemberKey, u32), ApartOf, Unanswered)>,
+     out: Vec<(MemberKey, Msg)>,
+     events: Vec<ApartEvent>,
+ }
+@@ -279,6 +310,9 @@ impl ApartPlayers {
+             Word::Here(_) => (word, bytes),
+             _ => (word, Bytes::new()),
+         };
++        if matches!(word, Word::Here(_)) && self.given.keys().filter(|(k, _)| *k == asker).count() < MOST_ASKED {
++            self.given.insert((asker, re), Given { what: what.clone(), at: None, left: None });
++        }
+         let mut word = Some(word);
+         for (part, bytes) in pieces(&bytes) {
+             let at = Key::new(line, what.from);
+@@ -297,6 +331,7 @@ impl ApartPlayers {
+             self.give_up(re, false);
+         }
+         self.asked.retain(|(k, _), _| members.contains(k));
++        self.given.retain(|(k, _), _| members.contains(k));
+         self.heard.retain(|k, _| members.contains(k));
+     }
+ 
+@@ -307,7 +342,8 @@ impl ApartPlayers {
+         let stays = |f: &Flight| linked.contains(&f.to) || matches!(f.what.ask, ApartAsk::Past { .. }) && lately(&f.to);
+         let gone: Vec<u32> = self.flights.iter().filter(|(_, f)| !stays(f)).map(|(re, _)| *re).collect();
+         gone.into_iter().for_each(|re| self.give_up(re, false));
+-        self.asked.retain(|(k, _), _| linked.contains(k));
++        let dropped: Vec<_> = self.asked.extract_if(.., |(k, _), _| !linked.contains(k)).collect();
++        dropped.into_iter().for_each(|(asker, what)| self.isnt_answered(asker, what, Unanswered::NotLinked));
+         self.heard.retain(|k, _| linked.contains(k));
+         let back = self.flights.iter_mut().filter_map(|(re, f)| {
+             let was = std::mem::replace(&mut f.away, !linked.contains(&f.to));
+@@ -362,11 +398,46 @@ impl ApartPlayers {
+         std::mem::take(&mut self.out)
+     }
+ 
++    fn isnt_answered(&mut self, asker: (MemberKey, u32), what: ApartOf, why: Unanswered) {
++        if self.unanswered.len() < MOST_TOLD {
++            self.unanswered.push((asker, what, why));
++        }
++    }
++
++    /// Each tick: `line` says of a member how many bytes of answers have left for them on this connection, and how many they don't have yet. An answer
++    /// can wait behind megabytes for minutes, and they ask again each minute. Each time it was given once more, 2 MB behind the first one, which only made the line longer
++    /// (`l49-1417b`; @engine-architect).
++    ///
++    /// Only what was in the line as it was first looked at counts, or an answer would never have left while others follow it. On a new connection that
++    /// begins anew: what the old one still owed goes on there. A quiet link keeps what waits in it, though they don't count as linked meanwhile.
++    pub fn left_the_line(&mut self, now: HostTime, line: impl Fn(&MemberKey) -> (u64, u64)) {
++        self.given.retain(|(asker, _), g| {
++            if now < g.at.get_or_insert(now).plus(IN_LINE) {
++                return true;
++            }
++            let (out, owed) = line(asker);
++            let until = g.left.filter(|(_, had)| out >= *had).map_or(out.saturating_add(owed), |(until, _)| until);
++            g.left = Some((until, out));
++            owed > 0 && out < until
++        });
++    }
++
++    /// The requests that were dropped here since the last call, each with who asked and with which number.
++    pub fn take_unanswered(&mut self) -> Vec<((MemberKey, u32), ApartOf, Unanswered)> {
++        std::mem::take(&mut self.unanswered)
++    }
++
+     pub(crate) fn on_request(&mut self, asker: MemberKey, re: u32, what: ApartOf) {
+         // An honest one has no more under way, and what waits for the driver costs it nothing yet.
+         let waiting = self.asked.keys().filter(|(k, _)| *k == asker).count();
+-        if waiting >= MOST_ASKED || self.asked.contains_key(&(asker, re)) {
+-            return;
++        if self.given.get(&(asker, re)).is_some_and(|g| g.left.is_some() && g.what == what) {
++            return self.isnt_answered((asker, re), what, Unanswered::OnItsWay);
++        }
++        if self.asked.contains_key(&(asker, re)) {
++            return self.isnt_answered((asker, re), what, Unanswered::Known);
++        }
++        if waiting >= MOST_ASKED {
++            return self.isnt_answered((asker, re), what, Unanswered::TooMany);
+         }
+         self.asked.insert((asker, re), what.clone());
+         self.events.push(ApartEvent::Wanted { asker, re, what });
+@@ -655,6 +726,63 @@ mod tests {
+         assert_eq!(a.events(), [not(past(B))]);
+     }
+ 
++    /// (`l49-1417b`, @engine-architect) An answer waits behind megabytes, and whoever asked asks again each minute. As long as it is in the line they get no
++    /// second one, also with more given after it, and also once the link has been taken over by another connection. Once it has left, a question that comes
++    /// again is answered: then it was lost. So is another question under the same number, and one after a time without a connection. Red with nothing remembered,
++    /// with the line's end moving on, with the bytes of the connection before counted on, and with it forgotten while the link is only quiet (@chunks-reviewer).
++    #[test]
++    fn an_answer_that_waits_in_the_line_isn_t_given_twice() {
++        const MB: u64 = 1 << 20;
++        let what = past(B);
++        let asked = |b: &mut ApartPlayers| {
++            b.on_request(A, 1, what.clone());
++            let wanted = b.events().len();
++            (wanted, b.take_unanswered().into_iter().map(|(_, _, why)| why).collect::<Vec<_>>())
++        };
++        let on_its_way = || (0, vec![Unanswered::OnItsWay]);
++        let given = || {
++            let mut b = ApartPlayers::default();
++            assert_eq!(asked(&mut b), (1, vec![]));
++            b.give(LINE, (A, 1), Word::Here(said()), Bytes::from_static(b"past"));
++            // 5 MB have left before it, and 2 wait, this one among them.
++            for t in [0.0, 1.0] {
++                b.left_the_line(s(t), |_| (5 * MB, 2 * MB));
++            }
++            b
++        };
++        let mut b = given();
++        assert_eq!(asked(&mut b), on_its_way());
++        // Others are lined up behind it.
++        b.left_the_line(s(60.0), |_| (6 * MB, 9 * MB));
++        assert_eq!(asked(&mut b), on_its_way());
++        b.left_the_line(s(120.0), |_| (7 * MB, 9 * MB));
++        assert_eq!(asked(&mut b), (1, vec![]), "it has left, so it was lost");
++
++        // Another connection goes on with what this one still owed.
++        let mut b = given();
++        b.left_the_line(s(60.0), |_| (0, 2 * MB));
++        assert_eq!(asked(&mut b), on_its_way());
++        b.left_the_line(s(61.0), |_| (MB, 2 * MB));
++        assert_eq!(asked(&mut b), on_its_way());
++        b.left_the_line(s(62.0), |_| (2 * MB, MB));
++        assert_eq!(asked(&mut b), (1, vec![]));
++
++        let mut b = given();
++        b.left_the_line(s(60.0), |_| (5 * MB, 0));
++        assert_eq!(asked(&mut b), (1, vec![]), "nothing waits any more");
++        let mut b = given();
++        b.on_request(A, 1, noted(B));
++        assert_eq!(b.events().len(), 1, "something else");
++        // They don't count as linked while their link is only quiet, and all that waits in it stays there. Without a connection nothing does.
++        for (owed, comes) in [((5 * MB, 2 * MB), on_its_way()), ((0, 0), (1, vec![]))] {
++            let mut b = given();
++            b.are_linked(&[C], |_| true, s(60.0));
++            b.left_the_line(s(60.0), |_| owed);
++            b.are_linked(&[A], |_| true, s(70.0));
++            assert_eq!(asked(&mut b), comes, "{owed:?}");
++        }
++    }
++
+     /// (@chunks-reviewer) Two of three pieces of a history are here when the link breaks for ten seconds. B gathers it anew, and it comes to something else, or to more pieces. That one counts, whole, and what
+     /// still comes of the first one doesn't. The same without a break, if the third one never comes. Red with the pieces kept and the same number: then the two get mixed, or it is given up.
+     #[test]
+diff --git a/crates/pe-diverge/src/lib.rs b/crates/pe-diverge/src/lib.rs
+index 8c72f1aab9853228c3a116721af68c90bc4966d9..80cd4670cfa4c3b1257be7089915b1a47e89949d 100644
+--- a/crates/pe-diverge/src/lib.rs
++++ b/crates/pe-diverge/src/lib.rs
+@@ -30,7 +30,7 @@ pub mod msg;
+ pub mod returned;
+ pub mod storing;
+ 
+-pub use apart::{ApartAsk, ApartEvent, ApartOf, ApartPlayers, MAX_COPIES, Offered, Said, Word};
++pub use apart::{ApartAsk, ApartEvent, ApartOf, ApartPlayers, MAX_COPIES, Offered, Said, Unanswered, Word};
+ pub use bundle::{DiffKind, FaultBundle};
+ pub use cells::{CellAsk, CellEvent, Cells, CellsProof, Says, Want};
+ pub use counters::Counters;
+diff --git a/crates/pe-diverge/tests/joined.rs b/crates/pe-diverge/tests/joined.rs
+index 736372dbab4f83eb02c374a9fbbf177d3e534c28..d7101c21581ddf65a5b02b5f6ae1f1291dc38e62 100644
+--- a/crates/pe-diverge/tests/joined.rs
++++ b/crates/pe-diverge/tests/joined.rs
+@@ -2555,6 +2555,138 @@ fn what_is_told_of_single_things_before_the_tellers_own_return_is_in_doesn_t_cou
+     }
+ }
+ 
++/// What the second player tells the first one of `what`, as a game does.
++fn tells_as_in_a_game(t: &mut Two, mut came: Arrival, what: ObjectId) -> Frame {
++    use pe_seams::told::{Said, State, THINGS, state_hash};
++    let bodies: Vec<ObjectId> = came.ids.iter().copied().filter(|x| came.image.holds(*x)).collect();
++    came.image = came.image.only(&bodies).expect("it lies alone").0;
++    let bytes: Arc<[u8]> = [vec![THINGS], came.to_bytes().expect("physics with bytes")].concat().into();
++    let said = Said { hash: state_hash(&bytes), open: false, large: false };
++    let (who, at) = (t.theirs.me, came.at);
++    t.mine.r.hear(who, at, what, Some(said)).expect("it counts");
++    t.mine.r.hear_state(State { at, what, bytes }).expect("sound");
++    at
++}
++
++/// (Point 9, @chunks-reviewer, @engine-architect) A crate lies in a place of the first one's return. After that frame the second one has thrown it 40 m away, to where the first one isn't, and tells them: before the return
++/// goes in, while its last steps are made, or once it is in. As long as theirs isn't in, the crate stays where the return has it, since they may tell of a world that is over. A moment after theirs is in, it lies where they
++/// threw it. Nobody tells it a second time. Not if the link to them is only gone, which says nothing of their return.
++/// Red with the word dropped, with what goes as the return goes in forgotten, and with whoever has no link taken for one whose return is in.
++#[test]
++fn what_was_told_before_the_tellers_own_return_goes_in_once_that_is() {
++    #[derive(Clone, Copy, Debug, PartialEq)]
++    enum Told {
++        Before,
++        Meanwhile,
++        Unsaid,
++        Said,
++    }
++    let what = oid(40);
++    let level = genesis(&TestKeys::new(7, 2)).places().cell(oid(LEFT)).expect("it lies there").level;
++    for told in [Told::Before, Told::Meanwhile, Told::Unsaid, Told::Said] {
++        let lacks = [Some(CellKey { level, c: [-3, -2, -2] }), None];
++        let [mut t, mut other] = [94.0, 135.0].map(|x| {
++            let more = |w: &mut World, k: MemberKey| crate_at(w, 40, None, k, x);
++            two_without(lacks, more, |by_a, by_b| {
++                [vec![push(by_a, 90, LEFT, [6.0, 0.0, 0.0])], vec![push(by_b, 84, LEFT, [0.0, 0.0, 1.0])]]
++            })
++        });
++        let notes = [t.mine.noted(), t.theirs.noted()];
++        let x_of = |t: &Two| t.mine.world().store().get::<Transform>(what).map(|t| t.pos[0]);
++        let thrown = |t: &Two| x_of(t).is_some_and(|x| x > 130.0);
++        // As long as somebody's return isn't in nothing settles.
++        t.mine.settles = Some(MEET);
++        t.mine.r.is_heard_again(t.theirs.me, Frame(MEET));
++        let mut tells = |t: &mut Two| {
++            let k = t.mine.r.frame().0 - 10;
++            other.theirs.to(k + 10);
++            let mut came = other.theirs.r.things_at(Frame(k), [what]).expect("a state is kept");
++            (came.named, came.tellers) = (Some(what), vec![t.theirs.me]);
++            tells_as_in_a_game(t, came, what);
++        };
++        if told == Told::Before {
++            tells(&mut t);
++            let f = t.mine.r.frame().0 + 10;
++            t.mine.to(f);
++            assert!(thrown(&t), "{told:?}: it tests nothing");
++        }
++        let both = goes_in_while(&mut t, &notes, Is::Again, false, |t| {
++            if told == Told::Meanwhile {
++                tells(t);
++            }
++        });
++        let c = t.theirs.world().places().cell(what).expect("the other one has it");
++        assert!(both.contains(&c), "{told:?}: it tests nothing");
++        if told == Told::Unsaid {
++            tells(&mut t);
++        }
++        let not_in: BTreeSet<MemberKey> = [t.theirs.me].into();
++        // The driver says who it is in each tick, and for ten seconds nothing comes of the word.
++        let goes_on = |t: &mut Two, not_in: &BTreeSet<MemberKey>, linked: &[MemberKey], secs: u64| {
++            let f = t.mine.r.frame().0;
++            (f + 1..=f + secs * 60).find(|f| {
++                t.mine.r.others_not_in(not_in.clone());
++                Returns::looks_at_words_again(&mut t.mine.r, linked);
++                t.mine.to(*f);
++                thrown(t)
++            })
++        };
++        let who = t.theirs.me;
++        assert_eq!(goes_on(&mut t, &not_in, &[who], 1), None, "{told:?}: theirs isn't in");
++        if told == Told::Said {
++            tells(&mut t);
++        }
++        assert_eq!(goes_on(&mut t, &not_in, &[who], 5), None, "{told:?}: theirs isn't in");
++        assert!(x_of(&t).is_some_and(|x| (90.0..100.0).contains(&x)), "{told:?}: as the return has it: {:?}", x_of(&t));
++        // Whoever has no link isn't asked any more, and isn't in for that.
++        assert_eq!(goes_on(&mut t, &BTreeSet::new(), &[], 5), None, "{told:?}: they only have no link");
++        let since = t.mine.r.frame().0;
++        let came = goes_on(&mut t, &BTreeSet::new(), &[who], 10);
++        assert!(
++            came.is_some_and(|f| f < since + 6 * 60),
++            "{told:?}: it is lost: {came:?} since {since}, {:?}",
++            x_of(&t)
++        );
++        let f = t.mine.r.frame().0 + 90;
++        t.mine.to(f);
++        assert!(thrown(&t), "{told:?}: it stays there");
++    }
++}
++
++/// (Point 9, `l46-1107a`) What somebody told by their world of before, and takes back once their own return is in, is never here: a crate that the first one's side had deleted isn't back, not for a moment either. Red with the
++/// word looked at as soon as theirs is in.
++#[test]
++fn what_is_taken_back_once_the_tellers_return_is_in_never_comes() {
++    let deleted = oid(40);
++    let level = genesis(&TestKeys::new(7, 2)).places().cell(oid(LEFT)).expect("it lies there").level;
++    let more = |w: &mut World, k: MemberKey| crate_at(w, 40, None, k, 94.0);
++    let lacks = [Some(CellKey { level, c: [-3, -2, -2] }), None];
++    let mut t = two_without(lacks, more, |by_a, by_b| {
++        let id = Target::Existing(deleted);
++        let a = vec![edit(by_a, 80, Op::Delete { id }), push(by_a, 90, LEFT, [6.0, 0.0, 0.0])];
++        [a, vec![push(by_b, 84, LEFT, [0.0, 0.0, 1.0])]]
++    });
++    let notes = [t.mine.noted(), t.theirs.noted()];
++    let (c, who) = (t.theirs.world().places().cell(deleted).expect("the other one has it"), t.theirs.me);
++    t.mine.settles = Some(MEET);
++    t.mine.r.is_heard_again(who, Frame(MEET));
++    assert!(goes_in(&mut t, &notes, Is::Again, false).contains(&c), "it tests nothing");
++    let now = t.mine.r.frame().0;
++    t.theirs.to(now);
++    let came = word_of(&t, c, deleted, now);
++    let at = tells_as_in_a_game(&mut t, came, deleted);
++    for n in 1..=600 {
++        // Theirs is in after five seconds, and a second later they take back what isn't so any more.
++        t.mine.r.others_not_in((n < 300).then_some(who).into_iter().collect());
++        Returns::looks_at_words_again(&mut t.mine.r, &[who]);
++        if n == 360 {
++            t.mine.r.hear(who, at, deleted, None).expect("it counts");
++        }
++        t.mine.to(now + n);
++        assert_eq!(t.mine.state(deleted), None, "it is back, {n} frames after it was told");
++    }
++}
++
+ /// (Case 45, `l45-1175a`, @chunks-reviewer) The first one's return is in and the second one's isn't. They give a place that both did something in as a guess, from their world of before: here it stays as it is, for certain,
+ /// also if they give it with all that lies in it, and in a place that is lacking here the same guess comes in. What they give for certain goes in all the same, and once their return is in so does a guess.
+ /// Red with the guess taken in whatever is here: the crate lay as they had it, and the place was a guess.
+diff --git a/crates/pe-net/src/core.rs b/crates/pe-net/src/core.rs
+index 6c7ad00157e730945386c3e2500b6a29cb5f6b10..f107a887964886f12553381352d51dec6860db49 100644
+--- a/crates/pe-net/src/core.rs
++++ b/crates/pe-net/src/core.rs
+@@ -1559,8 +1559,8 @@ impl Core {
+         let redial = self.redials.values().map(|r| r.until.map_or(r.next, |u| r.next.min(u))).min();
+         let ping = (!self.conns.is_empty()).then_some(self.next_ping);
+         let t_degraded = self.cfg.t_degraded;
+-        let degraded =
+-            self.conns.values().filter(|c| c.state == LinkState::Up).map(|c| c.heard_at.plus(t_degraded)).min();
++        let up = self.conns.values().filter(|c| !c.closed && c.state == LinkState::Up);
++        let degraded = up.map(|c| c.heard_at.plus(t_degraded)).min();
+         let t_welcome = self.cfg.t_welcome;
+         let welcome = self
+             .conns
+@@ -2291,9 +2291,11 @@ impl Core {
+             }
+         }
+         let Some(c) = self.conns.get_mut(&h) else { return };
+-        // Link states (6.5): anything received keeps a link Up; `T_degraded` of silence makes it Degraded.
++        // Link states (6.5): anything received keeps a link Up; `T_degraded` of silence makes it Degraded. One that is closed says
++        // nothing more: while it drains, another may have taken its place (6.2), and its silence would pass for that one's. That one
++        // is up and stays so, so nothing took it back, and the app counted the player as unheard for as long as the link stood.
+         let rx = c.q.stats().udp_rx.datagrams;
+-        if rx != c.rx_seen {
++        if rx != c.rx_seen && !c.closed {
+             c.rx_seen = rx;
+             c.heard_at = now;
+             if c.state == LinkState::Degraded
+@@ -2303,6 +2305,7 @@ impl Core {
+                 self.events.push(NetEvent::LinkUp { peer });
+             }
+         } else if c.state == LinkState::Up
++            && !c.closed
+             && now >= c.heard_at.plus(self.cfg.t_degraded)
+             && let Some(peer) = c.peer
+         {
+diff --git a/crates/pe-net/tests/core.rs b/crates/pe-net/tests/core.rs
+index 174a7d0d1f652530842fd0f2a03c73d4f77834bd..0ee33759d5291b4ccb34e77c46eaffe0df4a780f 100644
+--- a/crates/pe-net/tests/core.rs
++++ b/crates/pe-net/tests/core.rs
+@@ -2536,6 +2536,45 @@ fn what_an_established_link_owed_goes_on_the_duplicate_that_replaces_it() {
+     assert!(contests > 0, "no round exercised the duplicate contest");
+ }
+ 
++/// (Point 24, `l45-1417a`) Two members on a long line dial each other at about the same time: the first connection brings the link up, then the
++/// other one takes its place. The first is closed and drains for some seconds more, in which it hears nothing. That says nothing of the link, which
++/// is up at both to the end. Red before: a second later the app was told that the link is quiet, and never that it is up again, so it answered
++/// nothing that this player asked for, for ten minutes.
++#[test]
++fn a_link_that_took_another_s_place_isn_t_quiet_with_it() {
++    let mut net = Net::new();
++    net.delay_ms = 400;
++    let one = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
++    let two = net.add(2, "10.0.0.2:4433", true, "pe 0.1");
++    // Of two connections the one that the lower key dialled stays.
++    let (m, d) = if net.nodes[one].key < net.nodes[two].key { (one, two) } else { (two, one) };
++    let (km, kd, at_m, at_d) = (net.nodes[m].key, net.nodes[d].key, net.nodes[m].addr, net.nodes[d].addr);
++    let now = net.now;
++    net.nodes[d].core.dial_member(now, km, &[at_m]);
++    // The first dial is on its way, and not up yet.
++    run_admitting(&mut net, m, d, 1_000);
++    let now = net.now;
++    net.nodes[m].core.dial_member(now, kd, &[at_d]);
++    run_admitting(&mut net, m, d, 15_000);
++    let of = |i: usize, p: PeerId| -> Vec<&NetEvent> {
++        let link = |e: &&NetEvent| {
++            [NetEvent::LinkUp { peer: p }, NetEvent::LinkDegraded { peer: p }, NetEvent::LinkDown { peer: p }]
++                .contains(e)
++        };
++        net.nodes[i].events.iter().filter(link).collect()
++    };
++    let (at_m, at_d) = (of(m, kd), of(d, km));
++    let ups = |of: &[&NetEvent]| of.iter().filter(|e| matches!(e, NetEvent::LinkUp { .. })).count();
++    assert!(
++        ups(&at_m).max(ups(&at_d)) > 1,
++        "nothing took the first one's place, so it tests nothing: {at_m:?} / {at_d:?}"
++    );
++    for (i, peer, events) in [(m, kd, &at_m), (d, km, &at_d)] {
++        assert_eq!(net.nodes[i].core.link(peer).state, LinkState::Up, "{events:?}");
++        assert_eq!(events.last(), Some(&&NetEvent::LinkUp { peer }), "{events:?}");
++    }
++}
++
+ #[test]
+ fn what_a_redial_that_gives_up_held_is_counted_dropped() {
+     let (mut net, a, b) = members_with(redialling(5_000));
+diff --git a/crates/pe-replica/src/replica/cells.rs b/crates/pe-replica/src/replica/cells.rs
+index 8d97df07bf14e8965332b433b48a8c4dad622063..718bba5710d814f5ec107e46d8d8dee510c340c9 100644
+--- a/crates/pe-replica/src/replica/cells.rs
++++ b/crates/pe-replica/src/replica/cells.rs
+@@ -782,8 +782,8 @@ impl Arrivals {
+     /// The first time a guess says nothing either of what is `right` with it: it came before anything of the return was in, from whoever may still have the world of before, and would go over what that brings as it is
+     /// stepped up to the present (case 45, `l45-1195a`: 209 places 0.2 s before the return was planned, and nobody settled anything for four minutes; @step4-scripts). What is lacking stays.
+     ///
+-    /// What came without a place the first time goes as a whole if it is about something that is `known`: what somebody told of single things, and what this player had decided that counts. It goes in again if it is
+-    /// told otherwise, or anew.
++    /// What came without a place the first time goes as a whole if it is about something that is `known`: what somebody told of single things, and what this player had decided that counts. Gives those: what was told is
++    /// looked at once more when whoever told it has their own return in ([`super::telling`]).
+     pub(super) fn leave_out(
+         &self,
+         from: Frame,
+@@ -792,7 +792,8 @@ impl Arrivals {
+         same: &dyn Fn(&Arrival, ObjectId) -> bool,
+         known: &ByReturn<'_>,
+         right: &dyn Fn(&Arrival) -> BTreeSet<CellKey>,
+-    ) {
++    ) -> Vec<Arc<Arrival>> {
++        let mut told = Vec::new();
+         let mut by = self.0.write().unwrap_or_else(|e| e.into_inner());
+         // It happens once as somebody goes over to the others', and may change any of them.
+         by.cells.take();
+@@ -803,7 +804,11 @@ impl Arrivals {
+                     return Some(a);
+                 }
+                 if a.cells.is_empty() {
+-                    return (out.once_more || !known.is_about(&a)).then_some(a);
++                    if out.once_more || !known.is_about(&a) {
++                        return Some(a);
++                    }
++                    told.push(a);
++                    return None;
+                 }
+                 let mut right = if a.guess && !out.once_more { right(&a) } else { BTreeSet::new() };
+                 let cells = if right.is_empty() {
+@@ -822,6 +827,7 @@ impl Arrivals {
+                 Some(Arc::new(Arrival { replaces: true, ..Arrival::clone(&left) }))
+             }));
+         }
++        told
+     }
+ 
+     /// Whether this very cell came in at a frame that `is`, and if so, whether with all in it. It costs how often it came.
+@@ -1015,7 +1021,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
+     /// before what the live history may go back to is stepped beside it, as a late entry from there is, where re-runs are on.
+     pub fn arrive(&mut self, mut a: Arrival) -> Result<(), ArriveError> {
+         self.may_begin_at(a.at)?;
+-        // What this machine woke itself stays, as in [`Arrivals::leave_out`]. What is told of single things doesn't, as there: whoever tells it may not have their own return in yet.
++        // What this machine woke itself stays, as in [`Arrivals::leave_out`]. What is told of single things doesn't, as there: whoever tells it may not have their own return in yet. It is looked at once more when they have
++        // ([`Self::looks_at_words_again`]).
+         if a.cells.is_empty() && self.is_known_by_return(&a) {
+             return Ok(());
+         }
+diff --git a/crates/pe-replica/src/replica/joined.rs b/crates/pe-replica/src/replica/joined.rs
+index 6fd8c04f3d7342e62b6bbcd012c4747a4556a267..52dc9c875d78627641dd1328863515ebbf927581 100644
+--- a/crates/pe-replica/src/replica/joined.rs
++++ b/crates/pe-replica/src/replica/joined.rs
+@@ -179,13 +179,14 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
+     /// The first time that goes for what was said of them from afar too, and for everybody's word since then: not all of theirs is in any more, and they are to be asked again. And for all that was told of single
+     /// things that lie there or went, by others or by this player, who had decided of a guess that their version counts: a box that somebody had deleted while they were apart was back for everybody by
+     /// what another one had told of it before their own return was in (`l46-1107a`, @provenance-eng, @engine-architect, @domain-eng).
+-    pub(super) fn leave_out(&self, j: &Joined<World>, out: LeavesOut<'_>) {
++    pub(super) fn leave_out(&mut self, j: &Joined<World>, out: LeavesOut<'_>) {
+         let state = j.state();
+         let same = |a: &Arrival, x| lies_the_same(&state, a, x);
+         let known = ByReturn::of(&state.0, out.cells);
+         let right = |a: &Arrival| super::cells::certain_in(&state.0, a);
+-        self.cells.arrivals.leave_out(j.at, out, |c| j.base.world.here().has(c), &same, &known, &right);
++        let told = self.cells.arrivals.leave_out(j.at, out, |c| j.base.world.here().has(c), &same, &known, &right);
+         if !out.once_more {
++            self.words_wait_for_theirs(j.at, &told, &|x| known.has(x));
+             self.cells.arrivals.far().leave_out(j.at, out.cells, &|x| known.has(x));
+             self.cells.arrivals.ended().leave_out(j.at, &known);
+         }
+diff --git a/crates/pe-replica/src/replica/returning.rs b/crates/pe-replica/src/replica/returning.rs
+index 80e7463b7239d11fe4883b59a4c0a75fe006a0d6..f55bd375cea091a64b6978bfadefc410f6cc8eef 100644
+--- a/crates/pe-replica/src/replica/returning.rs
++++ b/crates/pe-replica/src/replica/returning.rs
+@@ -629,6 +629,10 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W>
+         self.returned = was.map(|(cells, world, _)| (cells, world, Some(who)));
+     }
+ 
++    fn looks_at_words_again(&mut self, linked: &[MemberKey]) {
++        ReplicaImpl::looks_at_words_again(self, linked);
++    }
++
+     fn others_may_be_out(&mut self, on: bool) {
+         self.others_out = on;
+     }
+diff --git a/crates/pe-replica/src/replica/telling.rs b/crates/pe-replica/src/replica/telling.rs
+index 72af6eac7f9af93e192d388f7891125b504fa386..5dae34dff38dcf9cc3cbede0bcfab612477b792a 100644
+--- a/crates/pe-replica/src/replica/telling.rs
++++ b/crates/pe-replica/src/replica/telling.rs
+@@ -79,6 +79,10 @@ const WAITS_ITS_TURN: u64 = 4;
+ const HEARD_S: f64 = 600.0;
+ /// How long what went in stays while the state of a word that comes before it is on its way, in seconds. Mostly that takes a few tenths of one.
+ const COMES_WITHIN_S: u64 = 3;
++/// So long after somebody's return is in, what they told by their world of before is taken back, seconds ([`ReplicaImpl::looks_at_words_again`]).
++const TAKES_BACK_S: u64 = 3;
++/// For so long after its frame a word waits for that. Whoever has none in by then is asked no more (`alike::WITHIN` in pe-app, 180 s).
++const THEIRS_WITHIN_S: u64 = 200;
+ 
+ /// Nobody's frame is this far ahead of another's.
+ const FAR_AHEAD: u64 = 1_200;
+@@ -553,6 +557,11 @@ pub(crate) struct Telling {
+     anew_first: BTreeSet<(Frame, ObjectId)>,
+     /// What was heard as of a frame after this one waits ([`ReplicaImpl::puts_words_aside`]), and all that does.
+     aside: (Option<Frame>, BTreeSet<(Frame, ObjectId)>),
++    /// What was told and counts as got, though nothing of it went in: a return of this player's knows the thing, and nobody who tells it has theirs in yet ([`ReplicaImpl::is_known_by_return`]). `None` for as long as
++    /// that is so, and then the frame from which on it is looked at once more ([`ReplicaImpl::looks_at_words_again`]).
++    for_theirs: BTreeMap<(Frame, ObjectId), Option<Frame>>,
++    /// When those were last looked through.
++    theirs_looked: Frame,
+     pub(super) counts: TellCounts,
+     /// Who told something of a frame that is over ([`ReplicaImpl::is_over`]) since that was last asked for: how much, and the first such frame.
+     late: BTreeMap<MemberKey, (u64, Frame)>,
+@@ -1015,6 +1024,8 @@ impl Telling {
+         let open = |at: Frame, m: &MemberKey| self.settled_by.get(m).is_some_and(|f| at > *f) && counts(m, at);
+         let mut old = self.heard.range(..from);
+         let heard_to = old.find(|((at, _), by)| by.keys().any(|m| open(*at, m))).map_or(oldest, |((at, _), _)| *at);
++        // What waits for somebody's return is looked at once more, and has to be here then.
++        let heard_to = self.for_theirs.first_key_value().map_or(heard_to, |((at, _), _)| heard_to.min(*at));
+         let heard_from = (heard_to, ObjectId::from_u128(0));
+         self.heard_from = self.heard_from.max(heard_to);
+         self.summed = self.summed.max(oldest);
+@@ -2031,6 +2042,85 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+     }
+ 
++    /// A return goes in as of `from`, and what was `told` of single things that it knows goes with the world of before ([`super::cells::Arrivals::leave_out`]). So does what was told from afar of what it `knows`. But for
++    /// what this player had decided, all of it waits for those who told it, as what comes from now on does.
++    pub(super) fn words_wait_for_theirs(
++        &mut self,
++        from: Frame,
++        told: &[Arc<Arrival>],
++        knows: &dyn Fn(ObjectId) -> bool,
++    ) {
++        let t = &mut self.telling;
++        let told = told.iter().filter(|a| a.tellers.iter().any(|m| Some(*m) != t.me));
++        // As it was before a step it is told as of the next one.
++        let words = told.flat_map(|a| [a.at, a.at.next()].map(|at| Some((at, a.named?)))).flatten();
++        let words: Vec<(Frame, ObjectId)> = words.filter(|of| t.taken.contains_key(of)).collect();
++        let afar = t.from_afar.range((from, ObjectId::from_u128(0))..).filter(|(_, x)| knows(*x)).copied();
++        let afar: Vec<(Frame, ObjectId)> = afar.collect();
++        t.for_theirs.extend(words.into_iter().chain(afar).map(|of| (of, None)));
++    }
++
++    /// [`pe_seams::returning::Returns::looks_at_words_again`]. Not at once: what somebody told by their world of before they take back only after theirs is in, and a deleted crate would be back for a moment. If all who
++    /// told it have left, nobody has it any more in a world that counts, so it stays as it is. It does too once it is from too long ago: nobody is asked for longer whether theirs is in.
++    ///
++    /// The oldest first and some each time, as in [`Self::puts_words_aside`].
++    pub(super) fn looks_at_words_again(&mut self, linked: &[MemberKey]) {
++        let rate = u64::from(self.world.settings().rate.hz());
++        let (now, seconds) = (self.frame, |n: u64| n * rate);
++        let is_said = self.leaves_out_now().is_none() && !matches!(self.returned, Some((.., None)));
++        if self.telling.for_theirs.is_empty() || !is_said || now.0.abs_diff(self.telling.theirs_looked.0) < rate / 4 {
++            return;
++        }
++        self.telling.theirs_looked = now;
++        let not_in = self.returned.as_ref().and_then(|(.., not_in)| not_in.clone()).unwrap_or_default();
++        let members: BTreeSet<MemberKey> =
++            self.world.pe_world().map(|w| w.member_list().present.into_iter().collect()).unwrap_or_default();
++        let (mut all, mut due) = (std::mem::take(&mut self.telling.for_theirs), Vec::new());
++        all.retain(|of, at| {
++            // What was taken back meanwhile is over.
++            let Some(hash) = self.telling.taken.get(of) else { return false };
++            let mut who = who_says(&self.telling, *of, *hash);
++            who.retain(|m| members.contains(m));
++            if who.is_empty() || of.0.0.saturating_add(seconds(THEIRS_WITHIN_S)) < now.0 {
++                return false;
++            }
++            if !who.iter().any(|m| linked.contains(m) && !not_in.contains(m)) {
++                *at = None;
++                return true;
++            }
++            let from = *at.get_or_insert(Frame(now.0 + seconds(TAKES_BACK_S)));
++            due.extend((now >= from).then_some((*of, *hash)));
++            true
++        });
++        let until = due.first().map_or(Frame(0), |((f, _), _)| Frame(f.0 + 2 * RERUN_FEED_AHEAD));
++        due.retain(|((f, _), _)| *f <= until);
++        due.iter().for_each(|(of, _)| _ = all.remove(of));
++        self.telling.for_theirs = all;
++        for ((at, what), hash) in due {
++            // What can't be stepped any more stays as it is.
++            if self.may_begin_at(Frame(at.0.saturating_sub(1))).is_err() {
++                continue;
++            }
++            self.telling.taken.remove(&(at, what));
++            self.telling.from_afar.remove(&(at, what));
++            let _ = self.take_heard(at, what);
++            // If it makes no sense here even so, it goes on counting as got, or nothing between the two would ever settle.
++            let is_passed = |t: &Telling| {
++                let mut of = t.says_of((at, what)).filter(|(_, said)| said.hash == hash);
++                of.any(|(m, _)| t.passed_over.contains(&(at, what, *m)))
++            };
++            let waits = |t: &Telling| {
++                t.uncaused.contains_key(&(at, what))
++                    || t.anew_first.contains(&(at, what))
++                    || t.aside.1.contains(&(at, what))
++            };
++            if !self.telling.taken.contains_key(&(at, what)) && !waits(&self.telling) && is_passed(&self.telling) {
++                self.telling.pass_over(at, what, Vec::new(), Some(hash));
++                self.telling.taken.insert((at, what), hash);
++            }
++        }
++    }
++
+     fn take_heard(&mut self, at: Frame, what: ObjectId) -> Result<(), HearError> {
+         if at > self.frame {
+             self.telling.ahead.insert((at, what));
+@@ -2341,6 +2431,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
+         }
+         self.telling.awaited.remove(&(at, what));
+         if let Some((hash, came)) = now {
++            let waits = matches!(&came, Came::Things(a, _) | Came::Before(a) if self.is_known_by_return(a));
++            if waits {
++                self.telling.for_theirs.insert((at, what), None);
++            } else {
++                self.telling.for_theirs.remove(&(at, what));
++            }
+             if let Came::Things(a, None) = &came
+                 && self.lies_far(a)
+             {
+diff --git a/crates/pe-seams/src/returning.rs b/crates/pe-seams/src/returning.rs
+index 57208ee1c5f3ce63d5b67e1be27a9be200668dcc..3b457e37c14179bcbf8c63bc53e0c807921716fe 100644
+--- a/crates/pe-seams/src/returning.rs
++++ b/crates/pe-seams/src/returning.rs
+@@ -405,8 +405,12 @@ pub trait Returns {
+     }
+     /// This world and `who`'s are put together, and all of it has been stepped again.
+     fn is_together(&mut self, who: &MemberKey);
+-    /// This player's return may be in, and that of `who` isn't yet: what they alone tell of single things that it knows doesn't count.
++    /// This player's return may be in, and that of `who` isn't yet: what they alone tell of single things that it knows doesn't count for now ([`Self::looks_at_words_again`]).
+     fn others_not_in(&mut self, _who: BTreeSet<MemberKey>) {}
++    /// After [`Self::others_not_in`], and as often. What was told of single things and didn't count is looked at once more a moment after one of those who tell it has theirs in: what they still say then goes by the world that
++    /// both came to, and goes in like any word. Nobody would tell it a second time, and a thing that somebody had thrown out of the return's places meanwhile was nowhere here (@chunks-reviewer). Whoever isn't among the
++    /// `linked` can't have said that theirs is in.
++    fn looks_at_words_again(&mut self, _linked: &[MemberKey]) {}
+     /// Whether this player's return is in and somebody else's isn't, or can't be told yet: for as long as it may take, a guess that anybody gives takes the place of nothing that is right here. It never knows better
+     /// than what the return brought, and what is wrong here all the same is put right by whoever has it for certain. So it goes on longer than [`Self::others_not_in`] does (@engine-architect).
+     fn others_may_be_out(&mut self, _on: bool) {}
+diff --git a/docs/spec/divergence.md b/docs/spec/divergence.md
+index 42cfec0d3f166d2b61686645b110d94001c6e3b1..50c5a2a83c33ca22552e4f7f7e432bc29e5dda9a 100644
+--- a/docs/spec/divergence.md
++++ b/docs/spec/divergence.md
+@@ -1704,8 +1704,12 @@ its own: the driver asks, steps and puts in what it says. Why it comes out right
+     What somebody tells of them after this player's return is in, but before their own is, doesn't count either (`Returns::others_not_in`): the returns of slow machines go in up to half a minute apart. Who that
+     is this player knows from asking for what their return came to (`alike.rs`), for a minute at most. They are asked each second, and say it at once, though something is stepped again there: that alone had taken half a minute (`l46-1107a`), and all that they told meanwhile
+     would have been lost (@chunks-reviewer). [not run yet: `what_is_told_of_single_things_before_the_tellers_own_return_is_in_doesn_t_count`]
+-    **Known limit** [for v0.4.0]: what was right of it isn't told again, so a ball that somebody throws to where only this player is, in those very seconds, can be gone. [not run yet: `what_was_told_of_single_things_before_it_goes_in_doesn_t_count`,
+-    `what_was_decided_of_a_guess_before_a_return_doesn_t_count`]
++    [not run yet: `what_was_told_of_single_things_before_it_goes_in_doesn_t_count`, `what_was_decided_of_a_guess_before_a_return_doesn_t_count`]
++  - **What didn't count so isn't lost** (`ReplicaImpl::looks_at_words_again`; @chunks-reviewer, @engine-architect). It counts as got, and whoever told it doesn't tell it a second time; but some of it may be right: a ball that they
++    threw out of the return's places meanwhile would be nowhere. So it is remembered, and looked at once more, like any word, 3 s after one of those who tell it has theirs in. By then they have taken back what isn't so in the
++    world that both came to, so a deleted box isn't back for a moment either. Nobody waits for it: what the return brought is there all the time, and everything goes on settling as before.
++    Nothing comes of a word if all who told it have left, nor 200 s after its frame, nor if that frame can't be stepped again any more. Whoever only has no link isn't taken for one whose return is in.
++    [not run yet: `what_was_told_before_the_tellers_own_return_goes_in_once_that_is`, `what_is_taken_back_once_the_tellers_return_is_in_never_comes`]
+   - **Nor does what comes along with another place.** An answer brings whatever is held to something in its places, wherever that lies, and with the largest places nearly all there is around somebody.
+     Those are no places of a return, so an answer about eight of them alone brought a deleted tower back two seconds after the return was in, and again each time those steps were made anew (case 4,
+     `l4-741-p4`, `l4-739d`). So whatever is held to something in a place that is left out stays away with its own place, which is asked for again (`Arrival::but_all_in`); of a floor, or a
+diff --git a/docs/spec/transport.md b/docs/spec/transport.md
+index 4fdf992ff6b58c0892512d2ca13eb4fd2e48ef29..961023abacb6fe42931d505c6c982e87e2638b6e 100644
+--- a/docs/spec/transport.md
++++ b/docs/spec/transport.md
+@@ -1006,7 +1006,8 @@ its frame this way (seam S3).
+ ### 6.5 Link states
+ 
+ - **The states:** Connecting, Confirmed (handshake confirmed), Welcomed, Up, Degraded (nothing heard for
+-  `T_degraded`), Down (idle for `T_idle`, or closed).
++  `T_degraded`), Down (idle for `T_idle`, or closed). A connection that is closed and drains says none of these: another one may have taken its place (6.2),
++  and that one's state counts.
+ - **Keep-alive:** a QUIC PING after `T_keepalive` with nothing received [S quinn-proto: the timer restarts on
+   each packet received, not sent]. In an outage it is the probe of a link with nothing else to send.
+ - **The outage probe** (@ticket:primordial-engine/pe-net-recover-within-1-s-after-a-link-outage-qu,
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])
+diff --git a/scripts/tier2_explained.txt b/scripts/tier2_explained.txt
+index 31d66bcbc0dcf097cccb9aaa2ee866a8549ad0f4..356589e81acc17dc0e21d6b2ccf457c1de0f4252 100644
+--- a/scripts/tier2_explained.txt
++++ b/scripts/tier2_explained.txt
+@@ -33,8 +33,3 @@
+ 51837569205 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's own push (public c7d48a008), two faults. On linux-x64, linux-arm64 and macos-arm64, pe-replica's two three_parts tests in tests/telling.rs, which came with regions: with seed 3 a box that one player has only as an old copy is missing for another at frame 529. Regions are off on main unless a game is started with PE_REGIONS or --range; the repair is part of what switches them on. On macos-arm64 only, the four tests of pe-shader's tests/apart.rs: they build pe-shader-read for Linux whatever the system is ("no static build"), and the sandbox it runs in exists only for Windows and Linux. The landing that adds this line leaves them out elsewhere. They aren't named in tests=, so that they still block if they fail in a later run.
+ 51932568069 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's nightly run (public 1cdfeaa6e, main bbfc9fbc2), the same tree as 51888087637. On all four platforms pe-replica's two three_parts tests in tests/telling.rs are red (others-debug), both with "seed 1: 12 of 70 were too far away", as in 51888087637 and 51837569205. They came with regions, which are off on main unless a game is started with PE_REGIONS or --range; the repair is part of what switches them on. On macos-arm64 only, pe-app's test that sessions leave no thread behind counted 20 threads as the 23rd session opened, where 19 are allowed (18 and one that a session has only while it opens), and 18 again after it, with no child process left: one thread too many for a moment, and none stays. It passed there on the same tree in 51888087637. The digests are the same on all four. That thread test isn't named in tests=, so that it still blocks if it fails in a later run.
+ 52001556368 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's own push (public b206c65aa, main 5153f2278). On all four platforms only pe-replica's two three_parts tests in tests/telling.rs are red (others-debug), both with "seed 1: 12 of 70 were too far away", as in 51932568069, 51888087637 and 51837569205. They came with regions, which are off on main unless a game is started with PE_REGIONS or --range; the repair is part of what switches them on. GitHub gave the macos-arm64 job no runner at first, so that job was started again (attempt 2) and failed in the same two tests alone. GitHub no longer gives the other three jobs' notes for that attempt, so the line above can't cover this run by itself; their logs name the same two tests and no other. The digests are the same on all four.
+-52059066082 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's own push (public adaf6806f, main de03e9f40). On all four platforms only pe-replica's two three_parts tests in tests/telling.rs are red, both with "seed 1: 12 of 70 were too far away", as in 52001556368, 51932568069, 51888087637 and 51837569205. They came with regions, which are off on main unless a game is started with PE_REGIONS or --range; the repair is part of what switches them on. The line above doesn't cover this run by itself, probably because the windows-x64 job also notes two dumps of pe-shader-read.exe as errors, though no test of it failed.
+-52094454036 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's nightly run (public adaf6806f, main de03e9f40), the same tree as 52059066082. On all four platforms pe-replica's two three_parts tests in tests/telling.rs are red, both with "seed 1: 12 of 70 were too far away", as in 52059066082. On windows-x64 also pe-app's session::tests::a_home_at_rest_opens_at_rest (others-debug): 30 of the home's 31 things were asleep when its time was up. It was green on the same tree in 52059066082, and has run out of time on Windows in debug before (2026-12-25), so it is unsteady; it's on the list for v0.4.0.
+-52287298765 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's nightly run of 2026-12-28 (public adaf6806f, main de03e9f40), the same tree as 52059066082. On windows-x64, linux-x64 and linux-arm64 only pe-replica's two three_parts tests in tests/telling.rs are red (others-debug), as in that run; GitHub gave the macos-arm64 job no runner. The landing that adds this line switches regions on.
+-52507681105 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's nightly run of 2026-12-29 (public adaf6806f, main de03e9f40), the same tree as 52059066082. On windows-x64, linux-x64 and linux-arm64 only pe-replica's two three_parts tests in tests/telling.rs are red, both of regions, which are off there; macOS had no runner and was cancelled.
+-52734542199 tests=pe-replica::three_parts_that_tell_each_other_are_the_whole_world,pe-replica::three_parts_whose_copies_tell_too_are_the_whole_world -- main's nightly run of 2026-12-30 (public adaf6806f, main de03e9f40), the same tree as 52059066082, 52094454036, 52287298765 and 52507681105. On all four platforms only pe-replica's two three_parts tests in tests/telling.rs are red (others-debug), both with "seed 1: 12 of 70 were too far away", as in 52001556368 and the runs its line names. They came with regions, which are off on main unless a game is started with PE_REGIONS or --range; the landing that adds this line switches them on.
