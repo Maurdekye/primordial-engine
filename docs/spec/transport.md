@@ -1006,7 +1006,8 @@ its frame this way (seam S3).
 ### 6.5 Link states
 
 - **The states:** Connecting, Confirmed (handshake confirmed), Welcomed, Up, Degraded (nothing heard for
-  `T_degraded`), Down (idle for `T_idle`, or closed).
+  `T_degraded`), Down (idle for `T_idle`, or closed). A connection that is closed and drains says none of these: another one may have taken its place (6.2),
+  and that one's state counts.
 - **Keep-alive:** a QUIC PING after `T_keepalive` with nothing received [S quinn-proto: the timer restarts on
   each packet received, not sent]. In an outage it is the probe of a link with nothing else to send.
 - **The outage probe** (@ticket:primordial-engine/pe-net-recover-within-1-s-after-a-link-outage-qu,

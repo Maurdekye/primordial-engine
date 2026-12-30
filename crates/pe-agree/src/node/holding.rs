@@ -875,20 +875,28 @@ impl HoldsBack for Node {
         out
     }
 
+    fn held_after(&self, who: &MemberKey, chain: &ChainId, after: Option<u64>, most: usize) -> Vec<SignedEntry> {
+        let key = ChainKey { author: *who, chain: *chain };
+        let Some(c) = self.holding.chain(&key) else { return Vec::new() };
+        let from = after.map_or(0, |a| a.saturating_add(1));
+        c.held.range(from..).filter_map(|(_, (_, id))| self.log.get(&key, id)).take(most).cloned().collect()
+    }
+
     fn both_sides(
         &self,
         from: Frame,
         to: Frame,
         runs: &[(ChainId, u64, u64)],
     ) -> Option<BTreeMap<Frame, Vec<SignedEntry>>> {
-        let mut fold = self.fold.clone();
+        // Only with both sides' actions it is another one, and this is asked for single frames too.
+        let mut fold = std::borrow::Cow::Borrowed(&self.fold);
         let mut more: BTreeMap<Frame, Vec<SignedEntry>> = BTreeMap::new();
         for (m, a) in &self.holding.by {
             for (chain, c) in &a.chains {
                 let key = ChainKey { author: *m, chain: *chain };
                 for (_, first, last) in runs.iter().filter(|(of, ..)| of == chain) {
                     for e in c.held.range(first..=last).filter_map(|(_, (_, id))| self.log.get(&key, id)) {
-                        fold.insert(e);
+                        fold.to_mut().insert(e);
                         more.entry(e.entry.stamp).or_default().push(e.clone());
                     }
                 }
@@ -934,6 +942,11 @@ impl HoldsBack for Node {
     fn chains_of(&self, who: &MemberKey) -> Vec<(ChainId, u64)> {
         let keys: BTreeSet<ChainKey> = self.log.keys().into_iter().filter(|k| k.author == *who).collect();
         keys.into_iter().map(|k| (k.chain, self.linked_seq(&k))).collect()
+    }
+
+    fn said_ends(&self) -> Vec<(MemberKey, ChainId, u64, Frame)> {
+        let all = self.announced.iter().flat_map(|(who, (next, ends, _))| ends.iter().map(move |h| (who, next, h)));
+        all.map(|(who, next, h)| (*who, h.chain, h.seq, *next)).collect()
     }
 
     fn last_place(&self, chain: &ChainId, to: u64, below: Frame) -> Option<u64> {

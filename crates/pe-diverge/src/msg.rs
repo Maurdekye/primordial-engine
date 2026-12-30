@@ -259,7 +259,7 @@ pub enum Msg {
         /// An older copy will do: nobody has these cells as they are now. With `only_hashes` only how old it is is wanted.
         old: bool,
         /// (Regions, step S) To be stored by somebody who isn't there: of frame 0, for the newest that the giver has. It goes under a
-        /// tag of its own (30), so that it can be counted apart.
+        /// tag of its own (30), so that it can be counted apart. With `old`: for a merge much later, as of this frame if there still is a state of it.
         far: bool,
         /// What of a cube comes with it.
         zone: Zone,
@@ -1052,9 +1052,13 @@ impl Msg {
                 if n > MAX_CELLS {
                     return Err(DecodeError::TooMany);
                 }
-                let mut cells = Vec::with_capacity(n);
+                let (mut cells, mut named) = (Vec::with_capacity(n), BTreeSet::new());
                 for _ in 0..n {
                     let (cell, flags) = (r.cube()?, r.flags(3)?);
+                    // A large cube costs whoever answers all that is in it. Nobody asks for the same twice.
+                    if !named.insert((cell, flags & 1)) {
+                        return Err(DecodeError::Tag);
+                    }
                     let have = if flags & 2 != 0 { Some(r.hash()?) } else { None };
                     cells.push(CellAsk { cell, within: flags & 1 != 0, have });
                 }
@@ -2033,6 +2037,32 @@ mod tests {
         for (level, x) in [(65, 1), (64, 2), (66, 0), (-61, 0), (127, 0), (-60, i128::MAX), (3, i128::MIN)] {
             assert_eq!(ask(level, [x, 0, 0]), Err(DecodeError::Tag), "{level} {x}");
         }
+    }
+
+    /// The same place asked for twice in one message is refused; by itself and with all in it are two questions. Red with the second let in.
+    #[test]
+    fn a_place_asked_for_twice_is_refused() {
+        let zone =
+            Zone { centres: pe_seams::presence::Centres::of(pe_seams::Pos::ORIGIN, -5).expect("a place"), cells: 3 };
+        let ask = |asks: &[(CellKey, bool)]| {
+            let cells = asks.iter().map(|&(cell, within)| CellAsk { cell, within, have: None }).collect();
+            let (zone, root, guessed) = (zone.clone(), Hash::ZERO, Vec::new());
+            let m = Msg::CellsRequest {
+                at: at(),
+                root,
+                re: 7,
+                only_hashes: true,
+                old: false,
+                far: false,
+                zone,
+                cells,
+                guessed,
+                most: 0,
+            };
+            Msg::decode(&m.encode().expect("encodes")).map(|_| ())
+        };
+        assert_eq!(ask(&[(TOP, true), (TOP, false), (CELL, true)]), Ok(()));
+        assert_eq!(ask(&[(TOP, true), (CELL, true), (TOP, true)]), Err(DecodeError::Tag));
     }
 
     fn samples() -> Vec<Msg> {

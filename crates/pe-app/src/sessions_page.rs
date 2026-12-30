@@ -224,7 +224,7 @@ pub(crate) fn ago(now: u64, then: u64) -> String {
 const SLOTS: u32 = 0xb80;
 const MAX_CATALOGUE: usize = crate::session::MAX_DOMAINS
     + Shipped::ALL.len()
-    + MAX_VERSIONS
+    + 2 * MAX_VERSIONS
     + MAX_JOINS
     + pe_world::components::MAX_INVITED
     + crate::recent::MAX_RECENT
@@ -339,6 +339,8 @@ pub enum Action {
     OpenSaved(Version),
     /// Delete a saved version for good.
     DeleteSaved(Version),
+    /// Delete what is kept for a merge later.
+    DeleteLog(std::path::PathBuf),
     /// A press on the card of two histories.
     Joining(Matter, Press),
     /// What putting this version's place back would change.
@@ -423,6 +425,8 @@ pub struct SessionsPage {
     connected: Vec<(u32, crate::session::Connected)>,
     /// The saved versions as last shown, each with its slot.
     versions: Vec<(u32, Listed)>,
+    /// What is kept for a merge beside them, the same.
+    logs: Vec<(u32, crate::home::kept::Listed)>,
     /// Whose card has which slot, and the button that is held and how far, in percent.
     joins: Vec<(u32, Matter)>,
     /// Those that wait for a yes, and the button for all of them, if there are several.
@@ -476,6 +480,7 @@ impl Default for SessionsPage {
             lan: Vec::new(),
             connected: Vec::new(),
             versions: Vec::new(),
+            logs: Vec::new(),
             joins: Vec::new(),
             all: None,
             ready: None,
@@ -759,6 +764,21 @@ impl SessionsPage {
                 Health::Newer => Some("Saved by a newer version of the game. Update to open it".into()),
             };
             said.extend(health);
+            if v.about.whose == Whose::Own {
+                use crate::home::apart::Later;
+                let later = match v.later {
+                    Later::Unsaid => None,
+                    Later::Can => Some("Can be merged later"),
+                    Later::WithTheirs => Some("Can be merged later, together with what an admin there has kept"),
+                    Later::Lacks => Some("Can't be merged: some of what was done is missing"),
+                    Later::CameAfter => {
+                        Some("Can't be merged: your world began after the others were cut off from each other")
+                    }
+                    Later::Newer => Some("A newer version of the game can merge it"),
+                    Later::Unreadable => Some("Can't be merged: what's needed for it is damaged"),
+                };
+                said.extend(later.map(String::from));
+            }
             let who: Vec<String> = v.about.people.iter().map(|p| crate::player_name::dress(&p.1)).collect();
             if let Some((last, rest)) = who.split_last().filter(|_| v.about.whose == Whose::Others) {
                 let and = if rest.is_empty() { String::new() } else { format!("{} and ", rest.join(", ")) };
@@ -813,6 +833,45 @@ impl SessionsPage {
         self.versions.iter().flat_map(of_a_place).collect()
     }
 
+    /// What is kept on this PC beside the versions, so that they can be merged later, each with whom it is for, its size and Delete, which asks first.
+    fn log_rows(&self, ctx: &Ctx) -> Vec<Row> {
+        let row = |(i, l): &(u32, crate::home::kept::Listed)| {
+            let id = VERSION_DELETE + i;
+            let asked = self.confirm.is_some_and(|(c, until)| c == id && ctx.now_unix <= until);
+            let label = if l.label.is_empty() { "A domain" } else { &l.label };
+            let who: Vec<String> = l.out.iter().map(|k| crate::leave::player(*k)).collect();
+            let names = match who.split_last() {
+                Some((last, [])) => last.clone(),
+                Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+                None => "somebody".into(),
+            };
+            let were = if who.len() > 1 { "were" } else { "was" };
+            use crate::home::kept::Why;
+            let what = match l.why {
+                Why::Unreadable => "It can't be read".into(),
+                Why::Own => "Your game closed while you were cut off. This can be merged later".into(),
+                Why::Open => format!("Kept because {names} {were} cut off when you left"),
+                Why::Over => format!("Needed to merge what {names} did while cut off"),
+            };
+            let mut said = vec![what, crate::picture::bytes_text(l.bytes)];
+            if l.written {
+                said.push("Still being written".into());
+            }
+            Row {
+                text: format!("{label}, kept for merging"),
+                detail: said.join(" / "),
+                dim: false,
+                marks: Some(DomainMarks { saved: Some(true), joined: Some(false), ..Default::default() }),
+                buttons: vec![Button {
+                    id,
+                    label: if asked { "Press again" } else { "Delete" }.into(),
+                    enabled: !ctx.busy && !l.written,
+                }],
+            }
+        };
+        self.logs.iter().map(row).collect()
+    }
+
     pub(crate) fn scroll(&mut self, at: f64) {
         self.confirm = None;
         self.focused = false;
@@ -842,6 +901,7 @@ impl SessionsPage {
             keys.push(SAVED_HOME);
         }
         keys.extend(self.versions.iter().map(|(slot, _)| SELECT + *slot));
+        keys.extend(self.logs.iter().map(|(slot, _)| SELECT + *slot));
         keys.extend(
             Shipped::ALL
                 .into_iter()
@@ -1268,7 +1328,12 @@ impl SessionsPage {
             .take(MAX_VERSIONS)
             .map(|v| (self.slot("version", &format!("{:?}", v.version)), v.clone()))
             .collect();
+        self.logs = (ctx.listing.map_or(&[][..], |l| &l.logs).iter())
+            .take(MAX_VERSIONS)
+            .map(|l| (self.slot("log", &l.dir.to_string_lossy()), l.clone()))
+            .collect();
         domains.extend(self.version_rows(ctx));
+        domains.extend(self.log_rows(ctx));
         domains.extend(starters);
         let domains = Section { rows: domains, ..Default::default() };
         let mut access =
@@ -1631,6 +1696,17 @@ impl SessionsPage {
                 None
             }
             i if (VERSION_DELETE..VERSION_DELETE + SLOTS).contains(&i) => {
+                if let Some((_, l)) = self.logs.iter().find(|(s, _)| *s == i - VERSION_DELETE) {
+                    if asked {
+                        return Some(Action::DeleteLog(l.dir.clone()));
+                    }
+                    self.message = Some(match l.out.is_empty() {
+                        true => "Press again to delete it. What you did while you were cut off is gone then.".into(),
+                        false => "Press again to delete it. Merging then needs another admin who was there.".into(),
+                    });
+                    self.confirm = Some((id, now_unix + 10));
+                    return None;
+                }
                 let v = self.versions.iter().find(|(s, _)| *s == i - VERSION_DELETE)?.1.version;
                 if asked {
                     return Some(Action::DeleteSaved(v));
@@ -2696,6 +2772,7 @@ mod tests {
             },
             bytes: 12 << 20,
             health: Health::Whole,
+            later: crate::home::apart::Later::Unsaid,
         }
     }
 
@@ -2790,6 +2867,53 @@ mod tests {
         assert_eq!((named("the others' version"), named("Test course")), (3, 1));
         assert!(rows(&mut p, &Ctx { busy: true, ..ctx(&l) }).iter().flat_map(|r| &r.buttons).all(|b| !b.enabled));
         assert!(rows(&mut p, &Ctx { in_safe: true, ..ctx(&l) }).iter().all(|r| !r.buttons[0].enabled));
+    }
+
+    /// A player's own version says whether it can be merged later. What is kept for a merge beside it has a row with whom it is for and how large it is, and goes at the second press; not while a game writes it.
+    #[test]
+    fn what_a_merge_needs_is_listed_and_goes_after_asking() {
+        use crate::home::apart::Later;
+        let own = |n: u8, later| Listed {
+            about: crate::home::versions::About { whose: Whose::Own, ..saved(n).about },
+            later,
+            ..saved(n)
+        };
+        use crate::home::kept::Why;
+        let log = |n: u8, why, out: &[u8], written| crate::home::kept::Listed {
+            why,
+            dir: format!("log-{n}").into(),
+            label: "Ann's garden".into(),
+            out: out.iter().map(|k| MemberKey([*k; 32])).collect(),
+            bytes: 70 << 20,
+            written,
+        };
+        let l = Listing {
+            saved: vec![own(1, Later::Can), own(2, Later::Lacks)],
+            logs: vec![
+                log(1, Why::Over, &[2], false),
+                log(2, Why::Own, &[], false),
+                log(3, Why::Over, &[2, 3], true),
+                log(4, Why::Open, &[2], false),
+                log(5, Why::Unreadable, &[], false),
+            ],
+            ..Listing::default()
+        };
+        let mut p = SessionsPage::default();
+        let rows = p.catalogue(&ctx(&l)).domains.rows;
+        let detail = |has: &str| rows.iter().filter(|r| r.detail.contains(has)).count();
+        assert_eq!((detail("Can be merged later"), detail("Can't be merged: some")), (1, 1));
+        let logs: Vec<&Row> = rows.iter().filter(|r| r.text == "Ann's garden, kept for merging").collect();
+        assert_eq!(logs.iter().map(|r| r.buttons[0].enabled).collect::<Vec<_>>(), [true, true, false, true, true]);
+        assert!(logs[3].detail.starts_with("Kept because ") && logs[3].detail.contains(" was cut off when you left"));
+        assert!(logs[4].detail.starts_with("It can't be read"), "nobody knows whether it can be merged");
+        assert!(logs[0].detail.starts_with("Needed to merge what ") && logs[0].detail.ends_with("70.0 MB"));
+        assert!(logs[1].detail.starts_with("Your game closed") && logs[2].detail.ends_with("Still being written"));
+        let id = logs[1].buttons[0].id;
+        assert_eq!(p.press(id, 1_000), None, "asks first");
+        assert_eq!(p.press(id, 1_001), Some(Action::DeleteLog("log-2".into())));
+        // Each has a pane of its own.
+        p.visible(&ctx(&l));
+        assert_eq!(p.directory.iter().filter(|b| b.label.contains("kept for merging")).count(), 5);
     }
 
     /// (Q10) How far behind this machine runs a domain shows on its row while the indicator's rule shows it: "4 s

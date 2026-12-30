@@ -349,6 +349,8 @@ pub struct Leap {
     pub returns: bool,
     /// Since when that is known of the world that whoever joins is in.
     known: Option<HostTime>,
+    /// Since when a start could be asked for ([`Self::waits_to_ask`]).
+    asks_since: Option<HostTime>,
 }
 
 /// The last frame of `me`'s that counts, if their part has ended and that is known.
@@ -368,6 +370,10 @@ pub fn goes_first(ended: &BTreeMap<MemberKey, Frame>, me: &MemberKey, theirs: &B
     let mine = of(me);
     !theirs.is_empty() && theirs.iter().all(|t| of(t).is_some_and(|t| mine.is_none_or(|m| t < m)))
 }
+
+/// How long at most a start isn't asked for since none of the others knows yet that this player's part ends. A frame is stated every 2 s and is there a second later, but whoever gives the world may be some
+/// seconds behind the present themselves, and knows it only once they have come to that word.
+const KNOWN: Duration = Duration::from_secs(10);
 
 /// How long it waits before the next start is asked for, after `vain` second worlds in a row that turned out wrong.
 pub fn pause(vain: u32) -> Duration {
@@ -400,7 +406,29 @@ impl Leap {
             gives_up: false,
             returns: false,
             known: None,
+            asks_since: None,
         }
+    }
+
+    /// Whether it is too early to ask for a start: none of those who could be asked has stated a frame yet from after this player's word that their part ends. `stated`: what each of them has stated last, without whoever states nothing any more. `is_known`: that end is known here already, and so by all.
+    /// Whoever doesn't know it yet gives a world in which this player is still there, and it was thrown away as soon as it came to that word itself, 6 s later. One who knows it is enough, and is asked first ([`Starting::asks_first`]): nobody waits for the others (user, 2026-12-30). No longer than
+    /// [`KNOWN`] either way.
+    ///
+    /// This player's own world mostly doesn't say when the others know it: it is behind, and gets to that frame long after they do.
+    pub fn waits_to_ask(&mut self, stated: &[(MemberKey, Option<Frame>)], is_known: bool, now: HostTime) -> bool {
+        if self.joins || is_known {
+            return false;
+        }
+        let ends = self.ends.map(|(_, at)| at);
+        let Phase::Starting(s) = &mut self.phase else { return false };
+        let know = stated.iter().filter(|(_, f)| ends.is_some_and(|at| *f > Some(at))).map(|(m, _)| *m);
+        let nobody = s.asks_first(know.collect());
+        // Once somebody was asked it goes on, or their answer would be lost and nobody asked again (@chunks-reviewer).
+        if !s.is_new() || stated.is_empty() {
+            return false;
+        }
+        let since = *self.asks_since.get_or_insert(now);
+        nobody && now < since.plus(KNOWN)
     }
 
     /// Their own world is wrong from some frame on, and they take that of one of these, who are there.
@@ -457,6 +485,7 @@ impl Leap {
 
     /// The second world has begun.
     pub fn started(&mut self, now: HostTime) {
+        self.asks_since = None;
         self.phase = Phase::Fetching { since: now, ready: None };
     }
 
@@ -694,6 +723,42 @@ mod tests {
 
     fn at(s: f64) -> HostTime {
         HostTime((s * 1e9) as i64)
+    }
+
+    /// Whoever goes over asks for a world as soon as one of the others has stated a frame from after the word that this player's part ends, and asks that one, or after ten seconds anybody. Whoever joins, or whose end is known already, asks at once. Red with it
+    /// asked at once in any case (what came first was thrown away), with all of them waited for, and with whoever has the lowest key asked first.
+    #[test]
+    fn a_world_is_asked_for_once_one_of_the_others_knows_of_the_end() {
+        use crate::part_start::Act;
+        let (a, b, c) = (MemberKey([2; 32]), MemberKey([3; 32]), MemberKey([4; 32]));
+        let new = |joins| Leap::new(Frame(2_600), joins, false);
+        let waits = |l: &mut Leap, of: [Option<u64>; 3], known, t| {
+            let of = [(a, of[0]), (b, of[1]), (c, of[2])].map(|(m, f)| (m, f.map(Frame)));
+            l.waits_to_ask(&of, known, at(t))
+        };
+        let (before, after) = (Some(3_480), Some(3_600));
+        let asks = |l: &mut Leap, t| l.starting().expect("it starts").next(&[a, b, c], at(t));
+        let mut l = new(false);
+        assert!(waits(&mut l, [before; 3], false, 1.0), "the word isn't said yet");
+        l.signed(Sign::Ends(20), Frame(3_567));
+        assert!(waits(&mut l, [before; 3], false, 1.1) && waits(&mut l, [None; 3], false, 1.2));
+        assert!(waits(&mut l, [Some(3_567); 3], false, 1.9), "that frame is the one before the word counts");
+        assert!(!waits(&mut l, [before; 3], true, 2.0), "it is known here");
+        assert!(!l.waits_to_ask(&[], false, at(2.0)), "nobody is there who will ever state it");
+        // One of them knows it: that one is asked, whatever the other two say.
+        assert!(!waits(&mut l, [before, after, None], false, 2.5));
+        assert_eq!(asks(&mut l, 2.6), Act::Ask(b));
+        // Neither the end said again for a later frame, nor somebody who hasn't stated anything, holds it up any more. If that one doesn't answer, it is somebody else's turn, and again first of one who knows it.
+        l.signed(Sign::Ends(21), Frame(3_700));
+        assert!(!waits(&mut l, [after; 3], false, 2.7) && !waits(&mut l, [None, None, Some(3_720)], false, 2.8));
+        assert_eq!(asks(&mut l, 7.0), Act::Ask(c));
+        // The next one is waited for anew, by the end as it was said last, and no longer than ten seconds.
+        l.started(at(12.0));
+        l.free();
+        assert!(waits(&mut l, [after; 3], false, 20.0));
+        assert!(waits(&mut l, [after, None, None], false, 29.9) && !waits(&mut l, [after, None, None], false, 30.0));
+        assert_eq!(asks(&mut l, 30.0), Act::Ask(a), "nobody knows it: whoever comes first");
+        assert!(!waits(&mut new(true), [None; 3], false, 1.0), "somebody who joins has no part yet");
     }
 
     /// Half a minute in which they alone are waited for, however it is made up; what the others wait for besides doesn't count. The next time it is as long, and once something has settled it begins anew.
