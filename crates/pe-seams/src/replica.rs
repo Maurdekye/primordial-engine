@@ -1783,6 +1783,11 @@ pub trait Replica: Send {
         None
     }
 
+    /// All that it holds, also of scripts that were replaced since or that only somebody else's world has, by their hash. What is kept for a later merge is taken from these.
+    fn modules(&self) -> Vec<(Hash, Bytes)> {
+        Vec::new()
+    }
+
     /// What its runner says about the scripts of its last live step, this machine's and never world state: each
     /// active script it didn't run, with why in a sentence (its module isn't held here, or it won't bind and why), and
     /// each script's last fault with its system and fault, where the world keeps only the frame and the code (logic.md

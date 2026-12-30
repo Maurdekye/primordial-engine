@@ -510,14 +510,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
     fn ties_with(&self, a: &GoesIn) -> Vec<pe_seams::far::Tie> {
         const MOST: usize = 16;
         let Some((w, b)) = self.world.part_world().zip(a.brings.as_ref()) else { return Vec::new() };
-        let places = b.world.places();
+        let (places, here) = (b.world.places(), w.places());
         let tie = |&x: &ObjectId| {
             let place = places.cell(x).or_else(|| b.world.went_from(x))?;
             let at = a.right_as_of(x, Some(place));
             let named = a.places.iter().any(|(c, _)| *c == place) && !w.waits_for(x, &place);
-            let is_tie = named && !w.has_followed(x, a.at) && w.is_undecided(x, at, &b.world);
+            let is_tie = named && !w.has_followed(x, a.at) && w.is_undecided(&here, x, at, &b.world);
             let (here, theirs) = (w.store().exists(x), b.world.store().exists(x));
-            is_tie.then_some(pe_seams::far::Tie { from: a.from, thing: x, place, at, here, theirs })
+            is_tie.then(|| {
+                let differs = w.what_is_otherwise(&b.world, x);
+                pe_seams::far::Tie { from: a.from, thing: x, place, at, here, theirs, differs }
+            })
         };
         b.ids.iter().filter_map(tie).take(MOST.saturating_sub(self.cells.ties.len())).collect()
     }
@@ -598,38 +601,102 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// A guess that was one at that frame already and rests on nothing later was right, if they have it for certain just like that. So it is certain now, but it stays where it has got to since then:
     /// two crates of a pile that was still being pushed were put back 9 m, and lay there against the box that pushed them, at one player only (the game with the 2 km box). If it lies against
     /// something that is still a guess, the next step makes it one again, for that reason and as of then, as after any answer: if it just stayed one, a pile that waits for it would never end.
+    ///
+    /// (@design-reviewer) The same goes for what a kept edit has deleted since: whoever says how it was before that says nothing new, and the edit comes out as it did. If it went in all the same, each
+    /// edit since would be judged on all of them again, and with 1,000 things deleted in 100 edits everybody far away stood still for seconds. Only what nobody has or had as a guess, and not what
+    /// goes in with something that is news ([`Self::goes_with`]): then the edits are judged with it.
     fn no_news(&self, a: &GoesIn, came: &World, w: &World, ids: &BTreeSet<ObjectId>) -> NoNews {
         let Some((then, _)) = self.state_of(a.at) else { return NoNews::default() };
-        let places = w.places();
+        let (places, theirs) = (w.places(), came.places());
         let is_same = |x: &ObjectId| {
             (w.store().exists(*x) && then.store().exists(*x) && !w.was_put_in_since(*x, a.at))
                 && !self.came_as_of(a.at, places.cell(*x))
                 && came.same_but_digest(then, *x)
         };
-        let top = |mut x: ObjectId| {
-            while let Some(p) = w.store().parent(x) {
-                x = p;
+        let gone = self.gone_as_then(a, came, (w, then), ids);
+        // What says nothing new by itself, and what does.
+        let mut same: BTreeSet<ObjectId> = ids.iter().copied().filter(is_same).chain(gone).collect();
+        let mut news: BTreeSet<ObjectId> = ids.difference(&same).copied().collect();
+        while !same.is_empty() && !news.is_empty() {
+            let more: BTreeSet<ObjectId> = {
+                let with = self.goes_with((w, then, came), &news);
+                same.iter().copied().filter(|x| with(*x)).collect()
+            };
+            if more.is_empty() {
+                break;
             }
-            x
-        };
-        let (mut same, mut other): (BTreeSet<_>, BTreeSet<_>) = ids.iter().copied().partition(is_same);
-        while !same.is_empty() && !other.is_empty() {
-            let tops: BTreeSet<ObjectId> = other.iter().map(|x| top(*x)).collect();
-            let beside: BTreeSet<ObjectId> =
-                other.iter().filter(|x| self.physics.has_body(**x)).flat_map(|x| self.physics.island_of(*x)).collect();
-            let more = same.iter().copied().filter(|x| beside.contains(x) || tops.contains(&top(*x)));
-            other = more.collect();
-            same.retain(|x| !other.contains(x));
+            same.retain(|x| !more.contains(x));
+            news.extend(more);
         }
         let was_right = |x: &ObjectId| {
             let since = w.open().things.get(x);
             since.is_some_and(|f| *f <= a.at)
                 && w.leans(*x).is_none_or(|on| on.last() <= a.at)
                 && !came.open().things.contains_key(x)
-                && a.right_as_of(*x, came.places().cell(*x)) == a.at
+                && a.right_as_of(*x, theirs.cell(*x)) == a.at
         };
-        let certain = same.iter().copied().filter(was_right).collect();
+        // Not what was deleted: this says only how it was before.
+        let certain = same.iter().copied().filter(|x| w.store().exists(*x)).filter(was_right).collect();
         NoNews { same, certain, below: BTreeMap::new() }
+    }
+
+    /// What of `ids` an edit has deleted here since `a`'s frame that is still kept, and that was here `then` as `came` has it ([`Self::no_news`]).
+    fn gone_as_then(
+        &self,
+        a: &GoesIn,
+        came: &World,
+        (w, then): (&World, &World),
+        ids: &BTreeSet<ObjectId>,
+    ) -> BTreeSet<ObjectId> {
+        let mut gone: BTreeSet<ObjectId> =
+            Self::edits_since(a, w).flat_map(Edit::deleted).filter(|x| ids.contains(x)).collect();
+        if gone.is_empty() {
+            return gone;
+        }
+        let lay = then.places();
+        let is_sure = |w: &World, x: &ObjectId| !w.open().things.contains_key(x) && !w.open().been.contains_key(x);
+        gone.retain(|x| {
+            (!w.store().exists(*x) && then.store().exists(*x) && !w.was_put_in_since(*x, a.at))
+                && !self.came_as_of(a.at, lay.cell(*x))
+                && [w, then, came].into_iter().all(|w| is_sure(w, x))
+                && came.same_but_digest(then, *x)
+        });
+        gone
+    }
+
+    /// Whether something goes in with `news`, though it says nothing new by itself ([`Self::no_news`]):
+    /// - it lies against one of them;
+    /// - it comes and goes together with one of them ([`World::unit_of`]): a cart and its load;
+    /// - or it hangs below one of them, or did `then`: where it is goes by that.
+    ///
+    /// Not what only hangs on the same plain group: all that is built hangs on the world's own, and a single box that was elsewhere would bring along everything there. What was deleted here counts by how it hung then,
+    /// and brings nothing along that is still here. But it goes in itself if they have something news hanging on it: that would hang on nothing here, and what it hung on would be brought back for it (@design-reviewer).
+    fn goes_with<'a>(
+        &'a self,
+        (w, then, came): (&'a World, &'a World, &'a World),
+        news: &'a BTreeSet<ObjectId>,
+    ) -> impl Fn(ObjectId) -> bool + 'a {
+        let has = |w: &World, x: ObjectId| w.store().exists(x);
+        let bodies = news.iter().filter(|x| self.physics.has_body(**x));
+        let beside: BTreeSet<ObjectId> = bodies.flat_map(|x| self.physics.island_of(*x)).collect();
+        let here: BTreeSet<ObjectId> = news.iter().filter(|x| has(w, **x)).map(|x| w.unit_of(*x)).collect();
+        let of_here = news.iter().filter(|x| has(w, **x) && has(then, **x));
+        let here_then: BTreeSet<ObjectId> = of_here.map(|x| then.unit_of(*x)).collect();
+        let of_then = |x: ObjectId| if has(then, x) { Some(then) } else { Some(came).filter(|w| has(w, x)) };
+        let all_then: BTreeSet<ObjectId> = news.iter().filter_map(|x| Some(of_then(*x)?.unit_of(*x))).collect();
+        let above = |x: &ObjectId| std::iter::successors(came.store().parent(*x), |p| came.store().parent(*p));
+        let holds_news: BTreeSet<ObjectId> = news.iter().flat_map(above).collect();
+        let is_below = move |w: &World, x: ObjectId| {
+            std::iter::successors(w.store().parent(x), |p| w.store().parent(*p)).any(|p| news.contains(&p))
+        };
+        move |x| {
+            if !has(w, x) {
+                return holds_news.contains(&x) || all_then.contains(&then.unit_of(x)) || is_below(then, x);
+            }
+            (beside.contains(&x) || here.contains(&w.unit_of(x)) || here_then.contains(&then.unit_of(x)))
+                || is_below(w, x)
+                || is_below(then, x)
+        }
     }
 
     /// Whether nothing moves `x` here now, if it is there. By the physics itself: the rows that say so in the world are written only where a whole root is taken, or a script may read them.
@@ -749,12 +816,14 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 let is_named = |x: &ObjectId| a.also.contains(x) || lies(*x).is_some_and(|c| named.contains(&c));
                 let waits = |x: &ObjectId| lies(*x).is_some_and(|c| w.waits_for(*x, &c));
                 let at = |x: &ObjectId| a.right_as_of(*x, lies(*x));
-                let is_newer = |x: &ObjectId| waits(x) || w.counts_instead(*x, &a.from, at(x), &b.world);
+                // The places of both are looked up once, not for each thing.
+                let theirs = (&b.world, &places);
+                let is_newer = |x: &ObjectId| waits(x) || w.counts_instead_in(&now.places, *x, &a.from, at(x), theirs);
                 // What this machine worked out all the while, but as a guess, others know better.
                 let knows_itself = self.knows_itself(a, w, &now);
                 let is_known = |x: ObjectId| knows_itself(x) && !w.open().things.contains_key(&x);
                 // A mark from before the thing came here again, with something newer that hangs on it.
-                let is_late = |x: &ObjectId| !b.world.store().exists(*x) && w.has_newer_below(*x, at(x));
+                let is_late = |x: &ObjectId| !b.world.store().exists(*x) && w.has_newer_below(&now.places, *x, at(x));
                 let ids = b.ids.iter().copied().filter(is_named).filter(is_newer).filter(|x| !went(x) && !is_late(x));
                 let mut ids: BTreeSet<ObjectId> = ids.filter(|x| !is_known(*x) && !ours(*x)).collect();
                 // Nor does time stand still again where somebody is by now.
@@ -870,7 +939,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         astray.retain(|x| {
             !theirs(x)
                 && !is_last(x)
-                && w.row_as_of(*x) < Some(a.right_as_of(*x, now.places.cell(*x)))
+                && w.row_as_of_in(&now.places, *x) < Some(a.right_as_of(*x, now.places.cell(*x)))
                 && !later.contains(x)
                 && !knows_itself(*x)
                 && !self.is_ours(w, &now, *x)
@@ -878,7 +947,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         });
         drop(knows_itself);
         // Before that place counts as right up to the answer's frame.
-        let astray: Vec<(ObjectId, Option<Frame>)> = astray.into_iter().map(|x| (x, w.row_as_of(x))).collect();
+        let astray: Vec<(ObjectId, Option<Frame>)> =
+            astray.into_iter().map(|x| (x, w.row_as_of_in(&now.places, x))).collect();
         let named = ids.clone();
         ids.retain(|x| !as_it_is.contains(x));
         self.note_theirs(a, (w, &now), &ids, &astray);
@@ -990,24 +1060,22 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let gone: Vec<ObjectId> = ids.iter().copied().filter(|&x| self.physics.has_body(x)).collect();
         gone.iter().try_for_each(|&x| self.physics.remove_body(x))?;
         if let Some(b) = &a.brings {
-            let mut comes: BTreeSet<ObjectId> = b.image.objects().filter(|x| ids.contains(x)).collect();
-            // A group goes in whole or not at all: one of which something stays here is built from its rows.
-            let part = loop {
-                let named: Vec<ObjectId> = comes.iter().copied().collect();
-                let (part, more) = b.image.only(&named)?;
-                let more: Vec<ObjectId> = more.into_iter().filter(|x| !b.image.has_static(*x)).collect();
-                if more.is_empty() {
-                    break part;
-                }
-                let groups = b.image.only(&more)?.0;
-                let of_groups: BTreeSet<ObjectId> =
-                    groups.objects().filter(|x| !b.image.has_static(*x)).chain(more).collect();
-                comes.retain(|x| !of_groups.contains(x));
+            // A group is all that is close to each other, also without a touch. Where something of one stays here, the rest comes without it, as fast as it is and with what else it touches. The only joints
+            // are those of what a hand holds, and the next step makes them anew.
+            let comes: Vec<ObjectId> = b.image.objects().filter(|x| ids.contains(x)).collect();
+            let (part, more) = b.image.only(&comes)?;
+            let stays: Vec<ObjectId> = more.into_iter().filter(|x| !b.image.has_static(*x)).collect();
+            let part = match stays.is_empty() {
+                true => part,
+                false => (self.physics.without_joined(&part, &stays)?)
+                    .ok_or(PhysicsError::InvalidValue("no state by group"))?,
             };
             let part = part.without_fixed(part.objects().filter(|x| part.has_static(*x) && self.physics.has_body(*x)));
             let part = self.physics.as_of_now(&part)?;
             let put = self.physics.put_in(&part)?;
             self.cell_counts.missed += put.missed.len() as u64;
+            // What lies against something that stayed here, or was made since, has no contact with it, and at rest it would find none.
+            self.physics.look_anew(put.missed.iter().flat_map(|&(a, b)| [a, b]).filter(|x| ids.contains(x)))?;
         }
         for &x in ids {
             if !self.physics.has_body(x) {
@@ -1115,7 +1183,7 @@ fn only_these(b: &Arrival, cells: &BTreeSet<CellKey>, at: &dyn Fn(&CellKey) -> F
 mod tests {
     use pe_seams::test_util::TestKeys;
 
-    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes};
+    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes, with_people};
     use super::*;
     use crate::PeWorld;
 
@@ -1567,9 +1635,36 @@ mod tests {
 
     /// `who` says that they are there. Without that they are nowhere, and nothing moves where nobody is.
     fn is_at(keys: &TestKeys, who: usize, at: Pos) -> pe_seams::SignedEntry {
+        is_at_from(Frame(30), keys, who, at)
+    }
+
+    fn is_at_from(f: Frame, keys: &TestKeys, who: usize, at: Pos) -> pe_seams::SignedEntry {
         let centres = pe_seams::presence::Centres::of(at, pe_seams::presence::ORDINARY).expect("a place");
         let input = pe_world::Input::Present { centres, jumps: false };
-        pe_seams::test_util::EntryBuilder::new(keys, who).next(pe_seams::Class::Input, Frame(30), input.encode().into())
+        pe_seams::test_util::EntryBuilder::new(keys, who).next(pe_seams::Class::Input, f, input.encode().into())
+    }
+
+    /// Both players are where they are from the first frame on ([`with_people`]): this one at `me`, the other one at `other`. The floor reaches 32 m from the middle to each side. What lies on it from 0 on is none of
+    /// this player's own places if they are far away, at -200, and it runs since the other one is there. Only from when they sign that in a part of a world on ([`is_away`]): what is
+    /// signed in the first frame leaves everybody everywhere, and no answer goes in for one's own places.
+    fn since_ever(keys: &TestKeys, me: f64, other: f64) -> [pe_seams::SignedEntry; 2] {
+        let spot = |x: f64| Pos::ORIGIN.checked_add(Offset([x, 1.0, 16.3])).expect("in range");
+        [is_at_from(Frame(0), keys, 0, spot(me)), is_at_from(Frame(0), keys, 1, spot(other))]
+    }
+
+    /// This player says once more that they are far away, for frame 30, the first one after [`with_people`].
+    fn is_away(keys: &TestKeys) -> pe_seams::SignedEntry {
+        is_at(keys, 0, Pos::ORIGIN.checked_add(Offset([-200.0, 1.0, 16.3])).expect("in range"))
+    }
+
+    /// A third one who stands at 10 from the first frame on, too, and what they sign after that. Whoever is nowhere can't push anything.
+    fn pushes_there(keys: &TestKeys) -> (pe_seams::test_util::EntryBuilder, pe_seams::SignedEntry) {
+        let spot = Pos::ORIGIN.checked_add(Offset([10.0, 1.0, 16.3])).expect("in range");
+        let centres = Centres::of(spot, ORDINARY).expect("a place");
+        let stands = pe_world::Input::Present { centres, jumps: false };
+        let mut by = pe_seams::test_util::EntryBuilder::new(keys, 2);
+        let there = by.next(pe_seams::Class::Input, Frame(0), stands.encode().into());
+        (by, there)
     }
 
     /// (Case 19, `l19-1068a`) Somebody puts a ball into a group, and it falls. Then an answer goes in that is from before that: it has the group otherwise, and doesn't have the ball. The ball goes on falling as
@@ -1725,6 +1820,283 @@ mod tests {
             r.step(&acts, true);
         }
         r
+    }
+
+    /// `LAMP` and 29 more beside it, each 1 cm farther, the last one with `HUNG` on it, and two that hang on `GROUP`, up to frame 176 with the state of 170 kept. `other`: what is otherwise from the beginning. `edits`:
+    /// each with the frame it is of.
+    fn many_lamps(keys: &TestKeys, other: impl Fn(&mut World), edits: &[(u64, SignedEntry)]) -> ReplicaImpl<PeWorld> {
+        let mut r = and_boxes((-12.3, 0.25), (18.3, 0.25), &[]);
+        let w = r.world.part_world_mut().expect("a part");
+        for n in 0..30 {
+            w.create(lamp(n), None, keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(lamp(n), lamp_at(17.3 + 0.01 * n as f64)).expect("placed");
+        }
+        w.create(GROUP, None, keys.key(0), pe_world::GENESIS).expect("made");
+        w.insert(GROUP, lamp_at(17.8)).expect("placed");
+        // With something to see of its own, it and what hangs on it are one thing.
+        w.insert(GROUP, pe_world::components::Renderer::default()).expect("one thing");
+        // A plain one only groups what hangs on it.
+        for (n, x) in PLAIN.into_iter().enumerate() {
+            w.create(x, None, keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(x, lamp_at(18.2 + 0.3 * n as f64)).expect("placed");
+        }
+        for (n, x) in ON.into_iter().enumerate() {
+            w.create(x, Some(PLAIN[0]), keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(x, pe_sim::Transform::local([0.05 * n as f64, 0.1, 0.0])).expect("placed");
+        }
+        for (x, on, by) in [(HUNG, lamp(29), 0.0), (PARTS[0], GROUP, 0.1), (PARTS[1], GROUP, 0.2)] {
+            w.create(x, Some(on), keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(x, pe_sim::Transform::local([by, 0.1, 0.0])).expect("placed");
+        }
+        other(w);
+        (0..2).for_each(|i| w.set_member(keys.key(i), pe_world::perm::EDITOR | pe_world::perm::ADMIN));
+        w.hold_all(Frame(0));
+        w.word_is_in(keys.key(1), Frame(100), &keys.key(0));
+        r.tell_others(keys.key(0), 60);
+        for f in 30..176 {
+            if f == 170 {
+                r.keyframe(Frame(f));
+                assert!(r.count_as_stated(Frame(f)), "it is kept");
+            }
+            let acts: Vec<_> = edits.iter().filter(|(does, _)| *does == f).map(|(_, e)| e).collect();
+            r.step(&acts, true);
+        }
+        r
+    }
+
+    const GROUP: ObjectId = ObjectId::from_u128((1 << 90) + 100);
+    const PARTS: [ObjectId; 2] = [ObjectId::from_u128((1 << 90) + 101), ObjectId::from_u128((1 << 90) + 102)];
+    const HUNG: ObjectId = ObjectId::from_u128((1 << 90) + 103);
+    /// Two plain groups, and three lamps on the first one.
+    const PLAIN: [ObjectId; 2] = [ObjectId::from_u128((1 << 90) + 104), ObjectId::from_u128((1 << 90) + 105)];
+    const ON: [ObjectId; 3] = [
+        ObjectId::from_u128((1 << 90) + 106),
+        ObjectId::from_u128((1 << 90) + 107),
+        ObjectId::from_u128((1 << 90) + 108),
+    ];
+
+    fn lamp(n: u32) -> ObjectId {
+        ObjectId::from_u128(LAMP.to_u128() + u128::from(n))
+    }
+
+    fn does(b: &mut pe_seams::test_util::EntryBuilder, f: u64, ops: Vec<pe_world::edit::Op>) -> (u64, SignedEntry) {
+        let (inline, preconditions, blobs) = (vec![], vec![], vec![]);
+        let actor = pe_world::edit::Actor::Person;
+        let t = pe_world::edit::Transaction { inline, actor, label: None, preconditions, ops, blobs };
+        (f, b.next(pe_seams::Class::Edit, Frame(f), t.encode().into()))
+    }
+
+    /// `giver`'s word as of 170 goes into `r`. The edits have to be somebody else's: what this player deleted themselves never comes back. How many edits were judged for it, and what of it said nothing new.
+    fn hears_of_170(
+        keys: &TestKeys,
+        r: &mut ReplicaImpl<PeWorld>,
+        giver: &ReplicaImpl<PeWorld>,
+    ) -> (usize, BTreeSet<ObjectId>) {
+        let c = part(giver).places().cell(LAMP).expect("a place");
+        for x in PARTS.into_iter().chain(ON).chain(PLAIN).chain([HUNG, lamp(29)]) {
+            assert_eq!(part(giver).places().cell(x), Some(c), "{x:?} lies elsewhere: it tests nothing");
+        }
+        r.take_far(&says(giver, keys.key(1), Frame(170), Some(Frame(0)), c)).expect("it is taken");
+        let waits = r.cells.arrivals.far().with(|l| std::mem::take(&mut l.answers));
+        let (mut judged, mut same) = (0, BTreeSet::new());
+        for a in waits.into_values().flatten() {
+            let (again, no_news) = r.judge(&a).expect("it can be judged");
+            judged += again.judged;
+            same.extend(no_news.same);
+            r.answer_goes_in(&a, r.frame).expect("it goes in");
+        }
+        (judged, same)
+    }
+
+    /// (Isolation Invariance; @design-reviewer) Somebody deletes many things in many edits, and a word of somebody else from before that comes, who has them as they were here then. It says nothing new, no edit is
+    /// judged for it, and all is as it was, which is as whoever gave it has it once they have the edits too. Red with what was deleted judged again: ten edits, and with 1,000 things in 100 of them it took seconds.
+    #[test]
+    fn what_was_deleted_since_is_no_news_if_it_was_the_same() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let gone = |n: u32| (3 * n..3 * n + 3).map(|x| Op::Delete { id: Target::Existing(lamp(x)) }).collect();
+        // The last of them goes with what hangs on it.
+        let edits: Vec<_> = (0..10).map(|n| does(&mut b, 171 + u64::from(n / 2), gone(n))).collect();
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &edits), many_lamps(&keys, |_| (), &[]));
+        let later = many_lamps(&keys, |_| (), &edits);
+        assert!((0..30).all(|n| !part(&r).store().exists(lamp(n)) && part(&giver).store().exists(lamp(n))));
+        let had = part(&r).store().state_hash();
+        let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+        assert_eq!(judged, 0, "edits judged again");
+        assert!((0..30).map(lamp).chain([HUNG]).all(|x| same.contains(&x)), "{same:?}");
+        assert_eq!(part(&r).store().state_hash(), had, "nothing is another");
+        assert_eq!(part(&r).store().state_hash(), part(&later).store().state_hash(), "both have the same");
+        // Nor is anything left a guess, and all is right as of the word: a deleted thing that goes in ends its guess, and one that is left out was none.
+        for m in [&r, &later] {
+            assert!(part(m).open().is_empty(), "a guess is left: {:?}", part(m).open());
+        }
+        assert_eq!(part(&r).is_all_right_as_of(), Frame(170));
+    }
+
+    /// One of them was elsewhere for whoever says so, and right before it was deleted something was taken off it: that lies where it was for them. So what was deleted and brings something new is judged with what was
+    /// done to it, and no more than that. Red with all that was deleted since taken for no news.
+    #[test]
+    fn what_was_deleted_since_is_news_if_it_was_elsewhere() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let gone = |ns: std::ops::Range<u32>| ns.map(|x| Op::Delete { id: Target::Existing(lamp(x)) }).collect();
+        let (id, parent) = (Target::Existing(HUNG), Target::Root);
+        let off = Op::Reparent { id, parent, index: None, keep_world: true };
+        let edits = [
+            does(&mut b, 171, gone(0..10)),
+            does(&mut b, 171, vec![off]),
+            does(&mut b, 172, gone(10..20)),
+            does(&mut b, 173, gone(20..30)),
+        ];
+        let elsewhere = |w: &mut World| w.insert(lamp(29), lamp_at(17.3 + 0.5)).expect("placed");
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &edits), many_lamps(&keys, elsewhere, &[]));
+        let later = many_lamps(&keys, elsewhere, &edits);
+        assert_ne!(lies(&r, HUNG), lies(&later, HUNG), "it tests nothing");
+        let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+        assert_eq!(judged, 2, "the one that took it off, and the one that deleted what it hung on");
+        assert!((0..29).all(|n| same.contains(&lamp(n))) && !same.contains(&lamp(29)), "{same:?}");
+        assert_eq!(lies(&r, HUNG), lies(&later, HUNG), "it is where it was for them");
+        assert!((0..30).all(|n| !part(&r).store().exists(lamp(n))));
+    }
+
+    /// Of a group one part was deleted, and the other one was elsewhere for whoever says so. The two hung together then, so both are news, and the edit is judged: the part is gone, and the other one is where they say. If
+    /// the other one was the same, neither is news. Red with what was deleted looked at by itself, since it hangs on nothing here any more.
+    #[test]
+    fn a_part_that_was_deleted_is_news_with_the_rest_of_its_group() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        for by in [0.0, 0.5] {
+            let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+            let edits = [does(&mut b, 172, vec![Op::Delete { id: Target::Existing(PARTS[0]) }])];
+            let has = |w: &mut World| {
+                w.insert(PARTS[1], pe_sim::Transform::local([0.2 + by, 0.1, 0.0])).expect("placed");
+            };
+            let (mut r, giver) = (many_lamps(&keys, |_| (), &edits), many_lamps(&keys, has, &[]));
+            let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+            assert_eq!((judged, same.contains(&PARTS[0])), if by == 0.0 { (0, true) } else { (1, false) }, "{by}");
+            assert!(!part(&r).store().exists(PARTS[0]), "{by}: the part is gone");
+            assert_eq!(lies(&r, PARTS[1]), lies(&giver, PARTS[1]), "{by}: the other one is where they say");
+        }
+    }
+
+    /// (B in the game with 1,000 boxes, @design-reviewer) What only hangs on the same plain group doesn't go in with something that was elsewhere: neither what is still here nor what was deleted since, and no edit is judged. All
+    /// that players build hangs on the world's own group, so one box brought along all of them. Red with the uppermost parent.
+    #[test]
+    fn a_plain_group_keeps_nothing_together() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let edits = [does(&mut b, 172, vec![Op::Delete { id: Target::Existing(ON[0]) }])];
+        let elsewhere = |w: &mut World| w.insert(ON[1], pe_sim::Transform::local([0.5, 0.1, 0.0])).expect("placed");
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &edits), many_lamps(&keys, elsewhere, &[]));
+        let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+        assert_eq!(ON.map(|x| same.contains(&x)), [true, false, true]);
+        assert_eq!(judged, 0, "it is judged for something that has nothing to do with it");
+        assert_eq!([ON[1], ON[2]].map(|x| lies(&r, x)), [ON[1], ON[2]].map(|x| lies(&giver, x)));
+        assert_eq!(lies(&r, ON[0]), None, "it is deleted");
+    }
+
+    /// Of one thing with several parts only one was elsewhere: all of it goes in together, as they have it. Red with each looked at by itself.
+    #[test]
+    fn one_thing_goes_in_whole() {
+        let keys = TestKeys::new(5, 2);
+        let elsewhere = |w: &mut World| w.insert(PARTS[1], pe_sim::Transform::local([0.6, 0.1, 0.0])).expect("placed");
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &[]), many_lamps(&keys, elsewhere, &[]));
+        let (_, same) = hears_of_170(&keys, &mut r, &giver);
+        assert!([GROUP, PARTS[0], PARTS[1]].iter().all(|x| !same.contains(x)), "{same:?}");
+        assert!(ON.iter().all(|x| same.contains(x)), "{same:?}");
+        assert_eq!(lies(&r, PARTS[1]), lies(&giver, PARTS[1]));
+    }
+
+    /// A plain group was elsewhere: whatever hangs on it goes in with it, though each row of its own is as it was. Red without looking at what is above.
+    #[test]
+    fn what_hangs_on_a_group_that_was_elsewhere_goes_in() {
+        let keys = TestKeys::new(5, 2);
+        let elsewhere = |w: &mut World| w.insert(PLAIN[0], lamp_at(18.7)).expect("placed");
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &[]), many_lamps(&keys, elsewhere, &[]));
+        let (_, same) = hears_of_170(&keys, &mut r, &giver);
+        assert!(ON.iter().chain([&PLAIN[0]]).all(|x| !same.contains(x)), "{same:?}");
+        assert!(same.contains(&PLAIN[1]), "{same:?}");
+        assert_eq!(lies(&r, PLAIN[0]), lies(&giver, PLAIN[0]));
+    }
+
+    /// (@engine-architect) A lamp hung on that group then, and an edit has put it on another one since, right where it was. For whoever says so the first group was elsewhere, so the lamp was too: it goes in, and lies where it
+    /// was for them, on its new group. That comes from the edit, which is judged with the group. If no edit put it there, but a script, say, it goes in as they have it. Red with only what it hangs on now looked at.
+    #[test]
+    fn what_hung_on_another_group_then_goes_in_with_that() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let (id, parent) = (Target::Existing(ON[0]), Target::Existing(PLAIN[1]));
+        let edits = [does(&mut b, 172, vec![Op::Reparent { id, parent, index: None, keep_world: true }])];
+        let elsewhere = |w: &mut World| w.insert(PLAIN[0], lamp_at(18.2 + 0.1)).expect("placed");
+        let (mut r, giver) = (many_lamps(&keys, |_| (), &edits), many_lamps(&keys, elsewhere, &[]));
+        let later = many_lamps(&keys, elsewhere, &edits);
+        assert_eq!(part(&r).store().parent(ON[0]), Some(PLAIN[1]), "it tests nothing");
+        assert_ne!(lies(&r, ON[0]), lies(&later, ON[0]), "it tests nothing");
+        let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+        assert!(!same.contains(&ON[0]), "{same:?}");
+        assert_eq!(judged, 1);
+        assert_eq!((lies(&r, ON[0]), part(&r).store().parent(ON[0])), (lies(&later, ON[0]), Some(PLAIN[1])));
+
+        let mut r = many_lamps(&keys, |_| (), &[]);
+        assert!(r.world.part_world_mut().expect("a part").reparent_for_test(ON[0], Some(PLAIN[1])));
+        let (_, same) = hears_of_170(&keys, &mut r, &giver);
+        assert!(!same.contains(&ON[0]) && same.contains(&PLAIN[1]), "{same:?}");
+        assert_eq!(part(&r).store().parent(ON[0]), Some(PLAIN[0]), "as they have it");
+    }
+
+    /// (@design-reviewer) A plain group was deleted with all that hung on it. For whoever says how it was before that, one more lamp hangs on it, which this machine has never heard of, or has on another group. So the group goes in with
+    /// it, the edit is judged, and in the end neither is there, as for them once they have the edit. Red with the group left out: the lamp hangs on nothing here, so the group is brought back for it.
+    #[test]
+    fn what_was_deleted_goes_in_with_what_hung_on_it_for_others() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        for is_new in [true, false] {
+            let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+            let edits = [does(&mut b, 172, vec![Op::Delete { id: Target::Existing(PLAIN[0]) }])];
+            let more = ObjectId::from_u128((1 << 90) + 109);
+            let has = |on: ObjectId| {
+                move |w: &mut World| {
+                    w.create(more, Some(on), TestKeys::new(5, 2).key(0), pe_world::GENESIS).expect("made");
+                    w.insert(more, pe_sim::Transform::local([0.02, 0.1, 0.0])).expect("placed");
+                }
+            };
+            let mut r = match is_new {
+                true => many_lamps(&keys, |_| (), &edits),
+                false => many_lamps(&keys, has(PLAIN[1]), &edits),
+            };
+            let (giver, later) = (many_lamps(&keys, has(PLAIN[0]), &[]), many_lamps(&keys, has(PLAIN[0]), &edits));
+            assert_eq!(part(&r).store().exists(more), !is_new, "it tests nothing");
+            assert!(!part(&later).store().exists(more), "new {is_new}: it goes with its group");
+            let (judged, same) = hears_of_170(&keys, &mut r, &giver);
+            assert_eq!((judged, same.contains(&PLAIN[0])), (1, false), "new {is_new}");
+            let left = [PLAIN[0], more].map(|x| part(&r).store().exists(x));
+            assert_eq!(left, [false; 2], "new {is_new}: the group and the lamp");
+        }
+    }
+
+    /// (@design-reviewer) Something that was a guess here was deleted. Somebody has it for certain from before that, and just as it was here: that isn't nothing new, since it ends the guess. Red with what is a guess left out like all the rest: it
+    /// stays one, though it is long gone.
+    #[test]
+    fn a_word_ends_the_guess_that_something_deleted_was() {
+        use pe_world::edit::{Op, Target};
+        let keys = TestKeys::new(5, 2);
+        let mut b = pe_seams::test_util::EntryBuilder::new(&keys, 1);
+        let edits = [does(&mut b, 172, vec![Op::Delete { id: Target::Existing(lamp(3)) }])];
+        let guess = |w: &mut World| w.mark_open([lamp(3)], Frame(29));
+        let (mut r, giver) = (many_lamps(&keys, guess, &edits), many_lamps(&keys, |_| (), &[]));
+        let is_guess = |r: &ReplicaImpl<PeWorld>| {
+            let open = part(r).open();
+            open.things.contains_key(&lamp(3)) || open.been.contains_key(&lamp(3))
+        };
+        assert!(!part(&r).store().exists(lamp(3)) && is_guess(&r), "it tests nothing");
+        let (_, same) = hears_of_170(&keys, &mut r, &giver);
+        assert!(!same.contains(&lamp(3)) && same.contains(&lamp(4)), "{same:?}");
+        assert!(!is_guess(&r), "it is still a guess: {:?}", part(&r).open());
+        assert!(!part(&r).store().exists(lamp(3)), "it is deleted");
     }
 
     fn lamp_at(x: f64) -> pe_sim::Transform {
@@ -2187,6 +2559,239 @@ mod tests {
         };
         let all: Vec<Option<f64>> = (100..112).map(of).collect();
         assert!(all.contains(&Some(40.3)) && all.contains(&Some(72.3)), "both come up: {all:?}");
+    }
+
+    /// (@engine-architect) A pile lies at rest in a group, and somebody has it 3 mm elsewhere. After that frame this player makes something in the same group, away from the pile. When the answer goes in, the
+    /// pile is as they have it, asleep and with its contacts: if it began them anew here alone, it would settle another way than theirs.
+    ///
+    /// Red with all that hangs below what an edit wrote put where its row says: the pile wakes.
+    #[test]
+    fn a_pile_at_rest_comes_as_whoever_answers_has_it() {
+        use pe_seams::test_util::EntryBuilder;
+        use pe_world::edit::{Actor, Op, Row, Target, Transaction};
+        let keys = TestKeys::new(5, 2);
+        let group = ObjectId::from_u128((1 << 90) + 2);
+        let pile = [3, 4, 5].map(|n| ObjectId::from_u128((1 << 90) + n));
+        let (at, does, up_to) = (Frame(150), 152, 170);
+        let spot = |x: f64, y: f64, z: f64| Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range");
+        let rows = vec![Row::of(&pe_sim::Transform::at(spot(0.0, 3.0, 0.0)))];
+        let ops = vec![Op::Create { new: 0, parent: Target::Existing(group), index: None, rows }];
+        let (inline, preconditions, blobs) = (vec![], vec![], vec![]);
+        let t = Transaction { inline, actor: Actor::Person, label: None, preconditions, ops, blobs };
+        let e = EntryBuilder::new(&keys, 1).next(pe_seams::Class::Edit, Frame(does), t.encode().into());
+        let stands = since_ever(&keys, -200.0, 10.0);
+        let (both, away) = ([&e], is_away(&keys));
+        let away = [&away];
+        let scene = |by: f64, edited: bool| {
+            // Two side by side, and one on both.
+            let on_floor = [(pile[0], (10.0 + by, 16.3)), (pile[1], (10.5 + by, 16.3)), (pile[2], (10.25 + by, 26.3))];
+            let mut r = with_people((-12.3, 0.25), (18.3, 0.25), &on_floor, &stands);
+            let mut pose = r.physics.pose(pile[2]).expect("a body");
+            pose.position = [10.25 + by, 0.75, 16.3];
+            r.physics.set_state(pile[2], pose, [0.0; 3], [0.0; 3]).expect("within the world");
+            let w = r.world.part_world_mut().expect("a part");
+            w.insert(pile[2], pe_sim::Transform::at(spot(10.25 + by, 0.75, 16.3))).expect("placed");
+            w.create(group, None, keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(group, pe_sim::Transform::at(spot(0.0, 0.0, 0.0))).expect("placed");
+            pile.into_iter().for_each(|x| assert!(w.reparent_for_test(x, Some(group)), "it hangs there"));
+            w.hold_all(Frame(0));
+            w.word_is_in(keys.key(1), Frame(140), &keys.key(0));
+            r.tell_others(keys.key(0), 60);
+            for f in 30..up_to {
+                if f == at.0 {
+                    r.keyframe(at);
+                    assert!(r.count_as_stated(at), "it is kept");
+                }
+                let acts = if f == 30 {
+                    &away[..]
+                } else if edited && f == does {
+                    &both[..]
+                } else {
+                    &[]
+                };
+                r.step(acts, true);
+            }
+            r
+        };
+        let (mut r, mut giver) = (scene(0.0, true), scene(0.003, false));
+        let is = |r: &ReplicaImpl<PeWorld>| pile.map(|x| (r.physics.pose(x).expect("a body"), r.physics.is_awake(x)));
+        let theirs = is(&giver);
+        assert!(theirs.iter().all(|(_, awake)| *awake == Ok(false)), "it is at rest: {theirs:?}");
+        assert!(
+            giver.physics.island_of(pile[0]).len() == 3,
+            "it is a pile: {:?}, {theirs:?}",
+            giver.physics.island_of(pile[0])
+        );
+        assert!(is(&r).iter().zip(&theirs).all(|(a, b)| a.0 != b.0), "it tests nothing");
+        let of: BTreeSet<CellKey> = pile.iter().filter_map(|x| part(&giver).places().cell(*x)).collect();
+        let known = Known { state: CellState::Whole { since: at }, within: false };
+        let cells = of.iter().map(|c| (*c, known)).collect();
+        let brings = Some(Arrival { cells, ..giver.things_at(at, pile).expect("it is kept") });
+        let places = of.into_iter().map(|c| (c, PlaceIs::Here(Hash::ZERO))).collect();
+        let (alone, log, stood) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+        let a = GoesIn {
+            from: keys.key(1),
+            at,
+            since: None,
+            places,
+            alone,
+            log,
+            also: pile.into(),
+            brings,
+            stood,
+            counted: Arc::default(),
+        };
+        r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(Beside(true))));
+        r.answer_goes_in(&Arc::new(a), Frame(up_to)).expect("it goes in");
+        assert_eq!(is(&r), theirs, "as it goes in");
+        (0..60).for_each(|_| {
+            r.step(&[], true);
+            giver.step(&[], true);
+        });
+        assert_eq!(is(&r), is(&giver), "a second later");
+    }
+
+    /// (@engine-architect, @diverge-eng: case 46, where two begin a return with the same and still get something else out of it) One player's version of a pile takes the place of another's, who had it 3 mm elsewhere:
+    /// at rest, or just as it was pushed. From there on both do the same with it, to the last bit, whoever pushes it again: with it come its contacts, those that don't touch included, and whether it sleeps.
+    /// What two compare can't see all of that ([`pe_physics::PhysicsWorld::body_digests`]), so a difference there would show only later, and nobody would find where it came from.
+    #[test]
+    fn a_pile_that_was_taken_over_goes_on_as_for_whoever_had_it() {
+        use pe_seams::Class;
+        use pe_world::Input;
+        let keys = TestKeys::new(5, 3);
+        let pile = [3, 4, 5].map(|n| ObjectId::from_u128((1 << 90) + n));
+        let spot = |x: f64, y: f64, z: f64| Pos::ORIGIN.checked_add(Offset([x, y, z])).expect("in range");
+        let mut wrong = Vec::new();
+        for (what, pushed) in [("at rest", None), ("just pushed", Some(162)), ("still falling", Some(150))] {
+            let (mut by, there) = pushes_there(&keys);
+            let stands: Vec<_> = since_ever(&keys, -200.0, 10.0).into_iter().chain([there]).collect();
+            let mut push = |f: u64, x: ObjectId, impulse: [f32; 3]| {
+                by.next(Class::Input, Frame(f), Input::Push { object: x, impulse, at: None }.encode().into())
+            };
+            let early = pushed.map(|f| push(f, pile[2], [40.0, 60.0, 10.0]));
+            let late = push(170, pile[0], [300.0, 0.0, 120.0]);
+            let scene = |off: f64| {
+                let on_floor =
+                    [(pile[0], (10.0 + off, 16.3)), (pile[1], (10.5 + off, 16.3)), (pile[2], (10.25 + off, 26.3))];
+                let mut r = with_people((-12.3, 0.25), (18.3, 0.25), &on_floor, &stands);
+                let mut pose = r.physics.pose(pile[2]).expect("a body");
+                pose.position = [10.25 + off, 0.75, 16.3];
+                r.physics.set_state(pile[2], pose, [0.0; 3], [0.0; 3]).expect("within the world");
+                let w = r.world.part_world_mut().expect("a part");
+                w.insert(pile[2], pe_sim::Transform::at(spot(10.25 + off, 0.75, 16.3))).expect("placed");
+                w.set_member(keys.key(2), pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+                let settings = pe_world::InputSettings { push_budget: 1_000_000, ..w.input_settings() };
+                w.set_input_settings(settings).expect("within what is allowed");
+                w.hold_all(Frame(0));
+                r.tell_others(keys.key(0), 60);
+                for f in 30..170 {
+                    r.step(&early.iter().filter(|_| pushed == Some(f)).collect::<Vec<_>>(), true);
+                }
+                r
+            };
+            let (mut r, mut giver) = (scene(0.0), scene(0.003));
+            let is = |r: &ReplicaImpl<PeWorld>| {
+                pile.map(|x| {
+                    let ph = &r.physics;
+                    (ph.pose(x).expect("a body"), ph.velocity(x).expect("a body"), ph.is_awake(x))
+                })
+            };
+            let digests = |r: &ReplicaImpl<PeWorld>| r.physics.body_digests_of(pile).expect("bodies");
+            assert_ne!(is(&r), is(&giver), "{what}: it tests nothing");
+            assert_eq!(is(&giver).iter().any(|x| x.2 == Ok(true)), pushed.is_some(), "{what}: {:?}", is(&giver));
+            // Told of, and not as a place: what is here for certain stays then.
+            let came = given(&mut giver, pile, &BTreeSet::new());
+            let came = Arrival { named: Some(pile[0]), ..came };
+            r.put_arrival(&came).expect("it goes in");
+            assert_eq!(is(&r), is(&giver), "{what}: as it goes in");
+            let alike = digests(&r) == digests(&giver);
+            let mut first = None;
+            for f in 170..400 {
+                let acts = if f == 170 { vec![&late] } else { vec![] };
+                r.step(&acts, true);
+                giver.step(&acts, true);
+                if is(&r) != is(&giver) {
+                    first = first.or(Some(f));
+                }
+            }
+            let went = is(&r)[0].0.position[0] - 10.0;
+            assert!(went > 0.1, "{what}: the push did nothing, {went}");
+            println!(
+                "TAKEN OVER {what}: digests alike {alike}, first otherwise at {first:?}, in the end {:?} and {:?}",
+                is(&r)[0].0.position,
+                is(&giver)[0].0.position
+            );
+            if !alike || first.is_some() {
+                wrong.push((what, alike, first));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A box slides away from a crate that it lies close to without a touch, and somebody says how it does. The crate is the same here, so it stays, and only the box comes: as fast as they have it. And the two
+    /// have a contact again, or the box could go into the crate if it came back.
+    ///
+    /// Red with a group that comes in whole or not at all: the box is built from its rows, and is at rest.
+    #[test]
+    fn what_comes_without_what_lies_close_to_it_keeps_its_speed() {
+        let keys = TestKeys::new(5, 3);
+        let crate_ = ObjectId::from_u128((1 << 90) + 1);
+        let at = Frame(50);
+        // 62 kg, so a good metre a second.
+        let push = pe_world::Input::Push { object: BOX, impulse: [80.0, 0.0, 0.0], at: None };
+        let (mut by, there) = pushes_there(&keys);
+        let push = by.next(pe_seams::Class::Input, at, push.encode().into());
+        let (pushed, away) = ([&push], is_away(&keys));
+        let scene = |slides: bool| {
+            // The other one stands there, and this player beside it.
+            let stands: Vec<_> = since_ever(&keys, -200.0, 10.0).into_iter().chain([there.clone()]).collect();
+            let mut r = with_people((-12.3, 0.25), (18.3, 0.25), &[(crate_, (17.79, 16.3))], &stands);
+            let w = r.world.part_world_mut().expect("a part");
+            w.set_member(keys.key(2), pe_world::perm::EDITOR | pe_world::perm::ADMIN);
+            let settings = pe_world::InputSettings { push_budget: 1_000_000, ..w.input_settings() };
+            w.set_input_settings(settings).expect("within what is allowed");
+            r.step(&[&away], false);
+            (31..at.0).for_each(|_| _ = r.step(&[], false));
+            // Its contacts are found by a step.
+            r.physics.look_anew([BOX]).expect("a body");
+            r.step(if slides { &pushed[..] } else { &[] }, false);
+            r.keyframe(Frame(at.0 + 1));
+            assert!(r.count_as_stated(Frame(at.0 + 1)), "it is kept");
+            r
+        };
+        let at = Frame(at.0 + 1);
+        let (mut r, giver) = (scene(false), scene(true));
+        let theirs = giver.physics.velocity(BOX).expect("a body");
+        assert!(theirs.0[0] > 0.5, "it slides: {theirs:?}");
+        let near = |r: &ReplicaImpl<PeWorld>| r.physics.group_of(&[BOX], false).expect("a group").0.contains(&crate_);
+        let touches = giver.physics.island_of(BOX).contains(&crate_);
+        assert!(near(&giver) && !touches, "it lies close, without a touch: near {}, {theirs:?}", near(&giver));
+        let c = part(&giver).places().cell(BOX).expect("a place");
+        let cells = vec![(c, Known { state: CellState::Whole { since: at }, within: false })];
+        let brings = Some(Arrival { cells, ..giver.things_at(at, [BOX, crate_]).expect("it is kept") });
+        let (places, stood) = (vec![(c, PlaceIs::Here(Hash::ZERO))], BTreeSet::new());
+        let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+        let a = GoesIn {
+            from: keys.key(1),
+            at,
+            since: None,
+            places,
+            alone,
+            log,
+            also,
+            brings,
+            stood,
+            counted: Arc::default(),
+        };
+        r.tell_others(keys.key(0), 60);
+        r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+        let had = r.physics.pose(crate_).expect("a body");
+        r.answer_goes_in(&Arc::new(a), at).expect("it goes in");
+        assert_eq!(lies(&r, BOX), lies(&giver, BOX), "the box went in");
+        assert_eq!(r.physics.pose(crate_).expect("a body"), had, "the crate stays");
+        assert_eq!(r.physics.velocity(BOX).expect("a body"), theirs, "how fast it is");
+        r.step(&[], false);
+        assert!(near(&r), "they have no contact");
     }
 
     /// (@chunks-reviewer) A return goes in as of 50, and somebody had said from afar how they have one of its places, by their own side's world. That goes: what lies there stays as it is, also if they named

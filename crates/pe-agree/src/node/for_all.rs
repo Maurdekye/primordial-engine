@@ -159,12 +159,14 @@ impl Node {
     }
 
     /// This member's own last entry of `key` stamped below `before`. `None` if what is in memory doesn't say.
-    fn last_before(&self, key: &ChainKey, before: Frame) -> Option<(u64, EntryRef)> {
+    pub(crate) fn last_before(&self, key: &ChainKey, before: Frame) -> Option<(u64, EntryRef)> {
         // Of a chain that this game has ended it knows the end, whatever of it is still in memory. Not what is linked of it: after a new base that is only as much as whoever gave it knew (@chunks-reviewer).
         if let Some(c) = self.closed.iter().find(|c| c.key == *key && c.stamp < before) {
             return Some((c.seq, c.id));
         }
-        let mut last: Option<(u64, EntryRef)> = None;
+        // Its end is known, whether that is still in memory or not. An old action that always stays, such as somebody's admission, would else be taken for the end once all after it has left (@chunks-reviewer).
+        let ends = self.closed.iter().map(|c| (c.key, c.seq, c.id)).chain(self.my_head);
+        let mut last: Option<(u64, EntryRef)> = ends.into_iter().find(|e| e.0 == *key).map(|(_, seq, id)| (seq, id));
         for (seq, id) in self.by_seq.get(key)?.iter().rev() {
             // What lies between has left memory. Single older ones stay: they would say far too little (@chunks-reviewer).
             if last.is_some_and(|(before, _)| before != *seq) {

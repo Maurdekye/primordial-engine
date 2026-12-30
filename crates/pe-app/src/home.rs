@@ -42,11 +42,16 @@ use pe_world::content::{Content, ContentError, VERSION};
 use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard, dawn_ambience};
 use pe_world::preset::home::has_ground;
 
+pub mod apart;
+pub mod far;
 mod files;
 mod growing;
+pub mod kept;
 mod list;
 pub mod merging;
+pub mod packed;
 pub mod places;
+pub mod real;
 pub mod sides;
 pub mod versions;
 
