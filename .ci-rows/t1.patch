@@ -1,0 +1,140 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bc90479b6385c3e555e9002027e7d78476a60a82..9b10c5f48d87ae812527a7a00533f4b865eef4bf 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -28480,6 +28480,122 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    /// Walks along the row for as long as this isn't 0: down with 1, and up with -1.
++    struct Steered(Arc<std::sync::atomic::AtomicI32>);
++
++    impl pe_seams::MoveFeed for Steered {
++        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
++            Strolls(self.0.load(Ordering::SeqCst) as f32, f64::INFINITY).move_at(at)
++        }
++    }
++
++    /// (Point 21, @chunks-reviewer, @engine-architect) The same at a door that looks around itself in every step, with the third player beside it as they crash at second 20. The first one comes to the door from 100 m away, stays for ten
++    /// seconds and goes back. Only then the second one comes, from 100 m away on the other side. So the two are never there together, and what the second one knows of the places around the door goes by the first one's word on them.
++    /// The door may be a guess for whoever is there, but everything settles on for both.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
++    fn after_a_crash_two_who_come_to_a_door_one_after_the_other_settle_on() {
++        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
++        let all = std::thread::Builder::new().stack_size(stack).spawn(to_a_door_one_after_the_other);
++        all.expect("a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e));
++    }
++
++    fn to_a_door_one_after_the_other() {
++        use pe_seams::test_util::TestKeys;
++        use std::sync::atomic::AtomicI32;
++        const CRASH: u64 = 20;
++        const END: u64 = 220;
++        let hz = u64::from(RATE.hz());
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (TestKeys::new(12, 3), Hub::default());
++        // The one who crashes stands between the door and where the first one comes from.
++        let members = [(keys.key(0), 100.0), (keys.key(1), -100.0), (keys.key(2), 8.0)];
++        let (world, wasm, script) = a_door_and_a_cup(&keys, &members, [-2.0, 0.03, 1.0], 2.5);
++        let ways = [0, 1].map(|_| Arc::new(AtomicI32::new(0)));
++        let game = |i: usize| {
++            let (settings, run) = crate::net::runner_settings();
++            let mut runner = pe_replica::logic::LogicRunner::new(settings, run).expect("a runner");
++            runner.insert(&wasm).expect("it loads");
++            let made = |config| -> Box<dyn Replica> {
++                let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
++                let world = crate::fault::FaultWorld::new(world, None);
++                let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
++                Box::new(crate::world::with_reruns(replica).with_runner(Box::new(runner)))
++            };
++            a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
++        };
++        let walks = |i: usize| Arc::new(Steered(ways[i].clone()));
++        let mut sims = [game(0).with_moves(walks(0)), game(1).with_moves(walks(1)), game(2)];
++        let of = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
++        let door = |s: &Sim| of(s).store().get_raw(door_component(&script, "Door"), DOOR).map(<[u8]>::to_vec);
++        let at_z = |s: &Sim| {
++            let head = s.replica.view().heads.iter().find(|h| h.own).map(|h| h.pos);
++            (head.expect("a head") - Pos::ORIGIN).0[2]
++        };
++        // When the first one got there, when they were away again, and when the second one got there.
++        let mut when: [Option<u64>; 3] = [None; 3];
++        let (mut held, mut guessed) = ([0; 2], [false; 2]);
++        for f in 1..=END * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            if f == CRASH * hz {
++                sims[..2].iter_mut().for_each(|s| _ = s.down.insert(keys.key(2)));
++            }
++            let up = if f < CRASH * hz { 3 } else { 2 };
++            sims[..up].iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if !f.is_multiple_of(hz / 10) {
++                continue;
++            }
++            let (t, at) = (f / hz, [0, 1].map(|i: usize| at_z(&sims[i])));
++            let [there, away, second] = &mut when;
++            if t == CRASH + 5 && there.is_none() {
++                ways[0].store(1, Ordering::SeqCst);
++            }
++            if there.is_none() && at[0] < 14.0 {
++                ways[0].store(0, Ordering::SeqCst);
++                *there = Some(t);
++            }
++            if away.is_none() && there.is_some_and(|since| t >= since + 10) {
++                ways[0].store(-1, Ordering::SeqCst);
++                if at[0] > 95.0 {
++                    ways[0].store(0, Ordering::SeqCst);
++                    ways[1].store(-1, Ordering::SeqCst);
++                    *away = Some(t);
++                }
++            }
++            if second.is_none() && at[1] > -6.0 {
++                ways[1].store(0, Ordering::SeqCst);
++                *second = Some(t);
++            }
++            if !f.is_multiple_of(hz) {
++                continue;
++            }
++            let is_there = [there.is_some() && away.is_none(), second.is_some()];
++            for (i, s) in sims[..2].iter_mut().enumerate() {
++                guessed[i] |= is_there[i] && of(s).open().things.contains_key(&DOOR);
++                held[i] = held[i].max(t.saturating_sub(settled_s(s)));
++                if f.is_multiple_of(10 * hz) {
++                    let (settled, w) = (settled_s(s), of(s));
++                    println!(
++                        "{t} s, player {i}: at {:.1} m, settled {settled} s, guesses {:?} and {} places, words {:?}",
++                        at[i],
++                        w.open().things,
++                        w.open().cells.len(),
++                        w.words()
++                    );
++                }
++            }
++        }
++        let settled = [0, 1].map(|i: usize| settled_s(&mut sims[i]));
++        println!(
++            "there, away again, and the second one there: {when:?} s; settled {settled:?} s of {END}, at most {held:?} s behind; a guess: {guessed:?}; the door {:?}",
++            [0, 1].map(|i: usize| door(&sims[i]))
++        );
++        assert!(when[2].is_some_and(|t| t + 60 < END), "they never got to the door: {when:?}");
++        assert!(settled.iter().all(|s| s + 15 > END), "somebody waits for whom nobody hears: {settled:?} of {END}");
++        assert!(guessed[1], "the door was no guess for whoever came last: it tests nothing");
++    }
++
+     /// Two whole games in the row of crates, all of which is there at first. The first player has the domain's file, and the second one is
+     /// 150 m along the row. Both are admins and stand still.
+     struct RowWithFile {
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])
