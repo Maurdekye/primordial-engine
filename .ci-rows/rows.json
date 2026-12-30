@@ -1,0 +1,19 @@
+{
+ "rows": [
+  {
+   "name": "one 1",
+   "kind": "one",
+   "platform": "linux-x64",
+   "tree": "f14a2415cba40718cd7043329f02e0d460b227b6",
+   "args": [
+    "test",
+    "-p",
+    "pe-diverge",
+    "--lib",
+    "--",
+    "apart::tests::an_answer_that_waits_in_the_line_isn_t_given_twice"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
