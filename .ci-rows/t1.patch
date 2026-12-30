@@ -1,0 +1,172 @@
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index bc90479b6385c3e555e9002027e7d78476a60a82..c15da9e936062bc685eca6f52b18d2b35fe5b477 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -34697,6 +34697,96 @@ pub(crate) mod tests {
+ 
+     const DOOR: ObjectId = ObjectId::from_u128(REAL + 0xd000_0000);
+ 
++    /// Walks straight on for as long as this is set.
++    struct WhileSet(Arc<AtomicBool>);
++
++    impl pe_seams::MoveFeed for WhileSet {
++        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
++            Strolls(if self.0.load(Ordering::SeqCst) { 1.0 } else { 0.0 }, f64::INFINITY).move_at(at)
++        }
++    }
++
++    /// (@chunks-reviewer, @engine-architect) Three games. The second and the third player stand beside a door that looks around itself in every step. At second 20 the third one's line drops, for good. At second 25 the first one sets
++    /// out from 100 m away and walks up to the door. The two who are left have the same door, and everything settles on for both: nobody waits for somebody whom nobody hears.
++    #[test]
++    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
++    fn whoever_walks_up_to_a_door_beside_somebody_whose_line_dropped_settles_on() {
++        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
++        let all = std::thread::Builder::new().stack_size(stack).spawn(up_to_a_door_beside_somebody_silent);
++        all.expect("a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e));
++    }
++
++    fn up_to_a_door_beside_somebody_silent() {
++        use pe_seams::test_util::TestKeys;
++        const END: u64 = 180;
++        let hz = u64::from(RATE.hz());
++        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
++        let (keys, hub) = (TestKeys::new(12, 3), Hub::default());
++        // Whoever comes stops before the second one, and the third one stands behind that one.
++        let members = [(keys.key(0), 100.0), (keys.key(1), 0.0), (keys.key(2), -8.0)];
++        let (world, wasm, script) = a_door_and_a_cup(&keys, &members, [-2.0, 0.03, 1.0], 2.5);
++        let walks = Arc::new(AtomicBool::new(false));
++        let game = |i: usize| {
++            let (settings, run) = crate::net::runner_settings();
++            let mut runner = pe_replica::logic::LogicRunner::new(settings, run).expect("a runner");
++            runner.insert(&wasm).expect("it loads");
++            let made = |config| -> Box<dyn Replica> {
++                let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
++                let world = crate::fault::FaultWorld::new(world, None);
++                let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
++                Box::new(crate::world::with_reruns(replica).with_runner(Box::new(runner)))
++            };
++            a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
++        };
++        let mut sims = [game(0).with_moves(Arc::new(WhileSet(walks.clone()))), game(1), game(2)];
++        let of = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
++        let door = |s: &Sim| of(s).store().get_raw(door_component(&script, "Door"), DOOR).map(<[u8]>::to_vec);
++        let at_z = |s: &Sim| {
++            let head = s.replica.view().heads.iter().find(|h| h.own).map(|h| h.pos);
++            (head.expect("a head") - Pos::ORIGIN).0[2]
++        };
++        let (mut there, mut held) = (None, [0; 2]);
++        for f in 1..=END * hz {
++            let now = clock.host_time_of(Frame(f));
++            hub.now.store(now.0, Ordering::SeqCst);
++            let up = if f < 20 * hz { 3 } else { 2 };
++            sims[..up].iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
++            if f == 21 * hz {
++                sims[..2].iter_mut().for_each(|s| s.link_down(keys.key(2), Frame(f), now));
++            }
++            if f == 25 * hz {
++                walks.store(true, Ordering::SeqCst);
++            }
++            if there.is_none() && f > 25 * hz && at_z(&sims[0]) < 6.0 {
++                walks.store(false, Ordering::SeqCst);
++                there = Some(f / hz);
++            }
++            if !f.is_multiple_of(hz) {
++                continue;
++            }
++            for (s, held) in sims.iter_mut().zip(&mut held) {
++                *held = (*held).max((f / hz).saturating_sub(settled_s(s)));
++            }
++            if f.is_multiple_of(10 * hz) {
++                for (i, s) in sims[..2].iter_mut().enumerate() {
++                    let (settled, w) = (settled_s(s), of(s));
++                    println!(
++                        "{} s, player {i}: at {:.1} m, settled {settled} s, guesses {:?} and {} places",
++                        f / hz,
++                        at_z(s),
++                        w.open().things,
++                        w.open().cells.len()
++                    );
++                }
++            }
++        }
++        let settled = [0, 1].map(|i: usize| settled_s(&mut sims[i]));
++        println!("there at {there:?} s; settled {settled:?} s of {END}, and at most {held:?} s behind");
++        assert!(there.is_some_and(|s| s < 90), "they never got to the door: {there:?}");
++        assert!(settled.iter().all(|s| s + 15 > END), "somebody waits for whom nobody hears: {settled:?} of {END}");
++        assert_eq!(door(&sims[0]), door(&sims[1]), "not the same door for both");
++    }
++
+     fn door_component(script: &pe_replica::logic::Described, name: &str) -> pe_sim::ComponentId {
+         script.components.iter().find(|c| c.name() == name).expect("a component").id()
+     }
+diff --git a/crates/pe-world/src/tree/stated.rs b/crates/pe-world/src/tree/stated.rs
+index 85faf9595b2142c316b1a8e44150520dd442f82d..de8afc3efff01bc13790917228a8afbc343bfa88 100644
+--- a/crates/pe-world/src/tree/stated.rs
++++ b/crates/pe-world/src/tree/stated.rs
+@@ -316,6 +316,53 @@ impl Parts {
+     }
+ 
+     fn thing_waits(&self, asks: &Asks, x: ObjectId) -> bool {
++        let waits = self.thing_waits_now(asks, x);
++        self.print_why(asks, x, waits);
++        waits
++    }
++
++    /// Only to look at: why something does or doesn't wait for somebody silent, once a second at most.
++    fn print_why(&self, asks: &Asks, x: ObjectId, waits: bool) {
++        static SAID: std::sync::Mutex<BTreeSet<(ObjectId, u64, bool, Vec<MemberKey>)>> =
++            std::sync::Mutex::new(BTreeSet::new());
++        let on = self.leans.get(&x);
++        let at = on.map_or(0, |on| on.last().0 / 60);
++        let key = (x, at, waits, asks.unsure.iter().copied().collect());
++        if !SAID.lock().expect("one at a time").insert(key) {
++            return;
++        }
++        println!(
++            "WHY {x:?} waits for somebody silent: {waits}; a guess since {:?}, last went by something old at {:?}; unsure {:?}, silent {:?}, words {:?}, all right {:?}, away {}, late {}",
++            self.open.things.get(&x),
++            on.map(|on| on.last()),
++            asks.unsure,
++            asks.silent,
++            self.words,
++            self.all_right,
++            self.open.away.contains(&x),
++            self.late.contains(&x)
++        );
++        let own = self.cells.places.cell(x);
++        for (c, who) in on
++            .into_iter()
++            .flat_map(|on| on.who())
++            .map(|(c, who)| (*c, who.clone()))
++            .chain(own.map(|c| (c, BTreeSet::new())))
++        {
++            let unheard = self.old.as_ref().map(|o| o.unheard(&c));
++            let there: Vec<MemberKey> = self.presences.in_cell(&c).map(|(m, _)| m).collect();
++            println!(
++                "WHY     {c:?}: who {who:?}, old {}, coming {}, right up to {:?}, known {:?}, unheard {unheard:?}, there {there:?}, a guess {:?}",
++                self.is_old(&c),
++                self.is_coming(&c),
++                self.right_up_to(&c),
++                self.here.known(&c),
++                self.open.cells.get(&c)
++            );
++        }
++    }
++
++    fn thing_waits_now(&self, asks: &Asks, x: ObjectId) -> bool {
+         // For something that isn't here at all: that may still come.
+         if self.open.away.contains(&x) {
+             return false;
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])
