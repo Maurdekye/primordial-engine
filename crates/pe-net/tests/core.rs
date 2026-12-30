@@ -2536,6 +2536,45 @@ fn what_an_established_link_owed_goes_on_the_duplicate_that_replaces_it() {
     assert!(contests > 0, "no round exercised the duplicate contest");
 }
 
+/// (Point 24, `l45-1417a`) Two members on a long line dial each other at about the same time: the first connection brings the link up, then the
+/// other one takes its place. The first is closed and drains for some seconds more, in which it hears nothing. That says nothing of the link, which
+/// is up at both to the end. Red before: a second later the app was told that the link is quiet, and never that it is up again, so it answered
+/// nothing that this player asked for, for ten minutes.
+#[test]
+fn a_link_that_took_another_s_place_isn_t_quiet_with_it() {
+    let mut net = Net::new();
+    net.delay_ms = 400;
+    let one = net.add(1, "10.0.0.1:4433", true, "pe 0.1");
+    let two = net.add(2, "10.0.0.2:4433", true, "pe 0.1");
+    // Of two connections the one that the lower key dialled stays.
+    let (m, d) = if net.nodes[one].key < net.nodes[two].key { (one, two) } else { (two, one) };
+    let (km, kd, at_m, at_d) = (net.nodes[m].key, net.nodes[d].key, net.nodes[m].addr, net.nodes[d].addr);
+    let now = net.now;
+    net.nodes[d].core.dial_member(now, km, &[at_m]);
+    // The first dial is on its way, and not up yet.
+    run_admitting(&mut net, m, d, 1_000);
+    let now = net.now;
+    net.nodes[m].core.dial_member(now, kd, &[at_d]);
+    run_admitting(&mut net, m, d, 15_000);
+    let of = |i: usize, p: PeerId| -> Vec<&NetEvent> {
+        let link = |e: &&NetEvent| {
+            [NetEvent::LinkUp { peer: p }, NetEvent::LinkDegraded { peer: p }, NetEvent::LinkDown { peer: p }]
+                .contains(e)
+        };
+        net.nodes[i].events.iter().filter(link).collect()
+    };
+    let (at_m, at_d) = (of(m, kd), of(d, km));
+    let ups = |of: &[&NetEvent]| of.iter().filter(|e| matches!(e, NetEvent::LinkUp { .. })).count();
+    assert!(
+        ups(&at_m).max(ups(&at_d)) > 1,
+        "nothing took the first one's place, so it tests nothing: {at_m:?} / {at_d:?}"
+    );
+    for (i, peer, events) in [(m, kd, &at_m), (d, km, &at_d)] {
+        assert_eq!(net.nodes[i].core.link(peer).state, LinkState::Up, "{events:?}");
+        assert_eq!(events.last(), Some(&&NetEvent::LinkUp { peer }), "{events:?}");
+    }
+}
+
 #[test]
 fn what_a_redial_that_gives_up_held_is_counted_dropped() {
     let (mut net, a, b) = members_with(redialling(5_000));

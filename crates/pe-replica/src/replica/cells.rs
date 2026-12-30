@@ -60,7 +60,7 @@ pub struct Arrival {
     pub own: Option<Arc<Arrival>>,
     /// Those of its cells that were here from an older copy until it came, in use or standing in, each with what lay in it when that began
     /// ([`pe_seams::Places::uses_older`]). It takes the place of that copy, and what came there since stays: whoever has this one couldn't know of it.
-    /// Of a place that stands in ([`pe_seams::Places::stands`]) also those that were missing until then: nothing lay in them.
+    /// Of a place that stands in ([`pe_seams::Places::stands`]) all of them, each only with what is on players: whatever else lies there and isn't in the copy stays.
     pub older: Option<Arc<Lay>>,
     /// Whoever gives it doesn't have it for certain ([`Says::Guess`](pe_seams::presence::walking::Says::Guess)): all of it is a guess here until it comes from somebody who does.
     pub guess: bool,
@@ -919,6 +919,8 @@ pub(super) struct Cells {
     pub(super) laid: Option<Frame>,
     /// Places in use here from an older copy ([`Arrival::older`]).
     pub(super) older: Lay,
+    /// Of those in which an older copy only stands in, what it put there itself: if another one takes its place, that goes. Whatever else lies there came from somebody, and stays.
+    pub(super) put_there: Lay,
     /// The state at the end of this player's own part, once they have gone over to the others' ([`super::far`]).
     pub(super) own_was: Option<Box<World>>,
     /// The ends that the world has named, by whose they are and the frame at which they began ([`Gap::begun`]).
@@ -1837,6 +1839,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let w = self.world.part_world_mut().expect("a part");
         w.put_in(&a.world, &ids).map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
         w.went_along(&below, &a.world);
+        // An older copy only stands in, and somebody moved a group since that one of its things hangs in: that is where its row says now, not where its body was then.
+        let at = |w: &World, x: &ObjectId| w.store().world_transform(*x);
+        let its = ids.iter().filter(|x| a.stands && part.holds(**x) && w.store().exists(**x));
+        let along: Vec<ObjectId> = its.copied().filter(|x| at(w, x) != at(&a.world, x)).collect();
+        let how = |x: &ObjectId| if part.has_static(*x) { Change::Rebuilt } else { Change::Teleported };
+        let along: Vec<(ObjectId, Change)> = along.iter().map(|x| (*x, how(x))).collect();
         // Something that was gone from its place is found again by whatever says where it is, not by an answer alone (@chunks-reviewer).
         // Not what is fixed and stays here as it was.
         let found: Vec<ObjectId> =
@@ -1881,6 +1889,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         w.are_certain(right);
         w.close_cells(&came);
         w.follow_open();
+        if !along.is_empty() {
+            self.faults += u64::from(self.reconcile(a.at, &along).faults);
+        }
         if !a.woke {
             self.stand_as_came(&ids.union(&begins).copied().collect())?;
         }
@@ -1895,8 +1906,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         let w = self.world.part_world_mut().expect("a part");
         // What stayed here for what was done to it may lie in something that came. Nobody else could ever say how the two met: they do so now.
-        let (meet, missed): (Vec<_>, Vec<_>) =
-            put.missed.iter().copied().partition(|(x, y)| newer.contains(x) || newer.contains(y));
+        // The same where an older copy only stands in.
+        let stayed = |x: &ObjectId| newer.contains(x) || a.stands && begins.contains(x);
+        let (meet, missed): (Vec<_>, Vec<_>) = put.missed.iter().copied().partition(|(x, y)| stayed(x) || stayed(y));
         self.physics.look_anew(meet.into_iter().flat_map(|(x, y)| [x, y]).collect::<BTreeSet<_>>())?;
         let missed: BTreeSet<ObjectId> = missed.into_iter().flat_map(|(x, y)| [x, y]).collect();
         if a.woke {
@@ -2626,7 +2638,7 @@ fn waiting(w: &World, a: &Arrival, woke: &BTreeSet<ObjectId>) -> (BTreeSet<Objec
     begins.retain(|x| places.cell(*x).is_some_and(|c| stands_in(&c) || was_thrown(x, &c)));
     // It costs what lies in those cells, and one look at where everything is.
     let now = std::cell::OnceCell::new();
-    for (c, lay) in older.into_iter().flatten().filter(|(c, _)| covers(&came, c) && goes_over(c)) {
+    for (c, lay) in older.into_iter().flatten().filter(|(c, _)| covers(&came, c) && (a.stands || goes_over(c))) {
         let lies = now.get_or_init(|| w.cells_now()).things_in(&[(*c, false)]);
         let new = lies.into_iter().filter(|x| !lay.contains(x) && !comes(x));
         let new: Vec<ObjectId> = new.filter(|x| w.store().exists(*x)).collect();
