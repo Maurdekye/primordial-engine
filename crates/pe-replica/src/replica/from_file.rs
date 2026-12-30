@@ -65,6 +65,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
 
     fn uses_older(&mut self, cells: &BTreeMap<CellKey, Frame>) {
         self.cells.older.retain(|c, _| cells.contains_key(c));
+        self.cells.put_there.retain(|c, _| cells.contains_key(c));
         let Some(now) = self.world.part_world() else { return };
         // Each state is looked up once, however many places lie in it: every look compares it with the one before.
         let mut looked_up: BTreeMap<Option<Frame>, pe_world::walk::CellsNow<'_>> = BTreeMap::new();
@@ -122,6 +123,7 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
         } else {
             self.arrive(*a).map_err(not)?;
         }
+        self.cells.put_there.extend(lay.iter().cloned());
         self.cells.older.extend(lay);
         Ok(things)
     }
@@ -258,8 +260,22 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Places for ReplicaImpl<W> {
     }
 
     fn stands(&self, place: &Sealed, at: Frame, real: &dyn Fn(&CellKey) -> bool) -> Option<Sealed> {
-        let mut stands = self.standing(place.downcast_ref()?, at, real)?;
-        stands.older = Some(Arc::new(self.lay_of(&stands.cells, true)));
+        let a: &Arrival = place.downcast_ref()?;
+        let (mut stands, now) = (self.standing(a, at, real)?, self.state_of(at)?.0);
+        let mut lay = self.lay_of(&stands.cells, true);
+        // Whatever lies there and isn't in the copy stays, also if it lay there before that was made: somebody may have thrown it in who is present in no small place, so nobody could ever bring it back
+        // (@engine-architect, @chunks-reviewer). But what is on a player goes by whether they are about ([`Arrival::stands`]), and what only an older copy put there goes with that one. One from the domain's file is as of
+        // no frame, and may lack what is long gone.
+        let own = now.on_players();
+        for (c, _) in &stands.cells {
+            if a.at > Frame(0) {
+                let put = self.cells.put_there.get(c).into_iter().flatten();
+                lay.insert(*c, own.iter().chain(put).copied().collect());
+            } else if !now.here().has(c) {
+                lay.insert(*c, now.things_in(&[(*c, false)]));
+            }
+        }
+        stands.older = Some(Arc::new(lay));
         Some(Box::new(stands))
     }
 

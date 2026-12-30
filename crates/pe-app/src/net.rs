@@ -279,6 +279,11 @@ pub fn set_spill_root(data_dir: &Path) {
     let _ = SPILL_ROOT.set(root);
 }
 
+/// The per-user data folder that [`set_spill_root`] was given, for what outlives the game. `None` where none was named.
+pub fn data_folder() -> Option<PathBuf> {
+    SPILL_ROOT.get()?.parent().map(Path::to_path_buf)
+}
+
 /// The file a live session holds open in its spill folder ([`SpillLock`]).
 pub const SPILL_LOCK: &str = "live.lock";
 

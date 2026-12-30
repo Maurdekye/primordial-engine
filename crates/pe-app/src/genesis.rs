@@ -1115,7 +1115,7 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::clock::LocalClock;
     use pe_replica::logic::LogicRunner;
@@ -1183,6 +1183,11 @@ mod tests {
             home: None,
             home_access: None,
         }
+    }
+
+    /// A session's record.
+    pub fn a_record() -> Genesis {
+        Genesis::ball_pit_concrete(&params(), clock(), runner()).expect("a genesis").0
     }
 
     /// B rebuilds A's frame-0 world from the record alone: the same root, the same line and pe-agree configuration,

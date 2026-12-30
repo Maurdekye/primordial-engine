@@ -33,6 +33,8 @@ use pe_seams::statement::Ends;
 use pe_seams::{CellKey, Frame, Hash, HostTime, MemberKey, NotPutIn, Places, Replica, Sealed};
 use pe_world::presence::{Copied, Start};
 
+use super::waited::{self, Waited, What, Whose};
+
 /// How long the slow one's answer is waited for, and then that of each who has an older copy.
 pub(super) const ANSWERS: Duration = Duration::from_secs(5);
 /// How long the word on theirs is waited for of somebody who lacks the place as well ([`At::lacks`]).
@@ -102,9 +104,9 @@ fn alone(cell: &CellKey) -> CellAsk {
 }
 
 /// Who fetches `cell` for everybody: the first of those who are there and can be asked.
-fn is_first(all: &Presences, cell: &CellKey, me: &MemberKey, here: &dyn Fn(&MemberKey) -> bool) -> bool {
+fn first(all: &Presences, cell: &CellKey, me: &MemberKey, here: &dyn Fn(&MemberKey) -> bool) -> Option<MemberKey> {
     let there = all.holding(cell).filter(|h| h.who == *me || here(&h.who));
-    there.map(|h| (h.since, h.who)).min().is_some_and(|(_, who)| who == *me)
+    there.map(|h| (h.since, h.who)).min().map(|(_, who)| who)
 }
 
 /// The frame from which on it goes on: that at which the first of those who are there came.
@@ -469,6 +471,9 @@ pub(super) struct Next {
 #[derive(Default)]
 pub(super) struct Handed {
     wants: BTreeMap<CellKey, Wanting>,
+    /// For the log: how long each of these has waited for whom, however often it was looked for anew; and those that are there since.
+    waited: BTreeMap<CellKey, Waited>,
+    came: waited::Came,
     asked: Vec<Asked>,
     ways: Vec<OnItsWay>,
     /// Since when places have waited for their turn, and when that was last said.
@@ -485,9 +490,38 @@ pub(super) struct Handed {
 }
 
 impl Handed {
-    /// This player lacks `cell`, and all who can be asked for it say that they don't have it.
+    /// The same as of now.
+    #[cfg(test)]
     pub fn want(&mut self, cell: CellKey, now: HostTime) {
-        self.wants.entry(cell).or_insert_with(|| Wanting::anew(now, now.plus(AHEAD)));
+        self.want_since(cell, now, || Waited::since(now));
+    }
+
+    /// This player lacks `cell`, and all who can be asked for it say that they don't have it. `waited`: for how long it has been lacking.
+    pub fn want_since(&mut self, cell: CellKey, now: HostTime, waited: impl FnOnce() -> Waited) {
+        self.wants.entry(cell).or_insert_with(|| {
+            self.waited.insert(cell, waited());
+            Wanting::anew(now, now.plus(AHEAD))
+        });
+    }
+
+    /// Before each look, for the log: `may_have` says who may still have a cell as it is now, though all were asked, and whether they said "not yet".
+    pub fn count_waits(&mut self, now: HostTime, may_have: &dyn Fn(&CellKey) -> Vec<(MemberKey, bool)>) {
+        self.waited.retain(|c, _| self.wants.contains_key(c));
+        for (c, w) in &mut self.waited {
+            w.look(may_have(c).into_iter().map(|(m, not_yet)| (m, What::Now, not_yet)).collect(), now);
+        }
+    }
+
+    /// For the log: these went on from an older copy or empty. `there`: somebody is in them.
+    pub fn went_on<'a>(&mut self, cells: impl IntoIterator<Item = &'a CellKey>, there: bool, now: HostTime) {
+        for c in cells {
+            self.waited.remove(c).into_iter().for_each(|w| self.came.add(there, *c, w, now));
+        }
+    }
+
+    /// The lines on those.
+    pub fn say_waited(&mut self, now: HostTime) -> Vec<String> {
+        self.came.say(now)
     }
 
     /// One look.
@@ -503,6 +537,11 @@ impl Handed {
             let beside = || at.all.range(at.me).is_some_and(|r| r.ring_since(cell).is_some());
             let stands = from.is_none() && beside();
             let from = if stands { Some(at.present) } else { from.filter(|_| at.all.present(at.me, cell).is_some()) };
+            let waited = self.waited.entry(*cell).or_insert_with(|| Waited::since(at.now));
+            if from.is_none() {
+                // Nobody waits for it yet.
+                *waited = Waited::since(at.now);
+            }
             let Some(from) = from.filter(|_| !(own.soon)(cell)) else {
                 if !w.comes {
                     *w = w.again(at.now);
@@ -514,12 +553,14 @@ impl Handed {
             }
             // Whoever isn't the first one has it from them, unless nothing comes of it. If the first one goes, the next one is it. What stands
             // in everybody has by themselves: nobody hands that on as the real one.
-            if !w.comes
-                && w.turn.is_none()
-                && (stands || is_first(at.all, cell, at.me, at.linked) || at.now >= w.since.plus(4 * ANSWERS))
-            {
-                (w.turn, w.asked_age) = (Some(at.now), at.now);
-                next.how_old.push(alone(cell));
+            if !w.comes && w.turn.is_none() {
+                let first = first(at.all, cell, at.me, at.linked);
+                if stands || first == Some(*at.me) || at.now >= w.since.plus(4 * ANSWERS) {
+                    (w.turn, w.asked_age) = (Some(at.now), at.now);
+                    next.how_old.push(alone(cell));
+                } else if let Some(m) = first {
+                    waited.waits_for((m, What::First, false));
+                }
             }
             let Some(turn) = w.turn.filter(|_| !w.comes) else { return true };
             let long = w.owed.is_some_and(|since| at.now >= since.plus(WORD));
@@ -528,8 +569,10 @@ impl Handed {
             let left = match &mut w.older {
                 Some(left) => left,
                 none => {
+                    let age = |m: &MemberKey| -> Whose { (*m, What::Age, w.not_yet.contains_key(m)) };
                     let waits = at.now < turn.plus(ANSWERS);
                     if waits && !of.is_empty() && !w.refused {
+                        of.iter().for_each(|(m, _)| waited.waits_for((*m, What::Copy, w.not_yet.contains_key(m))));
                         let (of, last) = of[w.times % of.len()];
                         let cells = slow.entry((of, last, from)).or_default();
                         if w.asked.is_none_or(|t| at.now >= t.plus(AGAIN)) && cells.len() < MAX_CELLS {
@@ -539,11 +582,14 @@ impl Handed {
                         return true;
                     }
                     if waits && at.others.iter().any(|m| !w.said.contains_key(m)) {
+                        at.others.iter().filter(|m| !w.said.contains_key(*m)).for_each(|m| waited.waits_for(age(m)));
                         return true;
                     }
                     // Whoever lacks it as well may have had a newer one than all the others, and nobody else can say so (@engine-architect).
                     let silent = |m: &MemberKey| !w.said.contains_key(m) && !w.not_yet.contains_key(m);
                     if at.now < turn.plus(LACKS_IT) && at.others.iter().any(|m| silent(m) && (at.lacks)(m, cell)) {
+                        let lack = at.others.iter().filter(|m| silent(m) && (at.lacks)(m, cell));
+                        lack.for_each(|m| waited.waits_for(age(m)));
                         if at.now >= w.asked_age.plus(ANSWERS) {
                             w.asked_age = at.now;
                             next.how_old.push(alone(cell));
@@ -554,6 +600,7 @@ impl Handed {
                     let says_so = |m: &MemberKey| w.not_yet.get(m).is_some_and(|t| at.now < t.plus(3 * ANSWERS));
                     let owes = |m: &MemberKey| (own.owes)(None, cell, Frame(0), m);
                     if let Some(m) = at.others.iter().find(|m| says_so(m) && !(gives_up && owes(m))) {
+                        at.others.iter().filter(|m| says_so(m)).for_each(|m| waited.waits_for(age(m)));
                         if owes(m) {
                             w.owed.get_or_insert(at.now);
                             next.waits.push((*cell, *m, w.last.get(m).copied()));
@@ -588,6 +635,7 @@ impl Handed {
                     let up_to = all.first().map(|(f, _)| *f).unwrap_or_default();
                     let owes = |m: &&MemberKey| !w.said.contains_key(*m) && (own.owes)(best, cell, up_to, m);
                     if let Some(m) = at.others.iter().find(owes).filter(|_| !gives_up) {
+                        waited.waits_for(age(m));
                         w.owed.get_or_insert(at.now);
                         next.waits.push((*cell, *m, w.last.get(m).copied()));
                         if at.now >= w.asked_age.plus(ANSWERS) {
@@ -614,6 +662,7 @@ impl Handed {
                 let who = left[0].1;
                 let owes = who != *at.me && at.others.contains(&who) && (own.owes)(next_best, cell, up_to, &who);
                 if owes && !gives_up {
+                    waited.waits_for((who, What::Copy, w.last.get(&who) == Some(&Says::NotYet)));
                     w.owed.get_or_insert(at.now);
                     next.waits.push((*cell, who, w.last.get(&who).copied()));
                     if at.now >= w.tried.plus(ANSWERS) {
@@ -636,6 +685,7 @@ impl Handed {
                     }
                 }
                 Some((_, who)) => {
+                    waited.waits_for((*who, What::Copy, w.last.get(who) == Some(&Says::NotYet)));
                     let cells = next.older.entry(*who).or_default();
                     if w.asked.is_none_or(|t| at.now >= t.plus(AGAIN)) && cells.len() < MAX_CELLS {
                         w.asked = Some(at.now);
@@ -678,6 +728,7 @@ impl Handed {
     /// This machine's world has been replaced by another one ([`super::Walking::forget_asked`]): what is lacking in that one is looked for from the beginning, and nothing goes in that was on its way.
     pub fn forget(&mut self) {
         self.wants.clear();
+        self.waited.clear();
         self.asked.clear();
         self.ways.clear();
     }
@@ -2178,5 +2229,82 @@ mod tests {
         assert_eq!(look(&mut h, 3_100, 0.5, None), (1, vec![], vec![]));
         [X, Z].into_iter().for_each(|m| hear(&mut h, m, None));
         assert_eq!(look(&mut h, 3_100, 0.6, None), (0, vec![], vec![Else::Empty(c, Frame(3_000))]));
+    }
+
+    /// (@engine-architect) The log says how long a place took from when it was lacking, and whose answer that waited for: X says nothing and Z "not yet". What it took while this player wasn't there doesn't count,
+    /// nor does a place that somebody gave after all; looking for it anew doesn't begin the count anew. Red with the time before this player came counted.
+    #[test]
+    fn the_log_says_for_whom_a_place_has_waited() {
+        let over = ends(&[]);
+        let t = trail(&[(X, 10, 30), (Z, 10, 40), (ME, 10, 0), (ME, 1_500, 10)], &over);
+        let (before, there) = (t.at(Frame(1_000)), t.at(Frame(2_000)));
+        let s = |secs: f64| HostTime((secs * 1e9) as i64);
+        let look = |h: &mut Handed, all: &Presences, secs: f64, may_have: &[(MemberKey, bool)]| {
+            let at = At {
+                me: &ME,
+                now: s(secs),
+                all,
+                trail: &t,
+                ends: &over,
+                linked: &linked,
+                others: &[X, Z],
+                lacks: &|_, _| false,
+                present: Frame(2_000),
+            };
+            let own = Own {
+                here: &none,
+                soon: &|_| !may_have.is_empty(),
+                older: &|_| None,
+                lacks: &|_, _, _| Vec::new(),
+                owes: &|_, _, _, _| false,
+                anew_for: None,
+            };
+            h.count_waits(s(secs), &|_| may_have.to_vec());
+            h.look(&at, &own).other
+        };
+        let not_yet = |h: &mut Handed, m: MemberKey, secs: f64| {
+            h.wants.values_mut().for_each(|w| w.hear_not_yet(m, s(secs)));
+        };
+        let mut h = Handed::default();
+        // Three seconds until all were asked, two more in which X may still have it, and then five for X and seven for Z.
+        h.want_since(cell(10), s(3.0), || Waited::after_all(s(0.0), vec![(X, false)], s(3.0)));
+        h.want(cell(11), s(3.0));
+        assert_eq!(look(&mut h, &there, 3.0, &[(X, false)]), []);
+        assert_eq!(look(&mut h, &there, 5.0, &[]), []);
+        not_yet(&mut h, Z, 5.0);
+        assert_eq!(look(&mut h, &there, 5.0, &[]), []);
+        assert_eq!(look(&mut h, &there, 10.0, &[]), []);
+        h.wants.values_mut().for_each(|w| w.hear(Z, None));
+        assert_eq!(look(&mut h, &there, 12.0, &[]).len(), 2);
+        h.went_on(&[cell(10)], true, s(12.0));
+        h.begun(&[cell(10), cell(11)]);
+        assert_eq!(h.say_waited(s(12.9)), Vec::<String>::new(), "others may follow");
+        let said = h.say_waited(s(13.0));
+        let (x, z) = (crate::leave::player(X), crate::leave::player(Z));
+        let has = [
+            "1 places that somebody is in went on from an older copy or empty, 1 of them after 1 s or more".to_string(),
+            "the longest took 12.0 s, level".to_string(),
+            format!(
+                "3.0 s until all had been asked for it as it is now: {x} said nothing; 9.0 s for answers after that"
+            ),
+            format!("7.0 s for {z} (how old theirs is; said \"not yet\")"),
+            format!("5.0 s for {x} (how old theirs is; said nothing)"),
+            format!("2.0 s for {x} (whether they have it as it is now; said nothing)"),
+        ];
+        assert_eq!(said.len(), 1, "{said:?}");
+        has.iter().for_each(|part| assert!(said[0].contains(part), "{part} isn't in {said:?}"));
+        assert_eq!(h.say_waited(s(20.0)), Vec::<String>::new(), "once");
+        // Nobody is there for the first six seconds. Then the first one goes off and the count goes on.
+        h.want(cell(10), s(20.0));
+        look(&mut h, &before, 20.0, &[]);
+        look(&mut h, &before, 26.0, &[]);
+        look(&mut h, &there, 26.0, &[]);
+        look(&mut h, &there, 28.0, &[(X, true)]);
+        look(&mut h, &there, 29.0, &[]);
+        h.went_on(&[cell(10)], true, s(29.0));
+        let said = h.say_waited(s(30.0));
+        let has =
+            ["the longest took 3.0 s", "3.0 s for answers", "(whether they have it as it is now; said \"not yet\")"];
+        has.iter().for_each(|part| assert!(said[0].contains(part), "{part} isn't in {said:?}"));
     }
 }
