@@ -2728,6 +2728,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "cpal",
+ "flate2",
  "getrandom 0.4.3",
  "glam",
  "httparse",

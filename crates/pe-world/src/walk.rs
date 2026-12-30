@@ -8,7 +8,7 @@ use pe_core::commit::Hasher;
 use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL};
 use pe_core::{Hash, ObjectId};
 use pe_seams::Frame;
-use pe_seams::cubes::EVERYTHING;
+use pe_seams::cubes::{EVERYTHING, octant_of};
 use pe_seams::presence::walking::{CellAsk, MOST_ZONE, MayBeOld, Sees, Zone};
 use pe_seams::presence::{Centres, ORDINARY, Reach};
 
@@ -288,6 +288,9 @@ impl World {
         if looked_into >= MOST_LOOKED_INTO {
             (old.cut)(out.len(), self.everything_right_as_of());
         }
+        for (c, within, f) in &out {
+            (old.named)(*c, *within, *f, guessed.contains(c) || *within && above.contains(c));
+        }
         out.sort_unstable();
         out
     }
@@ -392,6 +395,8 @@ impl CellsNow<'_> {
         self.asked_in(&ask.cell, ask, zone, (sure, true), &mut out).then_some(out)
     }
 
+    /// Of a cube of a size that is here on every machine it names none of the cubes between it and the largest that may be missing: there are some 60 levels of them, and with a wide zone thousands on
+    /// each. Whoever asks for such a cube only compares ([`Self::answers`] would miss them).
     fn asked_in(
         &self,
         c: &CellKey,
@@ -413,6 +418,10 @@ impl CellsNow<'_> {
         out.push((*c, Known { within, ..known }));
         if within || !ask.within || c.level == MIN_LEVEL {
             return true;
+        }
+        if let Some(from) = self.world.here().all_from().filter(|from| c.level >= *from) {
+            let mut below = zone.on(from - 1).into_iter().filter(|b| octant_of(c, b).is_some());
+            return below.all(|c| self.asked_in(&c, ask, zone, (sure, guesses), out));
         }
         eight(c).filter(|c| zone.holds(c)).all(|c| self.asked_in(&c, ask, zone, (sure, guesses), out))
     }
@@ -555,10 +564,15 @@ mod tests {
         let small = CellKey { level: ORDINARY - 2, c: [3 * 4, 0, 0] };
         assert!(lies_in(&small, &cell(3)));
         let others = [cell(3), small, cell(11)];
+        let guesses = std::cell::RefCell::new(BTreeMap::new());
+        let named = |c: CellKey, _: bool, _: Frame, guess: bool| _ = guesses.borrow_mut().insert(c, guess);
         let old = |of: &World, before: Frame| {
             let is = |c: &CellKey, _: Frame| others.contains(c);
             let are_in = |c: &CellKey, _: Frame| others.iter().any(|o| lies_in(o, c));
-            of.old_places(AT, MayBeOld { cell: &is, cube: &are_in, before, floor: ORDINARY - 2, cut: &|_, _| () })
+            of.old_places(
+                AT,
+                MayBeOld { cell: &is, cube: &are_in, before, floor: ORDINARY - 2, cut: &|_, _| (), named: &named },
+            )
         };
         let found = old(&w, Frame(0));
         let has = |c: CellKey| found.iter().find(|(is, ..)| *is == c).map(|(_, within, f)| (*within, f.0));
@@ -566,6 +580,13 @@ mod tests {
             [cell(3), cell(5), cell(9), cell(11)].map(has),
             [(false, 7), (false, 7), (false, 0), (false, 99)].map(Some)
         );
+        // Whoever hears of them is told which of them hold a guess, or something that is gone from there. Red with either left out.
+        let is_guess = |c: CellKey| guesses.borrow().get(&c).copied();
+        assert_eq!(
+            [cell(3), cell(5), cell(7), cell(9), cell(11)].map(is_guess),
+            [false, true, true, false, false].map(Some)
+        );
+        assert_eq!(guesses.borrow().len(), found.len());
         let around = CellKey { level: small.level + 1, c: small.c.map(|v| v >> 1) };
         assert_eq!(has(around), Some((true, 7)), "nothing lies there, so it is named with all in it");
         assert_eq!(has(cell(7)), Some((false, 7)), "nobody knows where that is");
@@ -637,7 +658,14 @@ mod tests {
                 since < Frame(50)
             };
             let cut = |_: usize, _: Frame| panic!("nothing is cut here");
-            let old = MayBeOld { cell: &by_trail, cube: &by_trail, before: Frame(50), floor: ORDINARY - 2, cut: &cut };
+            let old = MayBeOld {
+                cell: &by_trail,
+                cube: &by_trail,
+                before: Frame(50),
+                floor: ORDINARY - 2,
+                cut: &cut,
+                named: &|_, _, _, _| (),
+            };
             let found = w.old_places(Frame(100), old);
             assert_eq!(found, [(was_old, true, Frame(30))], "{word}");
             // The cube is 128 of these wide.
@@ -694,7 +722,14 @@ mod tests {
             are_in(c, f)
         };
         let cut = |_: usize, _: Frame| panic!("nothing is cut here");
-        let old = MayBeOld { cell: &is, cube: &counts, before: Frame(50), floor: ORDINARY, cut: &cut };
+        let old = MayBeOld {
+            cell: &is,
+            cube: &counts,
+            before: Frame(50),
+            floor: ORDINARY,
+            cut: &cut,
+            named: &|_, _, _, _| (),
+        };
         let found = w.old_places(Frame(100), old);
         assert!(is_named(&found, &cell(30)) && !is_named(&found, &cell(9)), "{found:?}");
         assert_eq!(looked.get(), 0, "nobody owes anything there");
@@ -714,7 +749,7 @@ mod tests {
         };
         let is = |c: &CellKey, _: Frame| near(c);
         let cut = |named: usize, _: Frame| panic!("cut at {named}");
-        let old = MayBeOld { cell: &is, cube: &is, before: Frame(0), floor, cut: &cut };
+        let old = MayBeOld { cell: &is, cube: &is, before: Frame(0), floor, cut: &cut, named: &|_, _, _, _| () };
         let found = w.old_places(Frame(100), old);
         assert!((0..40).filter(|x| near(&cell(*x))).all(|x| is_named(&found, &cell(x))));
         println!("{} places are named", found.len());
@@ -735,7 +770,14 @@ mod tests {
             true
         };
         let cut = |_: usize, _: Frame| cuts.set(cuts.get() + 1);
-        let old = MayBeOld { cell: &always, cube: &always, before: Frame(0), floor: ORDINARY - 2, cut: &cut };
+        let old = MayBeOld {
+            cell: &always,
+            cube: &always,
+            before: Frame(0),
+            floor: ORDINARY - 2,
+            cut: &cut,
+            named: &|_, _, _, _| (),
+        };
         let found = w.old_places(Frame(100), old);
         assert_eq!(cuts.get(), 1);
         assert!((0..40).all(|x| is_named(&found, &cell(x))));
@@ -1138,6 +1180,28 @@ mod tests {
         assert!(w.cells_now().asked_to_store(&ask(5), &zone, &|_, _| false).is_none(), "it may be old");
         w.set_here(Here::only_from(-4));
         assert_eq!(given(&w, 4), (false, false), "it isn't here");
+    }
+
+    /// Of somebody with a range, a cube of light-years costs the zone's cells on one level, and is here if all of those are. Red with each of the levels above them gone through.
+    #[test]
+    fn a_question_about_a_large_cube_goes_through_the_zone_once() {
+        let mut w = row(40);
+        w.set_here(Here::of_whole(w.top_cubes(), 1, Frame(7)));
+        let zone = Zone { centres: Centres::of(pos(1.0e5), ORDINARY).expect("a place"), cells: 4 };
+        let middle = zone.centres.at(ALL_FROM - 1).expect("a level");
+        let mut all = (0..8).filter_map(|n| pe_seams::cubes::cube_at(&EVERYTHING, n));
+        let largest = all.find(|c| octant_of(c, &middle).is_some()).expect("a cube");
+        let near: Vec<CellKey> =
+            zone.on(ALL_FROM - 1).into_iter().filter(|c| octant_of(&largest, c).is_some()).collect();
+        let has = |w: &World, cell: CellKey| {
+            w.cells_now().asked(&CellAsk { cell, within: true, have: None }, &zone, &sure).map(|all| all.len())
+        };
+        assert!(near.len() > 100, "{}", near.len());
+        assert_eq!(has(&w, largest), Some(near.len() + 1));
+        let mut here = w.here().clone();
+        here.forget(near[3], true);
+        w.set_here(here);
+        assert_eq!(has(&w, largest), None, "one of them isn't here");
     }
 
     /// What a giver says of a cube is what the asker finds in what comes, and two who have the same there give the same hash,

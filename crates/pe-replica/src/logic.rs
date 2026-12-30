@@ -196,6 +196,10 @@ pub trait ScriptRunner: Send {
     fn holds(&self, module: &Hash) -> bool;
     /// The metered bytes of a module it holds, for a fault bundle.
     fn module(&self, module: &Hash) -> Option<Bytes>;
+    /// The same of all that it holds, by their hash. The default has none.
+    fn modules(&self) -> Vec<(Hash, Bytes)> {
+        Vec::new()
+    }
     /// Runs one logic stage of `world.frame` over `store`: each of `scripts`, in their order, whose module it holds and
     /// binds, unless the world marks it faulted. `stage` is `LogicPrePhysics` or `LogicPostPhysics`; the first starts
     /// the frame.

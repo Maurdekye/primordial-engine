@@ -22,6 +22,7 @@ use pe_sim::Missed;
 
 use crate::apply::Footprint;
 use crate::here::CellState;
+use crate::places::Places;
 use crate::world::World;
 
 /// By the frame they are stamped with, in the order they were applied.
@@ -159,6 +160,15 @@ impl Edit {
         let is_new =
             |(before, after): &(World, World), x: &ObjectId| !before.store().exists(*x) && after.store().exists(*x);
         self.worlds.iter().flat_map(move |w| self.did.wrote.iter().filter(move |x| is_new(w, x)))
+    }
+
+    /// What it deleted: it was there right before it, and isn't right after it. Nothing once no answer from before it counts any more.
+    pub fn deleted(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        let worlds = self.worlds.as_deref();
+        let went = move |x: &ObjectId| {
+            worlds.is_some_and(|(before, after)| before.store.exists(*x) && !after.store.exists(*x))
+        };
+        self.did.wrote.iter().copied().filter(went)
     }
 
     /// Where `x` lay as it was made; `None` also once nobody needs to know that any more.
@@ -363,6 +373,9 @@ impl World {
             ours: BTreeSet::new(),
             edits: Arc::clone(&self.old.edits),
         };
+        // The worlds of the edits are from when they were made, and the running one is asked in between: each has its own table of places, or one for all would go back and forth over
+        // everything that is another since, with each edit. What is kept of them has the shared one again.
+        let (places, own) = (self.places(), self.followed.apart(self.store.frame()));
         let mut anew: Vec<((Frame, usize), Edit)> = Vec::new();
         let of_log = log.range(at..).flat_map(|(_, all)| all).map(|e| (None, e));
         let kept = self.old.edits.range(at..);
@@ -370,9 +383,10 @@ impl World {
         for (nr, e) in of_log.chain(kept) {
             let Some(worlds) = e.worlds.as_deref().filter(|_| e.has_to_do_with(&out.ids)) else { continue };
             let (mut before, after) = (worlds.0.clone(), &worlds.1);
+            before.followed = own.clone();
             before.put_in(&out.world, &out.ids)?;
             let w = before.with_edit(e.at, &e.entry);
-            let is_newer = |x: ObjectId| !self.is_astray(x) && self.row_as_of(x) > Some(e.at);
+            let is_newer = |x: ObjectId| !self.is_astray(x) && self.row_as_of_in(&places, x) > Some(e.at);
             let touched: BTreeSet<ObjectId> = e.did.wrote.union(&w.old.did.wrote).copied().collect();
             let mut other = false;
             for x in touched.into_iter().filter(|x| !is_newer(*x)) {
@@ -397,7 +411,9 @@ impl World {
             out.judged += 1;
             out.differed += usize::from(other);
             if let Some(nr) = nr {
-                anew.push((nr, Edit::made(e.at, Arc::clone(&e.entry), (before, w.clone()), &e.places)));
+                let (mut before, mut after) = (before, w.clone());
+                (before.followed, after.followed) = (self.followed.clone(), self.followed.clone());
+                anew.push((nr, Edit::made(e.at, Arc::clone(&e.entry), (before, after), &e.places)));
             }
             out.world = w;
         }
@@ -436,8 +452,14 @@ impl World {
 
     /// The same for what is here of `x`, or for its tombstone.
     pub fn row_as_of(&self, x: ObjectId) -> Option<Frame> {
+        self.row_as_of_in(&self.places(), x)
+    }
+
+    /// The same for whoever asks for many: `places` are this world's, looked up once. Looking them up brings the table that all copies share back here from wherever the last one that asked had it,
+    /// and that cost seconds with hundreds of deleted things and an answer from before ([`Self::judge_again`]).
+    pub fn row_as_of_in(&self, places: &Places, x: ObjectId) -> Option<Frame> {
         let row = self.old.rows.get(&x).map(|r| r.at);
-        match self.places().cell(x).or_else(|| self.went_from(x)) {
+        match places.cell(x).or_else(|| self.went_from(x)) {
             Some(c) => row.max(self.as_of(&c)),
             // It is nowhere here, and nothing says any more where it was: it went before everything was right.
             None => row.or_else(|| Some(self.is_all_right_as_of()).filter(|f| *f > Frame(0))),
@@ -450,13 +472,25 @@ impl World {
     /// What isn't where it is here any more ([`Self::is_astray`]) is no more right than it was before that was known, however right that place is by now: whoever says where else it was later than
     /// that counts, also if somebody else says of a later frame that it was gone. Unless it is known here how that other place was later still.
     pub fn counts_instead(&self, x: ObjectId, who: &MemberKey, at: Frame, came: &World) -> bool {
+        self.counts_instead_in(&self.places(), x, who, at, (came, &came.places()))
+    }
+
+    /// The same for whoever asks for many: `places` are this world's, and `came` has its own with it ([`Self::row_as_of_in`]).
+    pub fn counts_instead_in(
+        &self,
+        places: &Places,
+        x: ObjectId,
+        who: &MemberKey,
+        at: Frame,
+        (came, came_places): (&World, &Places),
+    ) -> bool {
         if self.is_astray(x) && self.old.astray.get(&x).is_some_and(|a| a.had < Some(at)) {
-            let theirs = came.places().cell(x).or_else(|| came.went_from(x));
-            if theirs.is_some_and(|c| self.places().cell(x) != Some(c) && self.right_up_to(&c) <= at) {
+            let theirs = came_places.cell(x).or_else(|| came.went_from(x));
+            if theirs.is_some_and(|c| places.cell(x) != Some(c) && self.right_up_to(&c) <= at) {
                 return true;
             }
         }
-        let had = self.row_as_of(x);
+        let had = self.row_as_of_in(places, x);
         if had != Some(at) {
             return had < Some(at);
         }
@@ -487,10 +521,14 @@ impl World {
 
     /// Whether `x` is another in `came`, right as of `at`, than here, where it is right as of the same frame, and neither [`Self::counts_instead`] nor anything else says which of the two counts: nobody told this
     /// machine of it, and neither is a guess where the other isn't. For the log.
-    pub fn is_undecided(&self, x: ObjectId, at: Frame, came: &World) -> bool {
+    /// `places`: this world's.
+    pub fn is_undecided(&self, places: &Places, x: ObjectId, at: Frame, came: &World) -> bool {
         let told = self.old.rows.get(&x).is_some_and(|s| s.at == at);
         let guess = |w: &World| w.open.things.contains_key(&x);
-        !told && self.row_as_of(x) == Some(at) && guess(self) == guess(came) && !self.same_but_digest(came, x)
+        !told
+            && self.row_as_of_in(places, x) == Some(at)
+            && guess(self) == guess(came)
+            && !self.same_but_digest(came, x)
     }
 
     /// Whether `x`, which lies in `c` for whoever says so, isn't here only since that place is still on its way. What was there was taken out, and its row says nothing: whatever comes for

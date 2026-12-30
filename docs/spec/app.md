@@ -2792,7 +2792,9 @@ list. References to the Sessions page below refer to this atlas.
   - **Saved versions** (4.1a) have rows of their own in the same list, the newest first, at most 64: whose it is, who was in
     it, when it was saved, its size and what is wrong with it. Open and Delete each ask once more. They are read from
     their folders, never from `domains.toml`, so a full list of remembered domains hides none. The one that is open
-    is this domain's own row and can't be deleted.
+    is this domain's own row and can't be deleted. A player's own says whether it can be merged later.
+  - **What is kept for a merge** beside them (divergence.md 4.5u) follows, at most 64: whom it is for, its size and
+    Delete, which asks once more. While a game writes it, it can't be deleted.
 - **Cost on the frame thread** (@shader-reviewer's M1 on f4ac4171): the page's image is made once per content, hover and
   press (pe-render's cache, kept across frames since the page is shared with the dash), and only the first is drawn
   on the frame thread: any other is drawn on a thread of its own while the page keeps showing the image it showed, with

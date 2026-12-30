@@ -651,6 +651,36 @@ fn of_a_player_s_own_body_theirs_counts() {
     assert!((1..8).all(|r| ALL.map(|m| of(m, 2 * r + 1)) == [0, 1, 0]));
 }
 
+/// (@physics-2, @engine-architect) C has gone, and their body and a hand of theirs are a guess for A and B: A has the newer version of the one, B that of the other. In each round one of the two gets both, from the first one on
+/// and also if a statement of the rounds before is missing. That goes for a body that they were alone with as well. Red with it going by the rules for all things: each had one for three rounds, and whoever lacked a
+/// statement could say nothing for as long. While C has a say it does go by those.
+#[test]
+fn what_is_left_of_somebody_who_has_no_say_is_drawn_at_once() {
+    let [body, hand] = [7, 8];
+    let says = |m: MemberKey, n: u64| {
+        let (x, y) = if m == A { (12, 5) } else { (5, 12) };
+        (m != C)
+            .then(|| (vec![body, hand], vec![(body, x), (hand, y)]))
+            .map(|of| if n < 4 { (vec![], vec![]) } else { of })
+    };
+    for is in [OwnBody::Among(C), OwnBody::Of(C)] {
+        for lost in [None, Some((A, B, 3)), Some((B, A, 6))] {
+            let all = turns_with(&says, 14, lost, &|_, _| is);
+            once_each(&all);
+            // The one statement that is missing is the last of its round, so for that round both take the first.
+            for (r, of) in all.iter().enumerate().skip(2) {
+                let both = of.iter().any(|x| *x == [body, hand]);
+                let is_first = lost.is_some_and(|(_, _, n)| n / 2 == r as u64);
+                assert!(both || is_first, "round {r}, {is:?}, without {lost:?}: {all:?}");
+            }
+            assert!((0..2).all(|m| all.iter().any(|of| !of[m].is_empty())), "each now and then: {all:?}");
+        }
+    }
+    let there = |m: MemberKey, n: u64| Some(says(m, n).unwrap_or_default());
+    let all = turns_with(&there, 14, None, &|_, _| OwnBody::Among(C));
+    assert!(all[2..5].iter().all(|of| *of == [vec![body], vec![hand], vec![]]), "{all:?}");
+}
+
 /// No thing is the turn of two.
 fn once_each(all: &[[Vec<u128>; 3]]) {
     for (r, of) in all.iter().enumerate() {
@@ -828,8 +858,17 @@ impl Dice {
     }
 }
 
-/// Who ended the thing in each round of one world made up by `dice`, by either of the two rules. `otherwise`: what is said anew of a frame may be something else of the thing, too.
-fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
+/// In what two can go by different statements for a while. How often each then ends the same thing is only counted.
+#[derive(Clone, Copy, Debug)]
+enum Apart {
+    /// What somebody says anew of a frame may be something else of the thing itself.
+    SaidOtherwise,
+    /// Somebody takes the owner for silent, and others still have what the owner stated in that round.
+    OneIsSilent,
+}
+
+/// Who ended the thing in each round of one world made up by `dice`, by either of the two rules. `apart`: what else happens in which two may go by different statements.
+fn ended(dice: &mut Dice, apart: Option<Apart>) -> Vec<BTreeSet<MemberKey>> {
     let [thing, other] = [7, 8].map(ObjectId::from_u128);
     let there: Vec<MemberKey> = ALL.into_iter().take(2 + dice.below(2) as usize).collect();
     let mut all: Vec<Statements> = there.iter().map(|m| Statements::new(*m, G)).collect();
@@ -841,6 +880,9 @@ fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
     let from = if owner.is_some() && dice.one_in(2) { 2 + dice.below(10) } else { u64::MAX };
     let back = from.saturating_add(1 + dice.below(6));
     let is_there = |i: usize, n: u64| owner != Some(i) || !(from..back).contains(&n);
+    // Who learns only later that the owner's part has ended, and whether they take them for silent until then: else they wait for their statements.
+    let ends_known: Vec<(u64, bool)> =
+        there.iter().map(|_| (from.saturating_add(dice.below(4)), dice.one_in(2))).collect();
     let mut alone = dice.one_in(2);
     let bodies: Vec<(bool, Vec<u64>)> = (0..18)
         .map(|n| {
@@ -858,7 +900,9 @@ fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
         let (alone, known) = &bodies[n as usize];
         match owner {
             Some(_) if *x == thing && known[i] > now => OwnBody::Unknown,
-            Some(o) if *x == thing && *alone && is_there(o, n) => OwnBody::Of(there[o]),
+            // Whoever doesn't know of the end yet takes them to be where they were.
+            Some(o) if *x == thing && *alone && (is_there(o, n) || now < ends_known[i].0) => OwnBody::Of(there[o]),
+            Some(o) if *x == thing => OwnBody::Among(there[o]),
             _ => OwnBody::No,
         }
     };
@@ -897,7 +941,7 @@ fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
                         if !was.open.contains(&other) {
                             was.open.push(other);
                         }
-                        if otherwise {
+                        if matches!(apart, Some(Apart::SaidOtherwise)) {
                             was.copies = vec![(thing, Frame(dice.below(3)))];
                         }
                         new.push(all[i].own(was, Heard::default(), Frame(n * G)));
@@ -918,15 +962,20 @@ fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
                 }
             }
             let round = Round::of(Frame(2 * r * G), 2 * G);
-            let counts = |f: Frame| {
-                let of = there.iter().enumerate().filter(|(i, _)| is_there(*i, f.0 / G));
-                of.map(|(_, m)| *m).collect::<Vec<_>>()
-            };
             for (i, s) in all.iter().enumerate().filter(|(i, _)| is_there(*i, n)) {
                 let body_of = |x: &ObjectId, f: Frame| body_of(i, n, x, f);
-                let ours = s.newest_copies(round, Frame(n * G), counts, &none(), &body_of);
+                let knows = n >= ends_known[i].0;
+                let counts = |f: Frame| {
+                    let of = there.iter().enumerate().filter(|(j, _)| is_there(*j, f.0 / G) || !knows);
+                    of.map(|(_, m)| *m).collect::<Vec<_>>()
+                };
+                // They take the owner for silent as long as they don't know better. While others still go by what the owner stated in this round, that is another matter ([`Apart::OneIsSilent`]).
+                let is_silent = !knows && ends_known[i].1 && (from..back).contains(&n);
+                let is_silent = is_silent && (2 * r >= from || matches!(apart, Some(Apart::OneIsSilent)));
+                let silent = owner.filter(|_| is_silent).map(|o| there[o]).into_iter().collect();
+                let ours = s.newest_copies(round, Frame(n * G), counts, &silent, &body_of);
                 by.extend(ours.iter().filter(|c| c.what == thing).map(|_| there[i]));
-                let ours = s.is_ours_to_say(round, Frame(n * G), counts, &none(), &body_of);
+                let ours = s.is_ours_to_say(round, Frame(n * G), counts, &silent, &body_of);
                 by.extend(ours.iter().filter(|c| c.1 == thing).map(|_| there[i]));
             }
         }
@@ -936,15 +985,15 @@ fn ended(dice: &mut Dice, otherwise: bool) -> Vec<BTreeSet<MemberKey>> {
 }
 
 /// (@engine-architect) Two or three players guess the same thing, in thousands of worlds of which each is another one: how far each has settled and when, who guesses it and who only has a copy, who has the newer version,
-/// what is said once more, which statements come late or never, and whether it is on the body of one of them, who may be gone for a while. In no round do two end it, each with their own. Red with each going by how far
+/// what is said once more, which statements come late or never, and whether it is on the body of one of them, who may be gone for a while and of whose end some learn later than others. In no round do two end it, each with their own. Red with each going by how far
 /// they have settled themselves, with it asked at each frame anew, with somebody's first frame said once more with more settled, also after it was withdrawn, and with whoever couldn't say at one frame whose it is asked again at a later one.
 ///
-/// If somebody says something else of the thing itself at a frame that they have stated already, two can go by different statements while that is under way. How often that comes to two is only counted.
+/// In what [`Apart`] says it does come to two now and then. That is only counted.
 #[test]
 fn whatever_each_has_settled_and_lacks_two_never_end_the_same_thing() {
     let (mut dice, mut once, mut twice) = (Dice(1), 0, Vec::new());
     for world in 0..4_000 {
-        for (r, by) in ended(&mut dice, false).into_iter().enumerate() {
+        for (r, by) in ended(&mut dice, None).into_iter().enumerate() {
             once += usize::from(by.len() == 1);
             if by.len() > 1 {
                 twice.push((world, r, by.iter().map(|m| m.0[0]).collect::<Vec<_>>()));
@@ -952,8 +1001,11 @@ fn whatever_each_has_settled_and_lacks_two_never_end_the_same_thing() {
         }
     }
     println!("ended once in {once} rounds, by two in {}", twice.len());
-    let otherwise = (0..4_000).flat_map(|_| ended(&mut dice, true)).filter(|by| by.len() > 1).count();
-    println!("with something else said of it anew by two in {otherwise}");
+    for apart in [Apart::SaidOtherwise, Apart::OneIsSilent] {
+        let all: Vec<usize> = (0..4_000).flat_map(|_| ended(&mut dice, Some(apart))).map(|by| by.len()).collect();
+        let of = |n: usize| all.iter().filter(|k| **k == n).count();
+        println!("{apart:?}: ended once in {}, by two in {}", of(1), of(2) + of(3));
+    }
     assert!(once > 10_000, "it tests little: {once}");
     assert!(twice.is_empty(), "{} of {once}: {:?}", twice.len(), &twice[..twice.len().min(5)]);
 }
