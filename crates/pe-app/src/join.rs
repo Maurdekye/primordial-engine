@@ -273,6 +273,11 @@ const K_ADMITTED: u8 = 10;
 const K_CANCELLED: u8 = 11;
 const K_SIGN: u8 = 12;
 const K_SIGNED: u8 = 13;
+const K_UNMERGED: u8 = 14;
+const K_WANTS_ACTS: u8 = 15;
+const K_ACTS: u8 = 16;
+/// So many of them are named at the most: whether there is any is what counts.
+const MOST_UNMERGED: usize = 16;
 
 /// One script version a joiner builds before it is admitted (app.md 4): its version V (the archive's hash), the
 /// module the session agreed on for it, how the consoles name it, and its source archive.
@@ -310,6 +315,12 @@ pub enum AppMsg {
     JoinCantBuild { label: String, reason: String },
     /// B to A: B's player quit before B's import (module doc): A ends the join now, with a kick if B is admitted.
     JoinCancelled,
+    /// Between any two, on each new link: what the sender has of this domain that was never put together with the others' world ([`crate::home::kept`]). Whoever has nothing is waited for no longer.
+    Unmerged(Vec<crate::home::kept::Unmerged>),
+    /// An admin's log for a merge later lacks these numbers of a chain ([`crate::home::far`]).
+    WantsActs(crate::home::far::Ask),
+    /// The answer, on [`Lane::Bulk`]: it takes only what the line has to spare.
+    Acts(crate::home::far::Answer),
 }
 
 /// How long a joiner by address refused as [`BUSY`] waits before it dials again, each time
@@ -359,6 +370,28 @@ impl AppMsg {
                 b.extend_from_slice(reason.as_bytes());
             }
             AppMsg::JoinCancelled => b.push(K_CANCELLED),
+            AppMsg::Unmerged(all) => {
+                b.push(K_UNMERGED);
+                for u in all.iter().take(MOST_UNMERGED) {
+                    b.extend_from_slice(&u.line.0.0);
+                    b.extend_from_slice(&u.parted.0.to_le_bytes());
+                    b.push(u8::from(u.version.is_some()));
+                    b.extend_from_slice(&u.version.unwrap_or_default());
+                }
+            }
+            AppMsg::WantsActs(a) => {
+                b.push(K_WANTS_ACTS);
+                b.extend_from_slice(&a.author.0);
+                b.extend_from_slice(&a.chain.0.0);
+                [a.nr, a.from, a.to, a.first.0, a.last.0].iter().for_each(|n| b.extend_from_slice(&n.to_le_bytes()));
+            }
+            AppMsg::Acts(a) => {
+                b.push(K_ACTS);
+                b.extend_from_slice(&a.nr.to_le_bytes());
+                b.extend_from_slice(&a.upto.0.to_le_bytes());
+                b.push(u8::from(a.whole));
+                b.extend_from_slice(&a.piece);
+            }
         }
         b
     }
@@ -382,6 +415,39 @@ impl AppMsg {
             }),
             Some((&K_IMPORTED, [])) => Some(AppMsg::JoinImported),
             Some((&K_CANCELLED, [])) => Some(AppMsg::JoinCancelled),
+            Some((&K_UNMERGED, rest)) => {
+                let (all, more) = rest.as_chunks::<57>();
+                let one = |b: &[u8; 57]| {
+                    let version = <[u8; 16]>::try_from(&b[41..]).ok()?;
+                    Some(crate::home::kept::Unmerged {
+                        line: pe_seams::LineId(Hash(b[..32].try_into().ok()?)),
+                        parted: Frame(u64::from_le_bytes(b[32..40].try_into().ok()?)),
+                        version: (b[40] != 0).then_some(version),
+                    })
+                };
+                let all = all.iter().map(one).collect::<Option<Vec<_>>>();
+                all.filter(|all| more.is_empty() && all.len() <= MOST_UNMERGED).map(AppMsg::Unmerged)
+            }
+            Some((&K_WANTS_ACTS, rest)) if rest.len() == 104 => {
+                let n = |i: usize| rest[64 + 8 * i..][..8].try_into().map_or(0, u64::from_le_bytes);
+                Some(AppMsg::WantsActs(crate::home::far::Ask {
+                    nr: n(0),
+                    author: MemberKey(rest[..32].try_into().ok()?),
+                    chain: pe_seams::ChainId(Hash(rest[32..64].try_into().ok()?)),
+                    from: n(1),
+                    to: n(2),
+                    first: Frame(n(3)),
+                    last: Frame(n(4)),
+                }))
+            }
+            Some((&K_ACTS, rest)) => rest.split_first_chunk::<17>().map(|(head, piece)| {
+                AppMsg::Acts(crate::home::far::Answer {
+                    nr: u64::from_le_bytes(head[..8].try_into().expect("8 of 17")),
+                    upto: Frame(u64::from_le_bytes(head[8..16].try_into().expect("8 of 17"))),
+                    whole: head[16] != 0,
+                    piece: piece.to_vec(),
+                })
+            }),
             Some((&K_SCRIPT, rest)) => decode_script(rest),
             Some((&K_SCRIPTS, n)) => <[u8; 4]>::try_from(n).ok().map(|n| AppMsg::JoinScripts(u32::from_le_bytes(n))),
             Some((&K_BUILDING, n)) if n.len() == 8 => Some(AppMsg::JoinBuilding {
@@ -2115,8 +2181,8 @@ pub enum OwnEnd {
     NoAdmin,
     /// This one, the last admin, left.
     AdminLeft(MemberKey),
-    /// They were apart from the others for too long, and go on in the world of `to` ([`crate::way_out`]). `saved`: their version is.
-    Apart { saved: bool, to: MemberKey },
+    /// They were apart from the others for too long, and go on in the world of `to` ([`crate::way_out`]). `saved`: their version is, and `later`: with all that it takes to merge it later.
+    Apart { saved: bool, later: bool, to: MemberKey },
     /// They were one with the others, and go on in the world of `to` ([`crate::way_out::Seen::only_behind`]). `all_there`: they were only too far behind, and what they did is there; else the two worlds differ.
     /// `saved`: their version is.
     FarBehind { all_there: bool, saved: bool, to: MemberKey },
@@ -2135,7 +2201,7 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Elsewhere => "You joined this session again from another game.".into(),
         OwnEnd::Full => "The session is full: another player was let in just before you.".into(),
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
-        OwnEnd::Apart { saved, .. } => crate::way_out::line(saved),
+        OwnEnd::Apart { saved, later, .. } => crate::way_out::line(saved, later),
         OwnEnd::FarBehind { all_there, saved, .. } => crate::way_out::behind_line(all_there, saved),
         OwnEnd::ComesInAnew { .. } => "Joining took too long.".into(),
         end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
@@ -2184,6 +2250,27 @@ mod tests {
             AppMsg::JoinSign { since: Frame(77) },
             AppMsg::JoinSigned { until: Frame(78), sig: Signature([7; 64]) },
             AppMsg::JoinImported,
+            AppMsg::Unmerged(Vec::new()),
+            AppMsg::WantsActs(crate::home::far::Ask {
+                nr: 1 << 50,
+                author: MemberKey([3; 32]),
+                chain: pe_seams::ChainId(Hash([4; 32])),
+                from: 5,
+                to: u64::MAX,
+                first: Frame(6),
+                last: Frame(7),
+            }),
+            AppMsg::Acts(crate::home::far::Answer { nr: 8, upto: Frame(9), whole: true, piece: vec![1; 40] }),
+            AppMsg::Acts(crate::home::far::Answer { nr: 0, upto: Frame(9), whole: false, piece: Vec::new() }),
+            AppMsg::Unmerged(
+                [None, Some([7; 16])]
+                    .map(|version| crate::home::kept::Unmerged {
+                        line: pe_seams::LineId::origin(),
+                        parted: Frame(1 << 40),
+                        version,
+                    })
+                    .to_vec(),
+            ),
             AppMsg::JoinScript(script.clone()),
             AppMsg::JoinScript(JoinScript { archive: Vec::new().into(), label: String::new(), ..script }),
             AppMsg::JoinScripts(7),
@@ -2196,7 +2283,7 @@ mod tests {
             // pe-agree's wire tags are single bytes from 1: the tag's first byte is none of them.
             assert!(pe_agree::codec::decode(&bytes).is_err(), "pe-agree reads {m:?}");
         }
-        assert_eq!(AppMsg::decode(b"pe.app/\x0e"), Some(None), "the tag, then no message this build knows");
+        assert_eq!(AppMsg::decode(b"pe.app/\x11"), Some(None), "the tag, then no message this build knows");
         assert_eq!(AppMsg::decode(b"pe.app/\x0bx"), Some(None), "JoinCancelled carries nothing");
         assert_eq!(AppMsg::decode(b"pe.app/\x09\x01"), Some(None), "JoinWaiting is gone");
         assert_eq!(AppMsg::decode(b"pe.app/\x0a\x01\x02"), Some(None), "a JoinAdmitted stamp cut short");

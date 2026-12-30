@@ -291,13 +291,14 @@ impl WayOut {
     }
 }
 
-/// What the player reads once their game goes. `saved`: their version is under Domains, and not only gone from here since nothing of this
-/// world is ever saved.
-pub fn line(saved: bool) -> String {
-    let what = if saved {
-        "What you built while you were away is saved in your own version under Domains."
-    } else {
-        "What you did while you were away isn't in theirs."
+/// What the player reads once their game goes. `saved`: their version is under Domains. `later`: with all that it takes to merge it later ([`crate::home::apart`]).
+pub fn line(saved: bool, later: bool) -> String {
+    let what = match (saved, later) {
+        (true, true) => {
+            "What you built while you were away is saved in your own version under Domains, and can be merged later."
+        }
+        (true, false) => "What you built while you were away is saved in your own version under Domains.",
+        (false, _) => "What you did while you were away isn't in theirs.",
     };
     format!("Your game couldn't rejoin in time. {what}")
 }
@@ -315,6 +316,18 @@ pub fn behind_line(all_there: bool, saved: bool) -> String {
 
 /// The same while the game joins the others again.
 pub const JOINS_AGAIN: &str = "You're coming in anew.";
+
+/// If the version was saved, but not what it is merged from later ([`crate::home::apart`]).
+pub const NOT_MERGED_LATER: &str =
+    "Your version was saved, but not what's needed to put it together with the others' later.";
+
+/// If what is done apart can't be written while it goes on ([`crate::home::kept`]).
+pub const FULL: &str =
+    "Your drive is almost full. If the game crashes now, what you did while you were cut off can't be merged later.";
+
+/// The same of the world that is kept as it goes on without somebody.
+pub const FULL_FOR_OTHERS: &str =
+    "Your drive is almost full. Merging what somebody did while they were cut off may need another admin who was here.";
 
 /// If the version couldn't be saved.
 pub fn not_saved(why: &str) -> String {

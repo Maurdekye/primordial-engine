@@ -1072,7 +1072,7 @@ fn a_kept_state_is_as_right_as_the_words_in_it() {
             asked.borrow_mut().insert(right);
             right > Frame(known)
         };
-        let gave = two.walker.walks().give_to_store((from, Frame(u64::MAX)), cells, zone, &sure);
+        let gave = two.walker.walks().give_to_store((from, Frame(u64::MAX), 0), cells, zone, &sure);
         assert_eq!((gave.at, matches!(gave.says[..], [Says::Here(_)])), (at, says), "{known}: {:?}", gave.says);
         assert_eq!(asked.take(), BTreeSet::from([Frame(30)]));
     }
@@ -1089,7 +1089,7 @@ fn word_is_in(m: &mut Machine, from: MemberKey, at: Frame) {
 fn asked_of(giver: &mut Machine, (from, to): (MemberKey, MemberKey), until: u64, cells: &BTreeSet<CellKey>) -> Answer {
     use pe_seams::far::PlaceIs;
     let asks: Vec<CellAsk> = cells.iter().map(|c| CellAsk { cell: *c, within: false, have: None }).collect();
-    let g = giver.walks().give_to_store((to, Frame(until)), &asks, &zone(0, 0), &|_, _| true);
+    let g = giver.walks().give_to_store((to, Frame(until), 0), &asks, &zone(0, 0), &|_, _| true);
     let is = |says: &Says| match says {
         Says::Here(h) => PlaceIs::Here(*h),
         other => panic!("{other:?} as of {:?}", g.at),
@@ -1117,7 +1117,7 @@ fn a_place_that_was_asked_for_goes_in() {
     let own = two.giver.world().places().cell(brick(site, 0)).expect("a place");
     let empty = CellKey { c: [own.c[0], own.c[1] + 40, own.c[2]], ..own };
     let asks = [own, empty].map(|cell| CellAsk { cell, within: false, have: None });
-    let early = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &asks, &zone(0, 0), &|_, _| true);
+    let early = two.giver.walks().give_to_store((me, Frame(u64::MAX), 0), &asks, &zone(0, 0), &|_, _| true);
     assert!(early.at > Frame(2) && matches!(early.says[..], [Says::Here(_), Says::NotWhole]), "{:?}", early.says);
     word_is_in(&mut two.giver, me, Frame(100));
     (131..=200).for_each(|f| two.to(f));
@@ -1180,7 +1180,7 @@ fn whoever_has_the_world_of_before_changes_nothing_that_is_certain() {
 
         let ask = CellAsk { cell: own, within: false, have: None };
         let near = zone(site, 0);
-        let g = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &[ask], &near, &|_, _| true);
+        let g = two.giver.walks().give_to_store((me, Frame(u64::MAX), 0), &[ask], &near, &|_, _| true);
         let [Says::Here(hash)] = g.says[..] else { panic!("{what}: {:?}", g.says) };
         let as_of = g.at;
         if far {
@@ -1303,7 +1303,7 @@ fn a_place_isnt_given_while_something_that_went_from_it_is_looked_for() {
         let says = |two: &mut Two, ask: CellAsk| {
             let gone = two.walker.walks().gone_from(Frame(u64::MAX));
             let sure = |c: &CellKey, _: Frame| !gone.contains(c);
-            two.walker.walks().give_to_store((third, Frame(u64::MAX)), &[ask], &around, &sure).says[0]
+            two.walker.walks().give_to_store((third, Frame(u64::MAX), 0), &[ask], &around, &sure).says[0]
         };
         let at = two.walker.walks().asks_as_of().expect("stated");
         assert!(at >= Frame(201), "{at:?}");
@@ -1701,7 +1701,7 @@ fn whoever_stores_a_place_gets_the_newest_there_is() {
     let me = two.keys.key(WALKER);
     let at = two.giver.walks().asks_as_of().expect("stated");
     let cells = [6, 5].map(|x| CellAsk { cell: CellKey { level: ORDINARY, c: [x, 0, 0] }, within: false, have: None });
-    let gave = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &cells, &wants.zone, &|_, _| true);
+    let gave = two.giver.walks().give_to_store((me, Frame(u64::MAX), 0), &cells, &wants.zone, &|_, _| true);
     let (_, part) = two.giver.r.part_at(at).expect("a part");
     let says: Vec<Says> = cells.iter().map(|a| Says::Here(part.asked(a, &wants.zone))).collect();
     assert_eq!((gave.at, &gave.says, gave.rest), (at, &says, pe_seams::Hash::ZERO), "and nothing beside them");
@@ -1719,7 +1719,7 @@ fn whoever_stores_a_place_gets_the_newest_there_is() {
     assert!(cells.iter().all(|c| of(c) == hashes.get(&c.cell).copied()), "{hashes:?}");
     let lie = [(named[0].0, Says::Here(pe_seams::Hash([7; 32]))), named[1]];
     assert!(two.walker.walks().for_the_disk(&Came { cells: &lie, ..came }).expect("a part")().is_err());
-    let none = two.giver.walks().give_to_store((me, Frame(u64::MAX)), &cells, &wants.zone, &|c, _| c.c[0] != 6);
+    let none = two.giver.walks().give_to_store((me, Frame(u64::MAX), 0), &cells, &wants.zone, &|c, _| c.c[0] != 6);
     assert_eq!((none.says[0], none.says[1]), (Says::NotWhole, says[1]));
 }
 
@@ -2186,7 +2186,14 @@ fn somebody_starts_with_the_whole_domain() {
     let gave = {
         let is = |c: &CellKey, _: Frame| *c == place(2);
         let are_in = |c: &CellKey, _: Frame| lies_in(&place(2), c);
-        let old = MayBeOld { cell: &is, cube: &are_in, before: Frame(0), floor: ORDINARY, cut: &|_, _| () };
+        let old = MayBeOld {
+            cell: &is,
+            cube: &are_in,
+            before: Frame(0),
+            floor: ORDINARY,
+            cut: &|_, _| (),
+            named: &|_, _, _, _| (),
+        };
         let ask = [CellAsk::ALL];
         let wanted = Wanted {
             asker: me,
@@ -2362,7 +2369,14 @@ fn whoever_is_back_at_once_starts_from_before_their_own_end() {
         let near = zone(1, 2);
         let give = |two: &mut Two| {
             let no = |_: &CellKey, _: Frame| false;
-            let old = MayBeOld { cell: &no, cube: &no, before: Frame(0), floor: ORDINARY, cut: &|_, _| () };
+            let old = MayBeOld {
+                cell: &no,
+                cube: &no,
+                before: Frame(0),
+                floor: ORDINARY,
+                cut: &|_, _| (),
+                named: &|_, _, _, _| (),
+            };
             let wanted = Wanted {
                 asker: me,
                 at: Frame(0),
@@ -2771,7 +2785,8 @@ fn only_somebody_who_comes_in_waits_for_what_was_done_before() {
     (161..=180).for_each(|f| two.to(f));
     let (ask, near) = ([CellAsk::ALL], zone(1, 2));
     let no = |_: &CellKey, _: Frame| false;
-    let old = MayBeOld { cell: &no, cube: &no, before: Frame(0), floor: ORDINARY, cut: &|_, _| () };
+    let old =
+        MayBeOld { cell: &no, cube: &no, before: Frame(0), floor: ORDINARY, cut: &|_, _| (), named: &|_, _, _, _| () };
     let wanted = Wanted {
         asker: me,
         at: Frame(0),

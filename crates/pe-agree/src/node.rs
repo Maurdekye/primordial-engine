@@ -726,6 +726,10 @@ pub struct Node {
     /// The bytes of answers on their way to each player, as the driver last said ([`Agreement::answers_owed`]) and with those
     /// given since; `None` from a driver that never says. And how many asks went unanswered for it.
     answers_owed: Option<BTreeMap<MemberKey, u64>>,
+    /// The bytes of actions that wait to go out to each player, as the driver last said ([`Agreement::in_line`]) and with those of this tick's answers. `None` with a driver that never says it.
+    in_line: Option<BTreeMap<MemberKey, u64>>,
+    /// When a question by number was last answered though the line was full, by whose line, ns.
+    let_through: BTreeMap<MemberKey, i64>,
     answers_held: u64,
     /// What is left of [`PAST_READS`] until the next tick.
     past_reads: std::cell::Cell<u32>,
@@ -2106,6 +2110,8 @@ impl Node {
             receipt_wants: BTreeMap::new(),
             range_above: 0,
             answers_owed: None,
+            in_line: None,
+            let_through: BTreeMap::new(),
             answers_held: 0,
             past_reads: std::cell::Cell::new(PAST_READS),
             #[cfg(test)]
@@ -8207,6 +8213,10 @@ impl Agreement for Node {
 
     fn answers_owed(&mut self, owed: BTreeMap<MemberKey, u64>) {
         self.answers_owed = Some(owed);
+    }
+
+    fn in_line(&mut self, actions: BTreeMap<MemberKey, u64>) {
+        self.in_line = Some(actions);
     }
 
     fn disk_io(&self) -> pe_seams::DiskIo {
