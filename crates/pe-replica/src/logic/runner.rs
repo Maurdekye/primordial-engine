@@ -839,6 +839,10 @@ impl ScriptRunner for LogicRunner {
         self.held.get(module).map(|h| h.metered.clone())
     }
 
+    fn modules(&self) -> Vec<(Hash, Bytes)> {
+        self.held.iter().map(|(hash, h)| (*hash, h.metered.clone())).collect()
+    }
+
     fn why_missing(&self, asset: &AssetId) -> Option<String> {
         self.why.get(asset).cloned()
     }

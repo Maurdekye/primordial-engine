@@ -237,6 +237,8 @@ struct Choice {
     /// By every answer so far, and by the last one.
     sent: Players,
     needed: Players,
+    /// Who needs it by what was near right after the step alone, if nothing is known of what was near before it. `needed` is just those then, and whoever needed it by what had been decided before ([`Sending::decided`]).
+    by_after: Option<Players>,
     late: u32,
     latest: u64,
     /// Where it acted, if it says that itself: in the cells of what it is about.
@@ -290,7 +292,7 @@ impl Sending {
     /// everybody then, and as sent to nobody yet: they are sent an action more, and nobody lacks one.
     pub(super) fn places_anew(&mut self) {
         let all = self.of.values_mut().flatten();
-        all.for_each(|c| (c.sent, c.needed, c.author) = (Players::NONE, Players::ALL, Players::NONE));
+        all.for_each(|c| (c.sent, c.needed, c.by_after, c.author) = (Players::NONE, Players::ALL, None, Players::NONE));
         self.named.values_mut().flatten().for_each(|n| n.needed = Players::ALL);
         self.new.iter_mut().for_each(|(_, _, who)| *who = Players::ALL);
     }
@@ -357,6 +359,18 @@ impl Sending {
         let was = self.of.get(&f);
         for c in &mut all {
             let before = was.and_then(|was| was.iter().find(|w| w.id == c.id));
+            // The first step of a world that begins at `f`: it has no note of what was near before, but whoever was near then is known from the last time, unless that was such a step too. A copy doesn't know
+            // of any last time, and leaves it to the line that takes it over.
+            if let Some(w) = before.filter(|w| w.by_after.is_none())
+                && let Some(after) = c.by_after.take()
+            {
+                c.needed = w.needed | after;
+                // Whoever comes there later asks by place.
+                if let Some(cells) = &mut c.cells {
+                    let all: BTreeSet<CellKey> = cells.iter().chain(w.cells.iter().flatten()).copied().collect();
+                    *cells = all.into_iter().collect();
+                }
+            }
             let new = c.needed & !before.map_or(Players::NONE, |w| w.sent) & !c.author;
             if c.own && !new.is_empty() {
                 self.new.push((f, c.at, new));
@@ -479,23 +493,30 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// After the step of `f`: whom its actions go to. Where nothing is known of what was near whom, as after a history that says nothing of it has taken this one's place, that is everybody:
     /// an action of which nobody says whom it goes to goes to nobody, none of the others asks for it, and no later frame would ever be signed there (case 44).
+    ///
+    /// Not the first step of a world that is stepped again from `f` on, if it had been decided before whom this one goes to (`l45-1243e`): a world has a note only of what its own steps led to. One action
+    /// of each went to everybody that way, they stepped all since then once more for it, 485 s after a long return, and somebody was sent out meanwhile. Nor if nothing had been decided of it, as for whoever goes on in the
+    /// others' world (`l45-1195b`): then it is whoever is near after the step. Only an edit can put something somewhere else in one step, so that somebody was near it only before, and everybody gets every edit
+    /// ([`Act::is_for_all`]). What that doesn't see is an author who states for the first time in this very step where they are: [`Self::goes_to`] names everybody for what they did before that.
     pub(super) fn note_whom(&mut self, f: Frame, acts: &[Act]) {
         let t = &self.telling;
         let Some(world) = self.world.pe_world().filter(|w| t.on() && w.has_ranges()) else { return };
         if acts.is_empty() && !t.sending.of.contains_key(&f) && !t.sending.judged.contains_key(&f) {
             return;
         }
-        let near = t.near(f).zip(t.near(f.next()));
+        let after = t.near(f.next());
+        let near = t.near(f).zip(after);
         let present = near.map_or_else(|| world.presences(), |(_, after)| after.present.clone());
         let by = Signed { now: &present, roll: &t.roll, since: None };
         let now = self.reached.max(f);
         let choice = |act: &Act| {
             let some = near.and_then(|(before, after)| self.goes_to(world, act, before, after));
             let author = t.roll.place(&act.author).map_or(Players::NONE, Players::one);
-            let needed = some.unwrap_or(Players::ALL);
+            let by_after = after.filter(|_| near.is_none()).and_then(|after| self.goes_to(world, act, after, after));
+            let needed = some.or(by_after).unwrap_or(Players::ALL);
             let cells = act.names.then(|| {
-                let near = near.map(|(before, after)| [before, after]);
-                let of = |x| near.into_iter().flatten().filter_map(move |n| n.cell(x));
+                let notes = [t.near(f), after];
+                let of = |x| notes.into_iter().flatten().filter_map(move |n| n.cell(x));
                 act.changed().flat_map(of).collect::<BTreeSet<_>>().into_iter().collect()
             });
             Choice {
@@ -510,11 +531,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 counted: act.about.as_ref().is_some_and(|a| a.counts_everywhere),
                 author,
                 others: (by.everybody() & !author).count(),
-                for_all: some.is_none(),
+                for_all: some.or(by_after).is_none(),
                 bytes: act.bytes,
                 first: now,
                 sent: needed,
                 needed,
+                by_after,
                 late: 0,
                 latest: 0,
                 cells,
@@ -604,6 +626,7 @@ mod tests {
             first: Frame(20),
             sent: needed,
             needed,
+            by_after: None,
             late: 0,
             latest: 0,
             cells: None,
@@ -649,13 +672,24 @@ mod tests {
             moves: false,
             bytes: 10,
         };
-        let goes = |r: &mut ReplicaImpl<crate::PeWorld>, id: u8| -> Vec<(u64, BTreeSet<MemberKey>)> {
-            r.note_whom(f, &[act(id)]);
+        let goes = |r: &mut ReplicaImpl<crate::PeWorld>, id: u8, is_edit| -> Vec<(u64, BTreeSet<MemberKey>)> {
+            r.note_whom(f, &[Act { is_edit, ..act(id) }]);
             r.acts_to_send().into_iter().map(|(at, who)| (at.seq, who.into_iter().collect())).collect()
         };
-        assert_eq!(goes(&mut r, 1), [(1, [near].into())]);
+        assert_eq!(goes(&mut r, 1, false), [(1, [near].into())]);
+        // A world that begins with this step has only the note of what came of it: whoever it goes to stays the same, and one that nobody had decided of before goes to whoever is near then.
+        r.telling.near.remove(&f);
+        assert_eq!(goes(&mut r, 1, false), []);
+        assert_eq!(goes(&mut r, 2, false), [(2, [near].into())]);
+        // Whoever comes to that place later asks for what was done there, and is told of it too.
+        let there = r.telling.near(f.next()).and_then(|n| n.cell(joined::tests::BOX)).expect("it lies somewhere");
+        let places = ActPlaces::In(vec![Lack { cell: there, within: false }]);
+        let ask = AskActs { nr: 0, from: f, to: f.next(), places };
+        assert_eq!(r.telling.sending.needed_by(None, &ask), [(ChainId(Hash([9; 32])), 2)].into());
+        // An edit may have put it there from somewhere else, and somebody there still has it (@chunks-reviewer).
+        assert_eq!(goes(&mut r, 4, true), [(4, [near, far, lost].into())]);
         r.telling.near.clear();
-        assert_eq!(goes(&mut r, 2), [(2, [near, far, lost].into())]);
+        assert_eq!(goes(&mut r, 3, false), [(3, [near, far, lost].into())]);
     }
 
     /// (Case 46, `l46-1113b`) Somebody moves the body and a hand of theirs that are gone everywhere, and grabs a thing that isn't here. Only the grab is said to the others once they are
@@ -907,6 +941,66 @@ mod tests {
         s.decided(Frame(10), vec![choice(1, &[0, 1, 2])], Frame(23));
         let new = s.new.iter().map(|(_, at, who)| (at.seq, who.places().collect::<Vec<_>>())).collect::<Vec<_>>();
         assert_eq!(new, [(1, vec![2]), (1, vec![1])]);
+    }
+
+    /// (`l45-1243e`) A copy begins at frame 10 after a return: of that step it knows only who is near after it. The live line knows who was near before, so the action goes to those two and to nobody else.
+    /// So it does if the copy stepped it twice, and if the live line steps it again itself. If nobody had decided of it before, it goes to whoever is near after it, and nobody is sent it twice. Red with all sent it, and
+    /// with whoever was near before left out. Whoever comes later to the place where it acted is told of it as well, by where that was before the step and by where it is after it. Red with only one of the
+    /// two kept.
+    #[test]
+    fn the_first_step_of_a_world_goes_to_whoever_was_near_before_or_is_after_it() {
+        let cell = |x| CellKey { level: -5, c: [x, 0, 0] };
+        let first = |after: &[usize]| Choice {
+            needed: after.iter().copied().collect(),
+            sent: after.iter().copied().collect(),
+            by_after: Some(after.iter().copied().collect()),
+            cells: Some([cell(2)].into()),
+            ..choice(1, &[])
+        };
+        let known = |needed: &[usize]| Choice { cells: Some([cell(1)].into()), ..choice(1, needed) };
+        // In which of these two places somebody who comes later is told of it.
+        let told = |s: &Sending| {
+            [1, 2].map(|x| {
+                let places = ActPlaces::In(vec![Lack { cell: cell(x), within: false }]);
+                !s.needed_by(None, &AskActs { nr: 0, from: Frame(10), to: Frame(11), places }).is_empty()
+            })
+        };
+        let new = |s: &mut Sending| -> Vec<Players> { std::mem::take(&mut s.new).into_iter().map(|n| n.2).collect() };
+        let of = |s: &Sending| s.of[&Frame(10)][0].needed;
+        let to = |who: &[usize]| -> Players { who.iter().copied().collect() };
+        for (copied, twice) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut s = Sending::default();
+            s.decided(Frame(10), vec![known(&[0, 1])], Frame(20));
+            assert_eq!(new(&mut s), [to(&[1])]);
+            let mut copy = Sending::default();
+            for _ in 0..1 + usize::from(twice) {
+                let line = if copied { &mut copy } else { &mut s };
+                line.decided(Frame(10), vec![first(&[0, 2])], Frame(30));
+            }
+            if copied {
+                s.take_over(Frame(10), copy, Frame(31));
+            }
+            assert_eq!((new(&mut s), of(&s)), (vec![to(&[2])], to(&[0, 1, 2])), "by a copy: {copied}, twice: {twice}");
+            assert_eq!(told(&s), [true, true], "by a copy: {copied}, twice: {twice}");
+        }
+
+        // The line that takes the copy over has no decision either.
+        for twice in [false, true] {
+            let (mut s, mut copy) = (Sending::default(), Sending::default());
+            for _ in 0..1 + usize::from(twice) {
+                copy.decided(Frame(10), vec![first(&[0, 2])], Frame(30));
+            }
+            s.take_over(Frame(10), copy, Frame(31));
+            assert_eq!((new(&mut s), of(&s)), (vec![to(&[2])], to(&[0, 2])), "twice: {twice}");
+            assert_eq!(told(&s), [false, true], "twice: {twice}");
+        }
+
+        let mut s = Sending::default();
+        s.decided(Frame(10), vec![first(&[0, 2])], Frame(20));
+        assert_eq!(new(&mut s), [to(&[2])]);
+        s.decided(Frame(10), vec![first(&[0, 2])], Frame(21));
+        s.decided(Frame(10), vec![known(&[0, 3])], Frame(22));
+        assert_eq!((new(&mut s), of(&s), told(&s)), (vec![to(&[3])], to(&[0, 3]), [true, false]));
     }
 
     /// A copy gives all places anew after it decided whom its actions concern: whose places those were nobody knows, so the live line

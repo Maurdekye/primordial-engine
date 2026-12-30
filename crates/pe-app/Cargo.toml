@@ -71,6 +71,8 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["wav", "
 # Pictures other players bring in (picture.rs): pure Rust, no native code. Only the formats PE takes. JPEG by zune-jpeg
 # itself, without `x86` and `neon`, which makes it safe Rust; never `image`'s `jpeg`, which turns them on.
 image = { version = "=0.25.10", default-features = false, features = ["png", "webp", "gif"] }
+# The signed actions beside a saved version (home/packed.rs): pure Rust (miniz_oxide), already here by way of `png`.
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 # The genesis record's session nonce: the OS's randomness, the getrandom pe-net-crypto uses (src/genesis.rs).
 getrandom = "0.4"

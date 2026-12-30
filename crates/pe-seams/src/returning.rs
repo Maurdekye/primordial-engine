@@ -289,6 +289,45 @@ pub trait WorksOut: Send {
     fn version(&mut self, cells: &[CellKey]) -> Option<Version>;
 }
 
+/// A place that may be otherwise in a [`Common`] than it was at that frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OldPlace {
+    pub cell: CellKey,
+    /// With all that is smaller in it.
+    pub within: bool,
+    /// Up to which frame it was right. 0 with [`OldIs::NoFrame`].
+    pub upto: Frame,
+    pub is: OldIs,
+}
+
+/// What lies in such a place. Whoever steps from the state goes wrong there without noticing, so each says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OldIs {
+    /// What was there up to [`OldPlace::upto`], and on top of it every edit stamped from that frame on and before the state's which that world held, and no other action. Nothing was stepped.
+    Stood,
+    /// Something in it was stepped on without all that others did there, or is a guess, or isn't there any more: here, or at whoever this machine got it from. It is no state of any frame.
+    Unsure,
+    /// Nobody knows from when it is.
+    NoFrame,
+}
+
+/// The last state that both sides have, for whoever puts them together much later: this machine's whole domain as somebody gets it who starts
+/// ([`crate::presence::walking::Walks::give_all`]). So it names the places that are old in it, and one starts from it as from any player's.
+#[derive(Clone)]
+pub struct Common {
+    /// The state is the one at the start of this frame.
+    pub at: Frame,
+    /// The places of which it isn't certain that they are in it as they were at that frame.
+    pub old: std::sync::Arc<[OldPlace]>,
+    /// The oldest frame up to which one of those was right that only stood still ([`OldIs::Stood`]), or `at` if there is none: what was done since is needed for it.
+    pub old_from: Frame,
+    /// All of that answer, packed, on any thread: a domain takes seconds. Until then it costs only what has changed since. [`crate::presence::walking::Gave`] with its word in front:
+    /// `the hash of what every part has 32 ‖ the digest of the actions 32 ‖ the hash over the bytes 32 ‖ the bytes`.
+    pub pack: std::sync::Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
+    /// The world as whoever keeps worlds knows it ([`crate::StateToSave::world`]): for the files that it names.
+    pub world: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
 /// Gathers a history ([`Returns::gives_past`]).
 pub type GivesPast = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
@@ -309,6 +348,10 @@ pub struct LeavesOut<'a> {
 pub trait Returns {
     /// The first frame that somebody who fell silent and this side don't share, until [`Self::together`].
     fn apart(&self) -> Option<Frame>;
+    /// Whether what was before that is something that both sides had. Not for whoever came in after it: their world begins with that of one side.
+    fn shares_what_was(&self) -> bool {
+        true
+    }
     /// The frame that this machine's world has come to: from there on it knows nothing yet.
     fn reached(&self) -> Frame;
     /// Whether frames that were stepped already are to be stepped again, or are being so beside the running world.
@@ -368,6 +411,10 @@ pub trait Returns {
     /// For the log: which states are kept around `f`, and from where on it is noted what happened.
     fn kept_around(&self, _f: Frame) -> String {
         String::new()
+    }
+    /// Of [`Self::noted`] only what can't be worked out from the common state and the actions: the places that this side began without their real state since `from`. It costs only those.
+    fn began_without(&self, from: Frame) -> Noted {
+        Noted { since: from, reaches: self.reached(), ..Noted::default() }
     }
     /// Those of `cells` that this machine's own history has in that state, each of the frame named with it, as nobody had them later. `anew`: as with
     /// [`ToWorkOut::anew`]. `None` if it can't say yet.

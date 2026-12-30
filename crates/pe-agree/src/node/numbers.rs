@@ -329,11 +329,15 @@ impl Node {
         }
     }
 
-    /// Directly, or through whoever passes this member's messages on to them.
+    /// Directly, or through whoever passes this member's messages on to them. Not through somebody who isn't heard here either: they would have to be reached first. Whoever was cut off from everybody put each entry twice
+    /// on each line, and once they were back all of it went over those lines before anything else, for half a minute (case 45 without a limit).
+    /// Somebody who hears this member and isn't heard here can't help then either; but nothing they ask would get here.
     fn send_to_one(&mut self, to: MemberKey, pair: Pair, entries: Vec<(u64, SignedEntry)>, named: Vec<Named>) {
         let w = Wire::Numbered { author: self.me, to, pair, entries, named };
         if self.sends_around(&to) {
-            self.send_all(Lane::Action, &w, &[]);
+            let deaf = |m: &MemberKey| *m != to && self.silent_ns(m) > super::RELAY_PEER_SILENT_NS;
+            let deaf: Vec<MemberKey> = self.cfg.members.iter().filter(|m| deaf(m)).copied().collect();
+            self.send_all(Lane::Action, &w, &deaf);
         } else {
             self.out.push(Outgoing { to, lane: Lane::Action, bytes: Bytes::from(codec::encode(&w)) });
         }
@@ -562,6 +566,18 @@ impl Node {
             }
             return Ok(());
         }
+        // What is still in line for them counts there as missing already. It is on its way, and lined up once more with every question the line only gets longer. They ask again. It goes by the line that the answer takes:
+        // that to whoever asked for them, if theirs is dead. One in a while is answered all the same, for what never went into that line, on one that is never empty.
+        let via = if self.sends_around(&by) { from } else { by };
+        let much = self.in_line.as_ref().and_then(|m| m.get(&via)).is_some_and(|b| *b > super::ANSWERS_OWED_MOST);
+        if self.owes_enough(via) || much {
+            let last = self.let_through.get(&via).copied();
+            if last.is_some_and(|t| self.now.0.saturating_sub(t) < ASK_AT_MOST) {
+                self.answers_held += 1;
+                return Ok(());
+            }
+            self.let_through.insert(via, self.now.0);
+        }
         // Whoever passes an ask on is taken at their word: the answer goes to `by` alone.
         let Some(g) = self.numbers.given.get(&by).filter(|g| g.pair == pair) else { return Ok(()) };
         let asked = ranges.iter().flat_map(|&(a, b)| a.max(g.before + 1)..=b.min(g.count()));
@@ -581,6 +597,10 @@ impl Node {
             }
         }
         if (!entries.is_empty() || !named.is_empty()) && self.telling.may_send(from, size as u64, at.0) {
+            // The driver says what is in line only after the next tick.
+            if let Some(b) = self.in_line.as_mut().and_then(|m| m.get_mut(&via)) {
+                *b += size as u64;
+            }
             self.send_to_one(by, pair, entries, named);
         }
         Ok(())
