@@ -7,12 +7,14 @@ use std::io;
 use std::time::Instant;
 
 use pe_core::coords::{CellKey, Offset};
-use pe_core::{ObjectId, Pos};
+use pe_core::{Frame, MemberKey, ObjectId, Pos};
 use pe_sim::{ComponentId, Transform};
+use pe_world::components::{RigidBody, body_kind};
 use pe_world::savelog::by_place::{ByPlace, Since, Stand, update};
 use pe_world::savelog::table::Bytes;
 use pe_world::savelog::{At, Change, Changed, Entry, State, encode, encode_base};
 use pe_world::test_util::big_home;
+use pe_world::{BlobStore, GENESIS, World};
 
 /// The system's allocator, counting what each thread has and the most it had.
 struct Counting;
@@ -177,4 +179,71 @@ fn a_place_among_a_million() {
     MOST.set(before);
     let all = pe_world::savelog::read(&file).unwrap().state.objects.len();
     println!("all {all} read whole in {:?}, at most {} KB in memory", t.elapsed(), (MOST.get() - before) >> 10);
+}
+
+/// What the game and a job beside it have allocated between them after `steps` steps each, the job on a copy of the world from before: with each asking
+/// where things belong in every step, or neither. In a domain of `n` boxes, `moving` of which move at both, elsewhere at each.
+fn beside(n: u32, moving: u32, steps: u32, asking: bool) -> isize {
+    let of = |n: u32| ObjectId::from_u128(u128::from(n) + 5000);
+    let step = move |w: &mut World, s: u32, z: f64| {
+        for i in 0..moving {
+            let to = Offset([f64::from(i % 64), f64::from(s) * 0.05, z + f64::from(i / 64)]);
+            w.insert(of(i), Transform::at(Pos::ORIGIN.checked_add(to).unwrap())).unwrap();
+        }
+        w.set_frame(Frame(w.frame().0 + 1));
+        if asking {
+            w.places();
+        }
+    };
+    let before = HAS.get();
+    let mut game = World::new(1, BlobStore::default());
+    for i in 0..n {
+        game.create(of(i), None, MemberKey([1; 32]), GENESIS).unwrap();
+        let at = Offset([f64::from(i % 64), 0.0, f64::from(i / 64)]);
+        game.insert(of(i), Transform::at(Pos::ORIGIN.checked_add(at).unwrap())).unwrap();
+        game.insert(of(i), RigidBody { kind: body_kind::DYNAMIC, ..RigidBody::default() }).unwrap();
+    }
+    if asking {
+        game.places();
+    }
+    let mut job = game.clone();
+    let (to_job, asked) = std::sync::mpsc::sync_channel::<u32>(0);
+    let (answer, answers) = std::sync::mpsc::sync_channel::<isize>(0);
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            for n in asked {
+                step(&mut job, n, -500.0);
+                answer.send(HAS.get()).unwrap();
+            }
+        });
+        let mut of_job = 0;
+        for n in 0..steps {
+            step(&mut game, n, 500.0);
+            to_job.send(n).unwrap();
+            of_job = answers.recv().unwrap();
+        }
+        let took = HAS.get() - before + of_job;
+        drop(to_job);
+        took
+    })
+}
+
+/// (Isolation Invariance) What it takes that the game and a job each have their own table of places. It doesn't grow with the steps they are apart, nor with
+/// what neither moved.
+#[test]
+fn a_table_of_its_own_takes_what_moved() {
+    let tables = |n, moving, steps| {
+        let took = beside(n, moving, steps, true) - beside(n, moving, steps, false);
+        println!("{n} boxes, {moving} moving, {steps} steps apart: {} KB for the tables", took >> 10);
+        took
+    };
+    for (n, soon, late) in [(1000, 60, 600), (4000, 10, 60)] {
+        let one = tables(n, 0, 1);
+        let few = [tables(n, 100, soon), tables(n, 100, late)];
+        let all = [tables(n, n, soon), tables(n, n, late)];
+        for [short, long] in [few, all] {
+            assert!(long < short * 5 / 4 + (64 << 10), "{long} after {late} steps, {short} after {soon}");
+        }
+        assert!(all[1] < one * 5 / 2 + (64 << 10), "{} with all of them moving, {one} with none", all[1]);
+    }
 }

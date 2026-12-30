@@ -406,14 +406,17 @@ impl Exchanging {
             if self.ties.len() < TIES && self.ties.insert((t.thing, t.at)) {
                 let has = |is: bool| if is { "has it otherwise" } else { "has nothing of it" };
                 crate::out!(
-                    "regions: {:?} in the place of level {} at {:?} is another here than for {}, and both are right up to frame {}, so nothing says which counts: this player {}, they {}",
+                    "regions: {:?} in the place of level {} at {:?} is another here than for {}, and both are right up to frame {}, so nothing says which counts: {}",
                     t.thing,
                     t.place.level,
                     t.place.c,
                     crate::leave::player(t.from),
                     t.at.0,
-                    has(t.here),
-                    has(t.theirs)
+                    if t.differs.is_empty() {
+                        format!("this player {}, they {}", has(t.here), has(t.theirs))
+                    } else {
+                        t.differs.join("; ")
+                    }
                 );
             }
         }

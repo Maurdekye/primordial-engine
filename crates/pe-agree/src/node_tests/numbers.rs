@@ -80,6 +80,84 @@ fn over_a_dead_link_a_third_one_passes_the_numbers_on() {
     }
 }
 
+/// Somebody asks for what they lack while much still waits to go out to them: it isn't lined up once more with each question, but for one in five seconds. Once that is out they get it. Whoever can't be reached asks through a
+/// third one, and gets it that way: then it is that one's line that counts. With a driver that never says what is in line every question is answered. Red with every such question answered, and with the line to whoever asks looked
+/// at though the answer doesn't take it.
+#[test]
+fn what_is_still_in_line_is_not_lined_up_once_more() {
+    let mut s = sim(3, 65);
+    s.run(3_000);
+    let (one, two) = (s.keys.key(1), s.keys.key(2));
+    let (pair, n, _) = s.nodes[0].last_given(&two);
+    let ask = Wire::FetchNumbers { author: s.keys.key(0), by: two, pair, ranges: vec![(n - 5, n)] };
+    // How many of three questions are answered.
+    fn answered(s: &mut Sim, from: pe_seams::MemberKey, ask: &Wire) -> usize {
+        (0..3)
+            .filter(|_| {
+                let (at, before) = (HostTime(s.now), s.nodes[0].queued());
+                let _ = s.nodes[0].receive(from, Lane::Protocol, &Bytes::from(encode(ask)), at);
+                s.nodes[0].queued() > before
+            })
+            .count()
+    }
+    for _ in 0..40 {
+        assert_eq!(answered(&mut s, two, &ask), 3, "nobody says what is in line");
+    }
+    let much = crate::node::ANSWERS_OWED_MOST + 1;
+    let says = |s: &mut Sim, all: [(pe_seams::MemberKey, u64); 2]| Agreement::in_line(&mut s.nodes[0], all.into());
+    says(&mut s, [(two, much), (one, 0)]);
+    assert_eq!(answered(&mut s, two, &ask), 1, "the first one, and then all of it is on its way");
+    assert_eq!(answered(&mut s, two, &ask), 0);
+    says(&mut s, [(two, 0), (one, much)]);
+    assert_eq!(answered(&mut s, two, &ask), 3, "that is another line");
+    // Two can't be reached any more, and asks through one.
+    s.links_down = vec![(0, 2, 0, i64::MAX / 2_000_000), (2, 0, 0, i64::MAX / 2_000_000)];
+    s.run(6_000);
+    let (pair, n, _) = s.nodes[0].last_given(&two);
+    let ask = Wire::FetchNumbers { author: s.keys.key(0), by: two, pair, ranges: vec![(n - 5, n)] };
+    says(&mut s, [(two, 100 * much), (one, 0)]);
+    assert_eq!(answered(&mut s, one, &ask), 3, "it goes through one, whose line is free");
+    says(&mut s, [(two, 0), (one, much)]);
+    assert!(answered(&mut s, one, &ask) <= 1, "and that one's is full");
+    s.links_down.clear();
+}
+
+/// Whoever is cut off from everybody gives nobody anything to pass on: each entry waits once for each of the others, and not once more for every third one. Once they are back everybody has all of it. Red with every entry
+/// given to all as long as somebody isn't heard.
+#[test]
+fn whoever_is_cut_off_from_everybody_has_nobody_pass_anything_on() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let mut s = sim(3, 64);
+    let (off, own, others) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0u64)), Rc::new(Cell::new(0u64)));
+    let (is_off, for_them, to_pass_on) = (off.clone(), own.clone(), others.clone());
+    let keys: Vec<_> = (0..3).map(|i| s.keys.key(i)).collect();
+    s.drop_if = Some(Box::new(move |from, to, w| {
+        if let (0, Wire::Numbered { to: whom, entries, .. }) = (from, w)
+            && is_off.get()
+        {
+            let n = if *whom == keys[to] { &for_them } else { &to_pass_on };
+            n.set(n.get() + entries.len() as u64);
+        }
+        is_off.get() && (from == 0 || to == 0)
+    }));
+    s.run(2_000);
+    off.set(true);
+    // For a moment it may be that only one of them isn't heard.
+    s.run(4_000);
+    (own.set(0), others.set(0));
+    s.run(9_000);
+    assert!(own.get() > 100, "{} entries", own.get());
+    assert_eq!(others.get(), 0, "to be passed on, beside {} for whoever they go to", own.get());
+    off.set(false);
+    s.every_ms = vec![0; 3];
+    s.run(20_000);
+    for (i, a) in (0..3).flat_map(|i| (0..3).map(move |a| (i, a))).filter(|(i, a)| i != a) {
+        assert_eq!(missing(&s, i, a), 0, "{i} of {a}'s");
+    }
+    s.assert_same_final_log();
+}
+
 /// Only an author counts its own, and whoever was asked to pass it on: a count that is false, or that somebody else brings,
 /// changes nothing. One for this member's game before counts no more.
 #[test]

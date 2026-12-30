@@ -29,7 +29,7 @@ pub enum PlaceIs {
 
 /// What came as of just the frame up to which this machine has it right by itself, and is another here: nothing says which of the two counts, so each has their own, and as long as nobody names something newer
 /// that stays so. For the log.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tie {
     pub from: MemberKey,
     pub thing: ObjectId,
@@ -38,6 +38,8 @@ pub struct Tie {
     /// Whether it is there at all, here and for them.
     pub here: bool,
     pub theirs: bool,
+    /// If both have it: what of it isn't the same, and how it is for each.
+    pub differs: Vec<String>,
 }
 
 /// Somebody's word on the places they are in, checked for who gave it and for its hashes, and for nothing else.
