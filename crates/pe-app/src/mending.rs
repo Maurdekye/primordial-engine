@@ -104,6 +104,9 @@ impl Mend {
             let smaller = eight(&ask.cell).filter(|c| self.zone.meets(c));
             next.extend(smaller.map(|cell| CellAsk { cell, within: true, have: None }));
         }
+        // One with a link that had no answer yet, and that the search has come to from above meanwhile. The other refuses a message that names a place twice.
+        let mut named = BTreeSet::new();
+        next.retain(|a| named.insert((a.cell, a.within)));
         if next.len() > MOST || self.found.len() > FOUND {
             // The largest first: a small one may differ only because of them. But before all those with a link, which nothing else leads to.
             let by_link = |a: &CellAsk| !a.within && self.linked.contains(&a.cell);
@@ -235,6 +238,31 @@ mod tests {
         }
         assert_eq!(m.found().keys().copied().collect::<Vec<_>>(), [far[0]]);
         assert!(m.anew(ORDINARY).asks().iter().any(|a| a.cell == far[0]));
+    }
+
+    /// A place with a link that has no answer for some rounds, while the search comes to it from above: it is asked for once in each. Red without that, and the other refuses the whole message.
+    #[test]
+    fn a_place_is_asked_for_once_in_a_round() {
+        let near = cell(ORDINARY, 1);
+        let mine: BTreeMap<CellKey, u8> = [(near, 1)].into();
+        let theirs: BTreeMap<CellKey, u8> = [(near, 2)].into();
+        let mut m = Mend::new(MemberKey([2; 32]), zone(), ORDINARY, vec![near]);
+        let mut both = false;
+        for round in 0..20 {
+            let asks: Vec<CellAsk> = m.asks().to_vec();
+            let once: BTreeSet<(CellKey, bool)> = asks.iter().map(|a| (a.cell, a.within)).collect();
+            assert_eq!(once.len(), asks.len(), "round {round}: {asks:?}");
+            let waits = round < 10;
+            both |= waits && once.contains(&(near, true));
+            let says = |a: &CellAsk| match waits && !a.within && a.cell == near {
+                true => Says::NotYet,
+                false => Says::Here(hash(&theirs, a)),
+            };
+            let said: Vec<Says> = asks.iter().map(says).collect();
+            m.heard(&said, &|a| hash(&mine, a));
+        }
+        assert!(both, "it came to it from above while it had no answer");
+        assert_eq!(m.found().keys().copied().collect::<Vec<_>>(), [near]);
     }
 
     /// Two cells differ among many, one of them in the other's cube: both are found, and nothing else, with a few dozen hashes asked

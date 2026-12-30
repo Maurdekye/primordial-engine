@@ -1707,6 +1707,19 @@ fn what_only_somebody_who_is_gone_could_say_is_given_up() {
     assert_eq!(held, Some(upto), "member 1 has them up to {:?}", s.nodes[1].member_horizon(&zero.author));
 }
 
+/// (@chunks-reviewer) Of the chain that member 0 goes on with only an old action is left in their memory, as one that always stays, and all after it has gone. Where the chain ended by some frame since then they still say by its real end.
+/// Red with the newest one in memory taken for it: they would tell whoever joins that there is nothing after that, and that one would wait for the rest for good.
+#[test]
+fn an_old_action_that_stays_is_not_taken_for_the_end() {
+    let (mut s, zero, _, _unheard) = joins_long_after(4174, |_, _| {});
+    let now = present(&s);
+    let end = s.nodes[0].last_before(&zero, now).expect("all of it is in memory");
+    let first = 1;
+    assert!(end.0 > 50, "it tests nothing: {}", end.0);
+    s.nodes[0].holds_only_up_to(&zero, first);
+    assert_eq!(s.nodes[0].last_before(&zero, now), Some(end));
+}
+
 /// (@chunks-reviewer) Member 0 ends that chain, and after that they hold only the first of it: as after going over to a world whose giver knew no more, once the rest has left their memory (set by hand here). They still say
 /// where the chain ends, and whoever joins gets past it. Red with what is linked of it taken for its end, and with only what is in memory asked.
 #[test]

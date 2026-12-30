@@ -1983,6 +1983,30 @@ fn what_is_still_to_come_is_looked_after_from_the_first_time_on() {
     assert_eq!(go(&mut c, &a, &[A], (310.0, 330.0), &given), []);
 }
 
+/// (@chunks-reviewer) C went out and is in again as a newcomer, before A's return with B and C is planned. It has nothing of C's old game to do with, so it goes on when the link to C breaks for a moment. But if C
+/// goes out once more, that counts. Red if it goes by the link: the return starts over with every break.
+#[test]
+fn a_return_goes_on_when_the_link_to_somebody_who_was_out_before_breaks() {
+    let mut here = pc(3, &[away(B, 100.0, 160.0), away(C, 100.0, 160.0)], 165.0).comes_anew(C, 160.5, 163.0);
+    here.noted = was_in(5, s(100.0), 1);
+    here.out.insert(C);
+    let mut apart = pc(3, &[away(A, 100.0, 160.0)], 165.0);
+    apart.noted = was_in(5, s(100.0), 3);
+    let given = |w: &ApartOf| if w.old.is_none() { apart.gives() } else { None };
+    let mut c = course(A);
+    let j = job(&go(&mut c, &here, &[A, B, C], (0.0, 2.0), &given));
+    assert!(j.theirs.contains(&now_of(C)) && j.theirs.contains(&now_of(B)), "{:?}", j.theirs);
+    assert_eq!(go(&mut c, &here, &[A, B], (2.0, 3.0), &given), []);
+    let mut worked = c.clone();
+    worked.did(j.id, Did::Worked, at(3.0));
+    assert_eq!(job_to_put_in(&go(&mut worked, &here, &[A, B], (3.0, 14.0), &given)).id, j.id);
+
+    let mut again = here.clone();
+    again.anew.insert(C, s(164.0));
+    let dos = go(&mut c, &again, &[A, B], (3.0, 6.0), &given);
+    assert!(matches!(dos[..], [Do::Drop(id), Do::Work(_)] if id == j.id), "{dos:?}");
+}
+
 /// A's return is with B and C, and C goes once it is going in, or while it is worked out once more for a late word after it was in: that goes on to the end, since C's part is in A's world by then or about to be.
 /// Whoever dropped theirs finds it there ([`a_return_is_dropped_once_they_go_out`]). Red if the first is dropped, and if the second is dropped with the return: then the late word never came to anything.
 #[test]

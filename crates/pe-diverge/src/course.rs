@@ -930,6 +930,8 @@ pub struct Course {
     look_at: Option<HostTime>,
     /// When each was heard again whose actions the job takes in whole.
     again: BTreeMap<MemberKey, Frame>,
+    /// Who had gone out already when the job was planned, and since when their old game is one ([`HeldBack::anew`]).
+    were_out: BTreeMap<MemberKey, Option<Frame>>,
     sources: BTreeMap<Whose, Source>,
     /// This machine itself can't say what it did: it counts as everything where its player was, as for anybody whose notes don't come.
     own_blind: bool,
@@ -1000,6 +1002,7 @@ impl Course {
             joined: BTreeSet::new(),
             look_at: None,
             again: BTreeMap::new(),
+            were_out: BTreeMap::new(),
             sources: BTreeMap::new(),
             own_blind: false,
             asking: Vec::new(),
@@ -1387,7 +1390,7 @@ impl Course {
 
     /// Somebody it was worked out with has gone, since it never got in ([`HeldBack::out`]): what they did waits for an admin's word now, except for what somebody else has in their world. So it is dropped, and
     /// planned anew with whoever is left. If it went in as it was, this world would have something that whoever had a return with them alone doesn't put in (case 45, `l45-1285h`). What is going in already goes on,
-    /// and so does one that is worked out once more after it went in. It ends: everybody goes out only once.
+    /// and so does one that is worked out once more after it went in. It ends: nobody goes out twice while one return is planned.
     ///
     /// Nothing here happens as long as nobody was sent out: only their own leaving sets [`HeldBack::out`].
     fn drop_for_those_out(&mut self, with: &[MemberKey], held: &[HeldBack]) {
@@ -1402,9 +1405,11 @@ impl Course {
             Phase::Working(job, _) | Phase::Worked(job, ..) if !job.anew => job,
             _ => return,
         };
-        // Whoever was apart when it was planned was meant with the game that has ended, whether they are linked or not.
+        // Whoever had gone out before it was planned, and is in it as a newcomer, doesn't count, however often the link to them breaks (@chunks-reviewer). Everybody else was meant with the game that has ended,
+        // whether they are linked or not.
+        let since = |w: &Whose| held.iter().find(|h| h.who == w.who).map(|h| h.anew);
         let (out, left): (Vec<&Whose>, Vec<&Whose>) =
-            of.theirs.iter().partition(|w| gone(w) || is_out(w) && self.again.contains_key(&w.who));
+            of.theirs.iter().partition(|w| is_out(w) && since(w) != self.were_out.get(&w.who).copied());
         if out.is_empty() {
             return;
         }
@@ -2819,6 +2824,7 @@ impl Course {
                 && Acts::all_of(chains, (self.readable(here.shared_to()), r), log).is_in(&all)
         };
         self.again = held.iter().filter(whole).filter_map(|h| Some((h.who, h.again??))).collect();
+        self.were_out = held.iter().filter(|h| h.out).map(|h| (h.who, h.anew)).collect();
         let take = Take { whole: self.again.keys().copied().collect(), runs: all.without(&ours.acts).runs().collect() };
         // Somebody of neither side who still lacks a part may drop out before it is in. They have shared this world only up to before that part, so with them all begins there.
         let lacks = |(m, _): &(MemberKey, MemberKey)| *m != self.cfg.me && !theirs.who.iter().any(|w| w.who == *m);

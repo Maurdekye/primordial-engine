@@ -68,7 +68,7 @@ pub struct Holds {
     pub until: Option<Frame>,
     /// Nothing happened in it from there on: a game that ended, or a copy of a place. So it is known for every later frame too.
     pub stopped: bool,
-    /// The last one of each chain that is stamped below `until`, by chain.
+    /// The last one of each chain that is stamped below `until`, by chain. From `until` on nothing is named one by one: whatever is stamped later and here is in it, but for [`Self::but`].
     pub heads: Vec<ChainHead>,
     /// What is here and isn't in it, also past the last one that is, and of chains of which nothing is.
     pub but: Vec<HeldRun>,
@@ -153,6 +153,13 @@ pub trait HoldsBack {
     fn members_with_all(&self) -> Vec<MemberKey>;
     /// What of `who`'s is held back, in the order of their chains, and with `before` only what is stamped below that: their old game's.
     fn held_of(&self, who: &MemberKey, before: Option<Frame>) -> Vec<SignedEntry>;
+    /// Of what is held back of this chain of `who`'s, what comes after place `after`, `most` of it at most.
+    fn held_after(&self, who: &MemberKey, chain: &ChainId, after: Option<u64>, most: usize) -> Vec<SignedEntry> {
+        let mut all = self.held_of(who, None);
+        all.retain(|e| e.entry.chain == *chain && after.is_none_or(|a| e.entry.seq > a));
+        all.truncate(most);
+        all
+    }
     /// The entries from `from` on and before `to`, by frame and in the agreed order, as they would have an effect if these places of chains
     /// were in as well: a kick among them counts, and so does a kick here for them. `None` if some are no longer kept.
     fn both_sides(
@@ -170,6 +177,10 @@ pub trait HoldsBack {
     }
     /// The chains of somebody, each with its last place that is here.
     fn chains_of(&self, who: &MemberKey) -> Vec<(ChainId, u64)>;
+    /// How far everybody's chains go, as they said last themselves: whose, which, its last place, and before which frame that is. Here may be much less of it: what somebody does far away doesn't come here.
+    fn said_ends(&self) -> Vec<(MemberKey, ChainId, u64, Frame)> {
+        Vec::new()
+    }
     /// The last place of a chain up to `to` whose entry is here, is stamped below `below` and isn't void, also if it has left memory. From before
     /// this member had anything of the chain, the place it begins at, but never one behind an entry that is here and stamped later.
     /// `None` while not everything up to `to` is here, and if nothing here can say it any more.

@@ -150,8 +150,10 @@ struct Says {
     next_look: Frame,
     /// When it is looked again why guesses don't end.
     next_why: Frame,
-    /// The ends that were known at the last look, each with its last frame; `None` before the first.
+    /// Every end that was known up to the last look, each with its last frame then; `None` before the first.
     ends_known: Option<BTreeMap<(MemberKey, Frame), Frame>>,
+    /// What a round corrected and stayed settled, since this member doesn't count there: from where on, and since when somebody else's actions have been other ones than here.
+    left: Option<(Frame, Option<Frame>)>,
 }
 
 /// What a machine that was behind can't state any more, since it no longer keeps where things were then ([`Passed::forgot`]).
@@ -168,6 +170,9 @@ pub struct Forgotten {
 /// How long what the others miss is gathered before anything is stated again for it, in thousandths of a second: while
 /// somebody's surroundings come in, that changes with every place.
 const GATHER_MS: u64 = 250;
+
+/// For how long what another one did and what this member has of it differ, before what settled without this member settles again after all ([`Says::was_left`]), in thousandths of a second. What was only on its way is in by then.
+const UNLIKE_MS: u64 = 3_000;
 
 /// An entry about somebody who is gone that the world hasn't got after this many frames is lost, and goes out again.
 const SAID_AGAIN: u64 = 180;
@@ -202,14 +207,53 @@ fn at_once(due: impl Iterator<Item = (Frame, Hash)>, counts: impl Fn(Frame) -> b
 }
 
 impl Says {
-    /// Something changed at `from`, perhaps below what is settled: whoever was gone on without is back. If so, how far that goes back: from what was settled, and to what.
-    fn reopen(&mut self, stating: &mut dyn Stating, from: Option<Frame>) -> Option<[Frame; 2]> {
+    /// Something changed, perhaps below what is settled: at `changed` an action came late, as when whoever was gone on without is back, or from `corrected` on a round was stepped again beside the game and is in now. If so,
+    /// how far that goes back: from what was settled, and to what.
+    ///
+    /// **A round goes no further back than this member counts** (`l46-1175d`, @engine-architect). What is from before that settled among the others, and they have no say in it. Whoever came in was set back to before they
+    /// did by every round of theirs, 213 times in 13 games, and 27 times what had come in the meantime and stayed aside went in with that, and the same frames were stepped once more. What the round found out is in the world all the
+    /// same. If something of what stayed aside was for this member after all, [`Self::was_left`] finds it out.
+    fn reopen(
+        &mut self,
+        stating: &mut dyn Stating,
+        [changed, corrected]: [Option<Frame>; 2],
+        (present, hz): (Frame, u32),
+    ) -> Option<[Frame; 2]> {
         let settled = stating.settled()?;
-        let from = from.filter(|f| *f < settled)?;
+        let left = self.was_left(stating, settled, (present, hz));
+        let corrected = corrected.filter(|f| *f < settled).and_then(|f| {
+            let (every, me) = (stating.every().max(1), stating.me());
+            let next = (f.0 / every + 1) * every;
+            let own = (next..=settled.0).step_by(every as usize).find(|g| stating.counts_at(Frame(*g)).contains(&me));
+            if own != Some(next) {
+                self.left = Some((self.left.map_or(f, |(l, _)| l.min(f)), None));
+            }
+            own.map(|g| if g == next { f } else { Frame(g - 1) })
+        });
+        let from = [changed, corrected, left].into_iter().flatten().min().filter(|f| *f < settled)?;
+        if self.left.is_some_and(|(l, _)| from <= l) {
+            self.left = None;
+        }
         stating.reopen_from(from.next());
         // Not even what was dropped here already while it was settled: two old statements would settle it again.
         self.take_back(stating, from.next());
         Some([settled, stating.settled().unwrap_or_default()])
+    }
+
+    /// From where on what stayed settled ([`Self::left`]) settles again after all: this member's statements and somebody else's differ in the actions, and go on doing so. For what they did before this member came in nobody
+    /// numbers what is for it, so nothing else tells whether something is missing here (@chunks-reviewer). Once a frame has settled at which this member counts, nothing is.
+    fn was_left(&mut self, stating: &dyn Stating, settled: Frame, (present, hz): (Frame, u32)) -> Option<Frame> {
+        let (from, since) = self.left?;
+        if from >= settled || stating.counts_at(settled).contains(&stating.me()) {
+            self.left = None;
+            return None;
+        }
+        // What was stated within the last second may only be on its way.
+        let before = Frame(present.0.saturating_sub(ms_to_frames(1_000, hz)));
+        let differ = stating.unlike(before).iter().any(|u| u.acts);
+        let since = differ.then(|| since.unwrap_or(present));
+        self.left = Some((from, since));
+        since.is_some_and(|s| present.0 >= s.0 + ms_to_frames(UNLIKE_MS, hz)).then_some(from)
     }
 
     /// What was stated from `from` on doesn't hold as it was.
@@ -337,8 +381,10 @@ impl Says {
     /// ([`DriveReport::ends_too_low`]) No end lies below a frame that anybody who counts has settled.
     fn ends_too_low(&mut self, ends: &Ends, me: &MemberKey, settled: Option<Frame>) -> Vec<(MemberKey, Frame, Frame)> {
         let now: BTreeMap<(MemberKey, Frame), Frame> = ends.iter().map(|(who, g)| ((who, g.begun), g.last)).collect();
-        let before = self.ends_known.replace(now);
-        let (Some(before), Some(now), Some(settled)) = (before, &self.ends_known, settled) else { return Vec::new() };
+        // The world lets go of an old end as somebody else goes, and names it once more if that is stepped again from a moment before: it is no other for that (case 45, 899).
+        let before = self.ends_known.clone();
+        self.ends_known.get_or_insert_default().extend(now.iter().map(|(k, last)| (*k, *last)));
+        let (Some(before), Some(settled)) = (before, settled) else { return Vec::new() };
         let is =
             |(k, last): &(&(MemberKey, Frame), &Frame)| k.0 != *me && **last < settled && before.get(k) != Some(last);
         now.iter().filter(is).map(|((who, _), last)| (*who, *last, settled)).collect()
@@ -872,10 +918,10 @@ impl Driver {
             if let Some(stating) = agree.stating() {
                 let a = &report.advance;
                 self.says.passed_anew(stating, anew);
-                let from = a.changed_from.into_iter().chain(a.corrected_from).min();
                 // An end that becomes known has it go back to there in this very tick, and after that it doesn't show any more what had settled (@chunks-reviewer).
                 report.ends_too_low = self.says.ends_too_low(&replica.ends(), &stating.me(), stating.settled());
-                report.settles_anew = self.says.reopen(stating, from);
+                let from = [a.changed_from, a.corrected_from];
+                report.settles_anew = self.says.reopen(stating, from, (present, hz));
                 stating.go_on_without(true);
                 silent = stating.silent(&PartRanges(replica));
             }
@@ -976,6 +1022,9 @@ mod tests {
         let low = |who, last| (who, Frame(last), Frame(300));
         assert_eq!(says.ends_too_low(&all, &me, settled), [low(one, 70), low(two, 280)]);
         assert_eq!(says.ends_too_low(&all, &me, settled), []);
+        // Let go of, and named once more.
+        assert_eq!(says.ends_too_low(&ends(&[(two, 400, 280)]), &me, settled), []);
+        assert_eq!(says.ends_too_low(&all, &me, settled), [], "it is the same as before");
     }
 
     /// (Case 27) Somebody starts from a frame before they were let in, and two such frames are kept. The ones after that are stated all the same. Red if those two are taken first

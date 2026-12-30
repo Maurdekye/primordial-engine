@@ -251,6 +251,8 @@ struct Table {
     parts: bool,
     quiet: Vec<MemberKey>,
     told_unlike: Vec<ToldUnlike>,
+    /// This member counts from there on.
+    since: u64,
     /// It has something to settle.
     fits: Option<Frame>,
     /// Before it every action is here that was sent.
@@ -272,8 +274,9 @@ impl Stating for Table {
         let settled = self.settles && self.settled.is_some_and(|s| frame <= s);
         frame.0.is_multiple_of(18) && (!settled || self.looks)
     }
-    fn counts_at(&self, _: Frame) -> Vec<MemberKey> {
-        vec![MemberKey([1; 32]), MemberKey([2; 32])]
+    fn counts_at(&self, f: Frame) -> Vec<MemberKey> {
+        let me = (f.0 >= self.since).then_some(MemberKey([1; 32]));
+        me.into_iter().chain([MemberKey([2; 32])]).collect()
     }
     fn heard_at(&self, _: Frame) -> Heard {
         Heard::default()
@@ -417,6 +420,8 @@ struct Rep {
     gaps: Ends,
     /// An action that came late: the next step goes back to there.
     changed: Option<Frame>,
+    /// From where on what was stepped again beside the game goes in with the next step.
+    corrected: Option<Frame>,
     /// Since when everybody is a member in it.
     since: Frame,
 }
@@ -475,7 +480,8 @@ impl Replica for Rep {
         note(&self.log, format!("replica.advance {}", present.0));
         let stepped = present.0.saturating_sub(self.present);
         self.present = self.present.max(present.0);
-        Advance { stepped, caught_up: true, changed_from: self.changed.take(), ..Advance::default() }
+        let (changed_from, corrected_from) = (self.changed.take(), self.corrected.take());
+        Advance { stepped, caught_up: true, changed_from, corrected_from, ..Advance::default() }
     }
     fn outcome(&self, _: &EntryRef) -> Option<(Frame, Outcome)> {
         None
@@ -542,6 +548,7 @@ fn node() -> Node {
             ends: false,
             gaps: Ends::default(),
             changed: None,
+            corrected: None,
             since: Frame(0),
         },
         driver: Driver::new(),
@@ -1181,6 +1188,60 @@ fn what_is_opened_again_is_taken_back_at_once() {
     let again = ["withdraw 11", "reopen 11", "withdraw 11", "state (18, 18, 1, 1)", "state (36, 36, 2, 1)"];
     assert_eq!(said(&mut n), again);
     assert_eq!(said(&mut n), ["state (54, 54, 3, 1)"]);
+}
+
+/// (`l46-1175d`, @engine-architect) Three frames have settled, and a round that was stepped again from before them goes in. Whoever counts at all of them has them settle again, and whoever counts only from the second on has
+/// that one and the third; the others settled the first without them. Whoever counts at none leaves all three as they are. An action that comes late has all of them settle again as ever. Red with a round going back as far as
+/// it was stepped.
+#[test]
+fn a_round_goes_no_further_back_than_this_member_counts() {
+    for (since, late, back) in
+        [(0, false, Some(11)), (36, false, Some(36)), (60, false, None), (60, true, Some(11)), (18, false, Some(11))]
+    {
+        let mut n = node();
+        let (log, settled) = (n.log.clone(), Some(Frame(54)));
+        n.agree.table = Some(Table { log, upto: 1_000, settles: true, settled, since, ..Table::default() });
+        n.replica.parts = [(18, 1), (36, 2), (54, 3)].into();
+        *(if late { &mut n.replica.changed } else { &mut n.replica.corrected }) = Some(Frame(10));
+        let r = n.tick(100);
+        let reopened: Vec<String> = n.log().into_iter().filter(|l| l.starts_with("reopen")).collect();
+        assert_eq!(reopened, back.map(|f| format!("reopen {f}")).into_iter().collect::<Vec<_>>(), "since {since}");
+        assert_eq!(r.settles_anew.is_some(), back.is_some(), "since {since}");
+    }
+}
+
+/// (@chunks-reviewer) What settled before this member counted stayed so as a round went in. Then their statements and somebody else's differ in the actions for three seconds: something of what stayed aside was for them after
+/// all, and all since the round's first frame settles again, once. Not if they differ in something else, for a shorter time, or once a frame has settled at which this member counts. Red with nothing looked at after the round.
+#[test]
+fn what_stayed_settled_settles_again_if_the_actions_differ() {
+    let unlike = |acts| vec![Unlike { with: member(2), fitted: None, now: Frame(72), acts }];
+    // From which tick on they differ in what, until when; and in which one it is set back.
+    for (from, until, acts, counts_in, back) in [
+        (140, 1_000, true, None, vec![320]),
+        (140, 1_000, false, None, vec![]),
+        (140, 310, true, None, vec![]),
+        (140, 1_000, true, Some(200), vec![]),
+    ] {
+        let mut n = node();
+        let (log, settled) = (n.log.clone(), Some(Frame(54)));
+        n.agree.table = Some(Table { log, upto: 1_000, settles: true, settled, since: 60, ..Table::default() });
+        n.replica.parts = [(18, 1), (36, 2), (54, 3)].into();
+        n.replica.corrected = Some(Frame(10));
+        let mut seen = Vec::new();
+        for f in 100..600 {
+            let t = n.agree.table.as_mut().expect("there");
+            t.unlike = if (from..until).contains(&f) { unlike(acts) } else { Vec::new() };
+            if counts_in == Some(f) {
+                t.settled = Some(Frame(72));
+            }
+            n.tick(f);
+            seen.extend(n.log().iter().any(|l| l == "reopen 11").then_some(f));
+        }
+        assert_eq!(
+            seen, back,
+            "from {from} until {until}, in the actions: {acts}, one of theirs settles: {counts_in:?}"
+        );
+    }
 }
 
 /// (Regions, step 5) Whom the replica names for one of its player's own actions is told to agreement in the same tick, once.

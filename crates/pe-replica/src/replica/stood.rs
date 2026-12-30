@@ -115,6 +115,40 @@ pub(super) fn those_about(now: &World, me: Option<MemberKey>) -> BTreeSet<Object
     about
 }
 
+/// What of `a`, an older copy, was deleted since its frame, or changed by an edit from then on, by `now`, the state of `at`; and the marks of all that was deleted since then in its cells. An
+/// edit is only kept until everybody has said what they did up to then, but a mark for half an hour ([`World::deleted_since`]). Nothing for one from the domain's file, which is as of no frame.
+///
+/// - **Of what an edit had to do with, only what is another now, with all that is one thing with it.** An edit names what it hung something on, too: with all below that taken for changed, one new box in the domain's own
+///   group took every other one out of the copy (@chunks-reviewer).
+/// - **What hangs below it as well if it is in another place,** though its own row is as it was, as where an answer goes in ([`ReplicaImpl::answer_goes_in`]).
+/// - **Never what isn't here and wasn't deleted:** an edit is kept also if it was refused since it named something that isn't here. As the copy has it is better than not at all.
+fn done_since(a: &Arrival, (now, at): (&World, Frame)) -> (BTreeSet<ObjectId>, BTreeSet<ObjectId>) {
+    if a.at == Frame(0) {
+        return Default::default();
+    }
+    let edits = now.edits_from(a.at).take_while(|e| e.at < at);
+    let edited: BTreeSet<ObjectId> = edits.flat_map(|e| e.wrote()).copied().collect();
+    let changed: Vec<ObjectId> = edited.into_iter().filter(|x| !now.same_but_digest(&a.world, *x)).collect();
+    let both = [&a.world, now];
+    let tops = both.map(|w| -> BTreeSet<ObjectId> {
+        changed.iter().filter(|x| w.store().exists(**x)).map(|x| w.unit_of(*x)).collect()
+    });
+    let is_one =
+        |x: &ObjectId| both.iter().zip(&tops).any(|(w, tops)| w.store().exists(*x) && tops.contains(&w.unit_of(*x)));
+    // Without any edit there is nothing to go through.
+    let its = a.ids.iter().copied().filter(|_| !changed.is_empty());
+    let mut done: BTreeSet<ObjectId> = its.filter(is_one).collect();
+    let is_at = |w: &World, x: ObjectId| w.store().world_transform(x);
+    let moved: Vec<ObjectId> = changed.into_iter().filter(|x| is_at(&a.world, *x) != is_at(now, *x)).collect();
+    both.iter().for_each(|w| done.extend(w.with_all_below(moved.iter().copied())));
+    let went = |x: &ObjectId| now.deleted_since(*x, a.at);
+    done.extend(a.ids.iter().copied().filter(|x| a.world.store().exists(*x) && went(x)));
+    done.retain(|x| a.ids.contains(x) && (now.store().exists(*x) || went(x)));
+    let of: Vec<(CellKey, bool)> = a.cells.iter().map(|(c, known)| (*c, known.within)).collect();
+    let marks = now.gone_in(&of).into_iter().filter(|x| !now.is_mark(*x) && now.deleted_since(*x, a.at)).collect();
+    (done, marks)
+}
+
 /// The fixed things in the larger cells of one state, and in those beside, each cell's looked up once however many places wake there. A hall or a
 /// city can be one thing with thousands of parts, and all of its cells wake at once when somebody comes.
 #[derive(Clone, Debug, Default)]
@@ -210,8 +244,20 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
     /// would be caught up ([`CAUGHT_UP`]), and gets its minute here once somebody comes ([`super::wakes`]). It is no real state
     /// ([`CellState::Started`]) but in the `real` ones, in which nobody was since. What of it lies elsewhere by now stays there, with its whole group. `None` if this replica can't give the
     /// state of `at`, or something of a group went meanwhile or lies elsewhere while the rest is still here: then it waits until somebody comes.
+    ///
+    /// **What was done there since `a`'s frame counts** (@engine-architect, @chunks-reviewer): what somebody deleted since then isn't in it, only its mark, and what an edit that is still kept had to do with stays as it is here,
+    /// with all that hangs on it. Nobody else could ever say that it is missing, since whoever walks through is present in no small place. Not for a copy from the domain's file, which is as of no frame ([`done_since`]).
     pub(super) fn standing(&self, a: &Arrival, at: Frame, real: &dyn Fn(&CellKey) -> bool) -> Option<Arrival> {
         let (now, image) = self.state_of(at)?;
+        let (done, marks) = done_since(a, (now, at));
+        let without;
+        let a = match done.is_empty() {
+            true => a,
+            false => {
+                without = self.without_these(a, &done).ok()?;
+                &without
+            }
+        };
         let goes_on = Frame(at.0 - missed([a], now, at, CAUGHT_UP));
         let mut here = Here::only_from(MAX_LEVEL + 1);
         for &(c, known) in &a.cells {
@@ -250,7 +296,9 @@ impl<W: WorldModel<Saved = World> + Clone> ReplicaImpl<W> {
         {
             return None;
         }
-        let (world, ids) = woken.stands_on(at);
+        let (mut world, mut ids) = woken.stands_on(at);
+        world.put_in(now, &marks).ok()?;
+        ids.extend(marks);
         let state = |c: &CellKey| match real(c) {
             true => CellState::Whole { since: at },
             false => CellState::Started { since: at },

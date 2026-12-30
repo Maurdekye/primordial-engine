@@ -1,0 +1,32 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "c4ebde28340ac648b7ee479224fa5d1e734a0322",
+   "crates": [
+    "pe-app"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "windows-x64",
+   "tree": "c4ebde28340ac648b7ee479224fa5d1e734a0322",
+   "crates": [
+    "pe-app"
+   ],
+   "features": [
+    "steam-audio-trial",
+    "aac"
+   ],
+   "patch": "t1.patch"
+  }
+ ]
+}
