@@ -724,8 +724,14 @@ pub struct KeptAside {
 /// Whether a thing is part of a player's own body, and only what they do decides where it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnBody {
-    /// It is nobody's body, or its player isn't alone where they are: it goes by the rules for all things.
+    /// It is nobody's body: it goes by the rules for all things.
     No,
+    /// It is this player's, but they weren't alone where they were, or were nowhere, or their part had ended. As long as they have a say it goes by the rules for all things.
+    ///
+    /// **If they have none at that frame, it is drawn at once,** as is what is theirs alone ([`Self::Of`]): nobody can say any more where they were, and the rule for how long something has been a guess needs the statements of three rounds.
+    /// On a busy machine one of those was always missing, so nobody could tell, and whoever had left couldn't come back for it (`whoever_joins_while_a_return_waits_learns_where_somebody_walked_meanwhile`).
+    /// Whether they have a say follows from whose statements are looked at, not from what is known of their end: whoever doesn't know of that yet waits for their statement instead of going by another rule (@chunks-reviewer).
+    Among(MemberKey),
     /// It is this player's body, hand, or what hangs on one of them, and nobody else is present where they signed to be. Where it goes follows from their own actions, and they are the only one who surely
     /// has all of those. That is the only reason why their version counts before the others', and only where nobody has it for certain. It gives nobody a say over anything that two have to do with: with
     /// somebody else there it is no longer so (@engine-architect, @chunks-reviewer).

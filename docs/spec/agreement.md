@@ -96,6 +96,10 @@ Jolteon), as modelled. Stay on the published rules: any departure from Jolteon g
     (replica.md): this member says so, and gets its places anew.
     If this member's world was put together with somebody's since then, what is older than its start never goes in, also when what had settled goes back to a stated frame
     before that start (`Gaps`, `is_another_world_from`): the world isn't stepped there, so each of those would count as lost right after the return (case 4).
+    **What was stepped again beside the game sets nothing back from before this member counts** (`Says::reopen`, `l46-1175d`). What settled there settled among the others. In 13 games every round of somebody who
+    had just come in set that back, 213 times, and 27 times what had stayed aside went in with that and the same frames were stepped once more. An action that comes late sets it back as ever. For what the others did before
+    a newcomer was in, nobody numbers what is for them: so if their statements and somebody else's differ in the actions for 3 s, it settles again from there after all (`Says::was_left`, @chunks-reviewer).
+    [I: tests written, not run yet]
   - *Whoever leaves and is back at once hears of their last visits from the others* (`Node::begins_before_own_end`; cases 26 and 45). Their start may be from before they left, or, while nothing settles, even from before
     they came. What they did then, and that they left, is on the chains of those earlier games alone. So a game whose start lies before an earlier membership of its own player's asks for these chains, also for more than one.
     Without that the player stayed on their earlier visit for good: no body, no presence signed, and counted by nobody but themselves [M: 890].

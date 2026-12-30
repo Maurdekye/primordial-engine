@@ -311,6 +311,11 @@ impl Places {
         places
     }
 
+    /// Whether it stands for some state already.
+    pub(crate) fn is_followed(&self) -> bool {
+        self.kept.is_some()
+    }
+
     /// Brings it to `w`'s state, which may be any state of any world.
     pub fn follow(&mut self, w: &World) {
         let s = &w.store;
@@ -582,6 +587,7 @@ mod tests {
     use crate::components::Access;
     use crate::components::Separate;
     use crate::components::body_kind;
+    use pe_core::Frame;
     use pe_core::coords::Offset;
 
     use crate::{BlobRef, BlobStore, GENESIS};
@@ -1233,5 +1239,81 @@ mod tests {
         }
         assert_eq!(costs[0], ((2, true), (2, true), (1, true)));
         assert_eq!(costs[0], costs[1], "the same beside 1,000 others");
+    }
+
+    /// The game and a job that steps older frames again on a thread beside it ask in turn, hundreds of frames apart: each gets what its own state worked out
+    /// anew gives, whoever asked before, and pays for what moved since it asked itself. Red with one table for both: each brought it back over everything
+    /// that lies elsewhere in the two.
+    #[test]
+    fn the_game_and_a_job_beside_it_dont_pay_for_each_other() {
+        const APART: u128 = 300;
+        const STEPS: u64 = 400;
+        // One step: a thing that was elsewhere goes on, and one that is new to it.
+        let step = |w: &mut World, n: u64, x: f64| {
+            let from = looked();
+            for id in [1, 2 + u128::from(n) % APART] {
+                w.insert(oid(id), at(x + n as f64, 0.0, 0.0)).expect("moved");
+            }
+            w.store.set_frame(Frame(w.store.frame().0 + 1));
+            let right = all(&w.places()) == all(&Places::new(w));
+            (looked() - from, right)
+        };
+        // What working it out anew takes, which `step` does each time to compare.
+        let mut game = world();
+        for id in 1..=APART + 1 {
+            made(&mut game, id, None, Some(at(id as f64, 0.0, 0.0)));
+        }
+        let from = looked();
+        Places::new(&game);
+        let anew = looked() - from;
+        game.places();
+        let mut job = game.clone();
+        // The game went on meanwhile, and everything lies elsewhere.
+        for id in 1..=APART + 1 {
+            game.insert(oid(id), at(id as f64, 0.0, 500.0)).expect("moved");
+        }
+        game.store.set_frame(Frame(600));
+        game.places();
+
+        let (to_job, asked) = std::sync::mpsc::channel::<u64>();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            for n in asked {
+                let cost = step(&mut job, n, -1000.0);
+                // As the job does between its frames: back to a state it kept, which is a copy like any other.
+                job = job.clone();
+                answer.send(cost).expect("the game listens");
+            }
+        });
+        for n in 0..STEPS {
+            to_job.send(n).expect("the job goes on");
+            let (job, right) = answers.recv().expect("the job goes on");
+            assert!(right, "the job's at step {n}");
+            let (own, right) = step(&mut game, n, 1000.0);
+            assert!(right, "the game's at step {n}");
+            assert!(own - anew <= 4, "the game worked out {} at step {n}", own - anew);
+            // Its first time it comes from where the game is.
+            assert!(n == 0 || job - anew <= 4, "the job worked out {} at step {n}", job - anew);
+        }
+        drop(to_job);
+        other.join().expect("the job ends");
+    }
+
+    /// A thread's table goes with it: each return is a thread of its own, and a long session would collect them. Red with only those gone that weren't asked for long.
+    #[test]
+    fn the_tables_of_threads_that_ended_go() {
+        let mut w = world();
+        for id in 1..=20 {
+            made(&mut w, id, None, Some(at(id as f64, 0.0, 0.0)));
+        }
+        for n in 0..50u32 {
+            w.insert(oid(1), at(f64::from(n) * 10.0, 0.0, 0.0)).expect("moved");
+            w.store.set_frame(Frame(u64::from(n)));
+            let mine = w.clone();
+            let right = std::thread::spawn(move || all(&mine.places()) == all(&Places::new(&mine)));
+            assert!(right.join().expect("it asked"), "thread {n}");
+        }
+        w.places();
+        assert_eq!(w.tables(), 1, "this thread's");
     }
 }

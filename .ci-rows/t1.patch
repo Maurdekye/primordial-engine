@@ -1,0 +1,1202 @@
+diff --git a/crates/pe-agree/src/codec.rs b/crates/pe-agree/src/codec.rs
+index 4ee6faaf0c05a123aa7afe208a2cce62f0afa74d..db403f30b4ca04ae37a1dcdde679f9ac18a19da1 100644
+--- a/crates/pe-agree/src/codec.rs
++++ b/crates/pe-agree/src/codec.rs
+@@ -102,6 +102,8 @@ pub struct Counts {
+     pub back: Frame,
+     /// As [`Heads::next`], of the same moment.
+     pub next: Frame,
++    /// Below which frame the author states nothing ([`crate::statements::Statements::states_from`]): the one after `next` for as long as they load the domain, and from then on it stays.
++    pub states: Frame,
+     /// To whom, the frame at which they came in, and how many. At most [`MAX_COUNTED`].
+     pub sent: Vec<(MemberKey, Frame, u64)>,
+     pub sig: Signature,
+@@ -112,7 +114,7 @@ pub const MAX_COUNTED: usize = 64;
+ 
+ /// What a [`Counts`]' author signs: a domain tag, the line, then the counts without their signature.
+ pub fn counts_signing_bytes(line: LineId, c: &Counts) -> Vec<u8> {
+-    let mut w = W(b"pe.agree.counts.v1".to_vec());
++    let mut w = W(b"pe.agree.counts.v2".to_vec());
+     w.b32(&line.0.0);
+     w.counts(c);
+     w.0
+@@ -428,6 +430,7 @@ impl W {
+         self.b32(&c.author.0);
+         self.u64(c.back.0);
+         self.u64(c.next.0);
++        self.u64(c.states.0);
+         self.u32(c.sent.len() as u32);
+         for (to, came_in, sent) in &c.sent {
+             self.b32(&to.0);
+@@ -949,10 +952,11 @@ pub fn decode(bytes: &[u8]) -> Result<Wire, DecodeError> {
+         }
+         T_COUNTS => {
+             let (author, back, next) = (MemberKey(r.b32()?), Frame(r.u64()?), Frame(r.u64()?));
++            let states = Frame(r.u64()?);
+             let n = r.count(MAX_COUNTED)?;
+             let one = |r: &mut R| Ok((MemberKey(r.b32()?), Frame(r.u64()?), r.u64()?));
+             let sent = (0..n).map(|_| one(&mut r)).collect::<Result<_, DecodeError>>()?;
+-            Wire::Counts(Counts { author, back, next, sent, sig: r.sig()? })
++            Wire::Counts(Counts { author, back, next, states, sent, sig: r.sig()? })
+         }
+         T_FETCH_ACTS => {
+             let (nr, from, to) = (r.u32()?, Frame(r.u64()?), Frame(r.u64()?));
+@@ -1292,7 +1296,14 @@ mod tests {
+ 
+     fn counts() -> Counts {
+         let sent = vec![(MemberKey([1; 32]), Frame(0), 12), (MemberKey([2; 32]), Frame(640), 0)];
+-        Counts { author: MemberKey([3; 32]), back: Frame(7), next: Frame(900), sent, sig: Signature([8; 64]) }
++        Counts {
++            author: MemberKey([3; 32]),
++            back: Frame(7),
++            next: Frame(900),
++            states: Frame(30),
++            sent,
++            sig: Signature([8; 64]),
++        }
+     }
+ 
+     #[test]
+@@ -1300,10 +1311,11 @@ mod tests {
+         let line = LineId(Hash::of("t", b"line"));
+         let first = counts_signing_bytes(line, &counts());
+         type Change = fn(&mut Counts);
+-        let changes: [Change; 6] = [
++        let changes: [Change; 7] = [
+             |c| c.author = MemberKey([4; 32]),
+             |c| c.back = Frame(8),
+             |c| c.next = Frame(901),
++            |c| c.states = Frame(31),
+             |c| c.sent[0].2 += 1,
+             |c| c.sent[1].1 = Frame(0),
+             |c| c.sent.truncate(1),
+diff --git a/crates/pe-agree/src/node.rs b/crates/pe-agree/src/node.rs
+index e6d5edb27ff9fb03128d8140054e71a69ab6682a..1d5c57b4f0615aeacd70fdc15727b748fbd1b42e 100644
+--- a/crates/pe-agree/src/node.rs
++++ b/crates/pe-agree/src/node.rs
+@@ -7459,6 +7459,14 @@ impl Agreement for Node {
+         self.stepped = Some(self.stepped.map_or(frame, |s| s.max(frame)));
+     }
+ 
++    fn loads_at(&mut self, frame: Frame) {
++        self.is_loading_at(frame);
++    }
++
++    fn loads(&self, who: &MemberKey) -> bool {
++        self.stating.as_ref().is_some_and(|s| s.load.contains(who))
++    }
++
+     /// S3 v1.11: pe-app's inviter reads these, so the defaults (0, `None`) would leave every join unstarted.
+     fn epoch(&self) -> u64 {
+         Node::epoch(self)
+diff --git a/crates/pe-agree/src/node/numbers.rs b/crates/pe-agree/src/node/numbers.rs
+index e9b8bf7af0f3c45251d27041a599a772d356a91d..d3b7a1cb4ca8634e5b6dbdc9c97d5f6d2896fd44 100644
+--- a/crates/pe-agree/src/node/numbers.rs
++++ b/crates/pe-agree/src/node/numbers.rs
+@@ -363,7 +363,14 @@ impl Node {
+         }
+         let unsaid = self.numbers.unsaid.as_ref().and_then(|u| u.first().copied());
+         let next = unsaid.map_or(next, |f| f.min(next));
+-        let mut c = Counts { author: self.me, back: author, next, sent, sig: pe_seams::Signature([0; 64]) };
++        let mut c = Counts {
++            author: self.me,
++            back: author,
++            next,
++            states: self.states_from(),
++            sent,
++            sig: pe_seams::Signature([0; 64]),
++        };
+         c.sig = self.signer.sign(&codec::counts_signing_bytes(self.cfg.line, &c));
+         c
+     }
+@@ -395,6 +402,14 @@ impl Node {
+         if !is_member {
+             return Ok(());
+         }
++        if let Some(s) = &mut self.stating {
++            s.statements.states_from(c.author, c.states);
++            if c.states > Frame(0) && c.states >= c.next {
++                s.load.insert(c.author);
++            } else {
++                s.load.remove(&c.author);
++            }
++        }
+         // An author who has yet to hear of this game counts for the one before.
+         let mine = self.own_back();
+         let Some((_, to, sent)) = c.sent.iter().find(|(m, to, _)| *m == self.me && *to >= mine) else { return Ok(()) };
+diff --git a/crates/pe-agree/src/node/stating.rs b/crates/pe-agree/src/node/stating.rs
+index 7e65716387dd2ce8ac08d1e0f2272a0dedbcc7a0..5eaf7fab8221b7a93274d196a616a8dd27ce4ce6 100644
+--- a/crates/pe-agree/src/node/stating.rs
++++ b/crates/pe-agree/src/node/stating.rs
+@@ -43,6 +43,8 @@ pub(super) struct Stating {
+     without_silent: bool,
+     /// Who was, when the frames were last looked at, each with the last frame at which their statement fitted by then.
+     silent: BTreeMap<MemberKey, Frame>,
++    /// Who still loads the domain, by their last [`crate::codec::Counts`]: they promise to state nothing below the very frame below which they do nothing.
++    pub(super) load: BTreeSet<MemberKey>,
+     /// Whose end, the frame at which it began, and who was sent what they lack of it, up to which number and when.
+     sent: BTreeMap<(MemberKey, Frame, MemberKey), (u64, i64)>,
+ }
+@@ -93,6 +95,7 @@ impl Stating {
+             pass_on: BTreeSet::new(),
+             without_silent: false,
+             silent: BTreeMap::new(),
++            load: BTreeSet::new(),
+             sent: BTreeMap::new(),
+         })
+     }
+@@ -184,7 +187,24 @@ impl Node {
+         if pe_seams::Agreement::let_in_anew(self).is_some_and(|at| frame < at) {
+             return false;
+         }
+-        self.stating.as_ref().is_some_and(|s| s.statements.states(frame, self.sig_present()))
++        frame >= self.states_from()
++            && self.stating.as_ref().is_some_and(|s| s.statements.states(frame, self.sig_present()))
++    }
++
++    /// Below which frame this member states nothing: until they were in they had no world, or were still working out what had been done since it was given ([`pe_seams::Agreement::loads_at`]).
++    pub(super) fn states_from(&self) -> Frame {
++        self.stating.as_ref().map_or(Frame(0), |s| s.statements.own_from())
++    }
++
++    /// ([`pe_seams::Agreement::loads_at`])
++    pub(super) fn is_loading_at(&mut self, frame: Frame) {
++        if self.by_parts()
++            && let Some(s) = &mut self.stating
++        {
++            // Not `frame` itself either: it may be stepped in this very tick, and stated it would be below what is named in the next one, so that they counted there for some and not for others (@chunks-reviewer).
++            s.statements.states_from(self.me, frame.next());
++            self.announced_next.set(self.announced_next.get().max(frame));
++        }
+     }
+ 
+     /// What the others state at `frame` that goes into this member's own statement there.
+@@ -204,7 +224,11 @@ impl Node {
+     /// Of whom something is still held back it says so ([`With::not_in_yet`]), whatever the replica has counted.
+     pub fn state(&mut self, mut stated: Stated, heard: Heard) -> bool {
+         let present = self.sig_present();
+-        if self.awaiting || !self.cfg.members.contains(&self.me) || stated.frame > self.own_next() {
++        if self.awaiting
++            || !self.cfg.members.contains(&self.me)
++            || stated.frame > self.own_next()
++            || stated.frame < self.states_from()
++        {
+             return false;
+         }
+         for w in stated.with.iter_mut().filter(|w| self.holding.is_not_in_yet(&w.member, stated.frame)) {
+diff --git a/crates/pe-agree/src/node_tests/stating.rs b/crates/pe-agree/src/node_tests/stating.rs
+index 2edf9ccb522ec0fdd8be1c4f0c881718176acc5f..f882a31b9b861568313af5172cab912a8e8dc509 100644
+--- a/crates/pe-agree/src/node_tests/stating.rs
++++ b/crates/pe-agree/src/node_tests/stating.rs
+@@ -118,6 +118,64 @@ fn whoever_is_too_far_behind_to_state_a_frame_anew_holds_nobody_up() {
+     assert_eq!(settled(&mut s), [Some(4); 3]);
+ }
+ 
++/// The third still loads the domain and says so each time. The other two settle on meanwhile. Once it is in, the frame below which it states nothing stays, though it stamps ever later ones, and from there on it is waited
++/// for. It states nothing of before, also if asked to. Red with only its actions promised: then its statements are waited for. Red with only these left out: then its actions are.
++#[test]
++fn nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on() {
++    let mut s = Sim::with(3, 37, |c| (c.state_every, c.parts_only) = (G, true));
++    // Nothing of it is stepped as long as there is no world, so it says of itself only that it stands at the beginning.
++    (s.every_ms[2], s.behind[2]) = (0, 1 << 40);
++    s.run(300);
++    let mut newest = vec![None; 3];
++    let settle = |s: &mut Sim, newest: &mut Vec<Option<u64>>| {
++        settled(s).into_iter().zip(newest.iter_mut()).for_each(|(now, was)| *was = now.or(*was));
++    };
++    let (mut loads, mut stated) = (Frame(0), 0);
++    for ms in (350..=3_000).step_by(50) {
++        loads = s.clock.frame_at(HostTime(s.now)).expect("it runs");
++        Agreement::loads_at(&mut s.nodes[2], loads);
++        while (stated + 1) * G < loads.0 {
++            stated += 1;
++            all_state(&mut s, &[0, 1], stated * G);
++        }
++        s.run(ms);
++        settle(&mut s, &mut newest);
++    }
++    let first = loads.next().0.div_ceil(G);
++    assert!(stated >= 8 && newest[..2].iter().all(|n| n.is_some_and(|n| n + 2 >= first)), "{newest:?} of {first}");
++    assert_eq!(newest[2], None, "it has no world yet");
++    let load = |s: &Sim| [0, 1, 2].map(|i| Agreement::loads(&s.nodes[0], &s.keys.key(i)));
++    assert_eq!(load(&s), [false, false, true]);
++    let early = fine(&s, 2, (first - 1) * G);
++    assert!(!s.nodes[2].states_at(early.frame) && !s.nodes[2].state(early, Heard::default()));
++    // Nor the very frame that it names: a tick later it would name one after it (@chunks-reviewer).
++    assert!(loads.0.is_multiple_of(G), "it tests nothing: {loads:?}");
++    let now = fine(&s, 2, loads.0);
++    assert!(!s.nodes[2].states_at(loads) && !s.nodes[2].state(now, Heard::default()));
++
++    // In now, and it plays.
++    (s.every_ms[2], s.behind[2]) = (50, 0);
++    s.run(4_000);
++    assert_eq!(load(&s), [false; 3], "it is in");
++    let now = s.clock.frame_at(HostTime(s.now)).expect("it runs").0 / G;
++    (stated + 1..now).for_each(|n| all_state(&mut s, &[0, 1], n * G));
++    s.run(4_200);
++    settle(&mut s, &mut newest);
++    assert!(now > first + 1 && newest[..2].iter().all(|n| *n == Some(first - 1)), "it is waited for: {newest:?}");
++    (first..now).for_each(|n| all_state(&mut s, &[2], n * G));
++    s.run(4_600);
++    settle(&mut s, &mut newest);
++    assert_eq!(newest, [Some(now - 1); 3]);
++    let far = s.nodes[2].own_next();
++    let counts = s.nodes[2].own_counts(far);
++    assert!(
++        counts.states == loads.next() && counts.next > loads,
++        "{:?} and {:?} of {loads:?}",
++        counts.states,
++        counts.next
++    );
++}
++
+ /// Nobody states a frame it could still stamp something below, and nothing at all where it is off.
+ #[test]
+ fn a_frame_is_stated_only_once_it_is_past() {
+diff --git a/crates/pe-agree/src/statements.rs b/crates/pe-agree/src/statements.rs
+index f3c5d74e21233344feacbc389b3e1e8e39490b7a..05fba57b05831ca2b3dac968a1b3de3b5d11191e 100644
+--- a/crates/pe-agree/src/statements.rs
++++ b/crates/pe-agree/src/statements.rs
+@@ -322,6 +322,8 @@ pub struct Statements {
+     ends: Ends,
+     /// (Step 4) Who counts again once a statement of theirs fits. The others settle without them, so theirs come too late for that.
+     looked_for: BTreeSet<MemberKey>,
++    /// Below which frame each of them states nothing, by their own word ([`Self::states_from`]).
++    from: BTreeMap<MemberKey, Frame>,
+     boot: u32,
+     signed: u32,
+ }
+@@ -355,6 +357,7 @@ impl Statements {
+             passed_over: Vec::new(),
+             ends: Ends::default(),
+             looked_for: BTreeSet::new(),
++            from: BTreeMap::new(),
+             boot: 0,
+             signed: 0,
+         }
+@@ -514,6 +517,32 @@ impl Statements {
+         self.looked_for = who;
+     }
+ 
++    /// `who` states nothing below `from`: they were still loading the domain then. So nobody waits for their statement of any frame before that, or compares it, and they have no part in whose version of a
++    /// guess counts there. That goes by the frame, not by whose statements are here: else somebody who hasn't got their first one yet would decide without them what they decide with themselves, and each
++    /// would end the guess with their own version (@chunks-reviewer). Whoever doesn't know it yet waits for them. It never goes back.
++    pub fn states_from(&mut self, who: MemberKey, from: Frame) {
++        let was = self.from.entry(who).or_default();
++        if *was < from {
++            self.changed.extend(self.held.range(*was..from).map(|(f, _)| *f));
++            *was = from;
++        }
++    }
++
++    /// The same of this member.
++    pub fn own_from(&self) -> Frame {
++        self.from.get(&self.me).copied().unwrap_or_default()
++    }
++
++    /// Whether nobody waits for what `m` states of `f`. This member's own is always needed.
++    fn leaves_out(&self, m: &MemberKey, f: Frame, silent: &BTreeSet<MemberKey>) -> bool {
++        silent.contains(m) || *m != self.me && self.has_loaded(m, f)
++    }
++
++    /// Whether `m` states nothing at `f`, by their own word: they still loaded the domain then.
++    fn has_loaded(&self, m: &MemberKey, f: Frame) -> bool {
++        self.from.get(m).is_some_and(|from| f < *from)
++    }
++
+     /// Whether a statement of `signer`'s for `frame`, which is settled, is taken all the same.
+     pub fn looks_at(&self, signer: &MemberKey, frame: Frame) -> bool {
+         self.looked_for.contains(signer) && self.on_grid(frame) && self.still_looked_at(frame)
+@@ -1014,7 +1043,7 @@ impl Statements {
+             after.take(FITS_AGAIN).take_while(fits).count() == FITS_AGAIN
+         });
+         for (e, of) in self.held.range(..f).rev().take_while(|(e, _)| settled.is_none_or(|s| **e > s)) {
+-            let then: Vec<MemberKey> = counts(*e).into_iter().filter(|m| !silent.contains(m)).collect();
++            let then: Vec<MemberKey> = counts(*e).into_iter().filter(|m| !self.leaves_out(m, *e, silent)).collect();
+             let between =
+                 |m: &MemberKey| self.ends.of(m).iter().any(|g| g.last >= *e && g.again.is_some_and(|a| a <= f));
+             gone.extend(then.iter().filter(|m| !now.contains(*m) || between(m)).copied());
+@@ -1093,7 +1122,7 @@ impl Statements {
+         }
+         let of = self.held.get(&frame);
+         let mut all: Vec<(MemberKey, &Stated)> = Vec::with_capacity(counts.len());
+-        for m in counts.iter().filter(|m| !silent.contains(m)) {
++        for m in counts.iter().filter(|m| !self.leaves_out(m, frame, silent)) {
+             match of.and_then(|of| of.get(m)) {
+                 Some(h) => all.push((*m, &*h.stated)),
+                 None => out.push(Wait::Unstated(*m)),
+@@ -1125,7 +1154,7 @@ impl Statements {
+         let mut out = Vec::new();
+         for (f, of) in self.held.range(..=complete) {
+             let Some(mine) = of.get(&self.me).map(|h| &*h.stated).filter(|s| !s.open.is_empty()) else { continue };
+-            let others = counts(*f).into_iter().filter(|m| *m != self.me && !silent.contains(m));
++            let others = counts(*f).into_iter().filter(|m| *m != self.me && !self.leaves_out(m, *f, silent));
+             let Some(others) = others.map(|m| Some((m, &*of.get(&m)?.stated))).collect::<Option<Vec<_>>>() else {
+                 continue;
+             };
+@@ -1204,7 +1233,7 @@ impl Statements {
+             return None;
+         }
+         let is_common = |(f, of): &(&Frame, &BTreeMap<MemberKey, Held>)| {
+-            counts(**f).iter().all(|m| silent.contains(m) || of.contains_key(m))
++            counts(**f).iter().all(|m| self.leaves_out(m, **f, silent) || of.contains_key(m))
+         };
+         let common = self.held.iter().rev().find(is_common).map(|(f, _)| *f);
+         let mut out = Undecided { round: round.from, common, ..Undecided::default() };
+@@ -1313,7 +1342,7 @@ impl Statements {
+         silent: &BTreeSet<MemberKey>,
+     ) -> bool {
+         let Some(first) = round.from.0.checked_sub(BY_VERSION * round.len) else { return true };
+-        let there = counts(round.from).into_iter().filter(|m| !silent.contains(m));
++        let there = counts(round.from).into_iter().filter(|m| !self.leaves_out(m, round.from, silent));
+         let of = self.held.get(&round.from);
+         there.filter_map(|m| of?.get(&m)).any(|h| h.stated.settled.0 >= first)
+     }
+@@ -1331,7 +1360,7 @@ impl Statements {
+         let step = usize::try_from(self.every).unwrap_or(usize::MAX);
+         let frames = (first.next_multiple_of(self.every)..from.0).step_by(step).filter(|f| *f > 0).map(Frame);
+         let of = |f: Frame| {
+-            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !silent.contains(m)).collect();
++            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
+             let of = self.held.get(&f);
+             let stated: Vec<&Stated> = there.iter().filter_map(|m| Some(&*of?.get(m)?.stated)).collect();
+             let is_all = !there.is_empty() && stated.len() == there.len();
+@@ -1386,10 +1415,11 @@ impl Statements {
+                 if f.0 == 0 {
+                     continue;
+                 }
+-                stops(f, unstated(counts(f), silent, None));
++                let there = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
++                stops(f, unstated(there, silent, None));
+                 break;
+             };
+-            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !silent.contains(m)).collect();
++            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
+             // With something of a frame still on its way another one may turn out to be the first, also if nobody guesses anything in the rest of it.
+             let Some(all) = there.iter().map(|m| Some((*m, &*of.get(m)?.stated))).collect::<Option<Vec<_>>>() else {
+                 stops(f, unstated(there, silent, Some(of)));
+@@ -1479,7 +1509,9 @@ impl Statements {
+         for (&f, of) in self.held.range((Excluded(last), Unbounded)) {
+             let there = counts(f);
+             since.extend(
+-                of.iter().filter(|(m, _)| there.contains(m) && !silent.contains(m)).map(|(m, h)| (*m, &*h.stated)),
++                of.iter()
++                    .filter(|(m, _)| there.contains(m) && !self.leaves_out(m, f, silent))
++                    .map(|(m, h)| (*m, &*h.stated)),
+             );
+         }
+         said.retain(|x, _| since.values().all(|s| s.vouched.binary_search(x).is_err()));
+@@ -1508,7 +1540,9 @@ impl Statements {
+         counts: impl Fn(Frame) -> Vec<MemberKey>,
+         ranges: &dyn Ranges,
+     ) -> Option<Frame> {
+-        self.others_fit(but, |f| Some(counts(f)).filter(|all| all.contains(&self.me)).unwrap_or_default(), ranges)
++        // Where this member states nothing nobody waits for it.
++        let waits_for_me = |f: Frame, all: &Vec<MemberKey>| f >= self.own_from() && all.contains(&self.me);
++        self.others_fit(but, |f| Some(counts(f)).filter(|all| waits_for_me(f, all)).unwrap_or_default(), ranges)
+     }
+ 
+     /// Whether everything fits again, this member's too, and only has to do so for a while yet: at the newest frame that all who count have stated, and at no more than [`FITS_AGAIN`] in a row, with one for what is still
+@@ -1528,7 +1562,8 @@ impl Statements {
+         let open = self.held.iter().rev().take_while(|(f, _)| self.settled.is_none_or(|s| **f > s));
+         let open = open.map(|(f, of)| (*f, of, counts(*f)));
+         // The newest are mostly stated by some alone.
+-        let stated = open.skip_while(|(_, of, all)| all.iter().any(|m| !silent.contains(m) && !of.contains_key(m)));
++        let stated =
++            open.skip_while(|(f, of, all)| all.iter().any(|m| !self.leaves_out(m, *f, silent) && !of.contains_key(m)));
+         let mut fit = stated
+             .take_while(|(f, _, all)| all.contains(&self.me) && self.waits(*f, *f, all, silent, ranges).is_empty())
+             .map(|(f, ..)| f);
+@@ -1623,7 +1658,9 @@ impl Statements {
+             let is_open = |m: &MemberKey, h: &Held| !self.is_final(m, *f, h);
+             let both_open = |m: &MemberKey| is_open(gone, theirs) && of.get(m).is_some_and(|h| is_open(m, h));
+             let theirs = (*gone, &*theirs.stated);
+-            let beside = others.iter().filter(|m| *m != gone && ends.counts(m, *f)).chain([&self.me]);
++            // Whoever still loaded the domain then has stated nothing there, and never will (@chunks-reviewer).
++            let there = |m: &&MemberKey| *m != gone && ends.counts(m, *f) && !self.has_loaded(m, *f);
++            let beside = others.iter().filter(there).chain([&self.me]);
+             let beside: Vec<_> = beside.map(|m| Some((*m, &*of.get(m)?.stated))).collect();
+             if beside.iter().flatten().any(|b| both_open(&b.0) && differ(*b, theirs)) {
+                 break;
+diff --git a/crates/pe-agree/src/statements_tests.rs b/crates/pe-agree/src/statements_tests.rs
+index e68d39e19125f37234078f71a0500638371c7875..a9b2f611389f14aea1764b069ab5ca75237e0995 100644
+--- a/crates/pe-agree/src/statements_tests.rs
++++ b/crates/pe-agree/src/statements_tests.rs
+@@ -2558,3 +2558,102 @@ fn whoever_fits_again_is_not_waited_for_alone() {
+     state(&mut s, 7, false);
+     assert!(others(&s) && !soon(&s));
+ }
++
++/// (@chunks-reviewer) A and B are there, and C has loaded the domain and states from the first frame of a round on. B and C guess the same thing. What C states has reached A and not B yet. Whichever round it is
++/// and whoever has a version of it, no two say that theirs counts. Red with C left out for as long as nothing of theirs is here, in place of below the frame that they name: then B decides without them.
++#[test]
++fn whoever_has_not_heard_a_newcomer_yet_ends_no_guess_that_the_newcomer_ends() {
++    let thing = ObjectId::from_u128(7);
++    let versions: [&[(MemberKey, u64)]; 3] = [&[], &[(B, 5), (C, 5)], &[(A, 5), (B, 5), (C, 5)]];
++    let two_end_it = |by_frame: bool| {
++        let (mut twice, mut ends) = (0, 0);
++        for (copies, round) in versions.iter().flat_map(|v| (1..40u64).map(move |r| (*v, r))) {
++            let (first, last) = (2 * round, 2 * round + 1);
++            let says = |m: MemberKey, n: u64| {
++                let copies = copies.iter().filter(|(who, _)| *who == m).map(|(_, f)| (thing, Frame(*f))).collect();
++                Stated { open: (m != A).then_some(thing).into_iter().collect(), copies, ..fine(m, n * G) }
++            };
++            let ours = |me: MemberKey| {
++                let mut s = Statements::new(me, G);
++                if by_frame {
++                    s.states_from(C, Frame(first * G));
++                }
++                for (n, m) in (1..=last).flat_map(|n| ALL.map(|m| (n, m))) {
++                    let is_said = (m != C || n >= first) && (m, me) != (C, B);
++                    match m == me {
++                        _ if !is_said => {}
++                        true => assert!(s.own(says(m, n), Heard::default(), Frame(n * G)).is_some()),
++                        false => assert_eq!(s.take(&said(m, n, says(m, n)), Frame(n * G)), Taken::Kept),
++                    }
++                }
++                let silent = if !by_frame && me == B { [C].into() } else { none() };
++                let (round, now) = (Round::of(Frame(first * G), 2 * G), Frame(last * G));
++                !s.is_ours_to_say(round, now, |_| ALL.to_vec(), &silent, &nobodys).is_empty()
++                    || !s.newest_copies(round, now, |_| ALL.to_vec(), &silent, &nobodys).is_empty()
++            };
++            let who: Vec<_> = ALL.into_iter().filter(|m| ours(*m)).collect();
++            (twice, ends) = (twice + u32::from(who.len() > 1), ends + u32::from(!who.is_empty()));
++        }
++        (twice, ends)
++    };
++    let (by_what_came, by_frame) = (two_end_it(false), two_end_it(true));
++    println!(
++        "two end it, of those in which somebody does: {by_what_came:?} by what has come, {by_frame:?} by the frame"
++    );
++    assert!(by_what_came.0 > 0, "it tests nothing");
++    assert_eq!(by_frame.0, 0);
++    assert!(by_frame.1 > 0, "nobody ever ends it");
++}
++
++/// Nobody waits for a newcomer's statement of a frame before the one from which on they state, and they are waited for from there on. The newcomer settles nothing without their own. What they name never goes back.
++#[test]
++fn a_newcomer_is_waited_for_from_the_frame_they_name() {
++    let of = |me: MemberKey, from: u64| {
++        let mut s = Statements::new(me, G);
++        for (n, m) in (1..=6u64).flat_map(|n| [A, B].map(|m| (n, m))) {
++            match m == me {
++                true => assert!(s.own(fine(m, n * G), Heard::default(), Frame(n * G)).is_some()),
++                false => assert_eq!(s.take(&said(m, n, fine(m, n * G)), Frame(n * G)), Taken::Kept),
++            }
++        }
++        assert_eq!(settle(&mut s, 6 * G), None, "nobody knows yet");
++        s.states_from(C, Frame(from * G));
++        s.states_from(C, Frame(G));
++        s
++    };
++    let mut a = of(A, 4);
++    assert_eq!(settle(&mut a, 6 * G), Some(3 * G));
++    assert_eq!(waits(&a, 4 * G), [Wait::Unstated(C)]);
++    a.states_from(C, Frame(5 * G));
++    assert_eq!(settle(&mut a, 6 * G), Some(4 * G));
++    assert_eq!(a.take(&said(C, 1, fine(C, 5 * G)), Frame(6 * G)), Taken::Kept);
++    assert_eq!(settle(&mut a, 6 * G), Some(5 * G));
++
++    let mut c = of(C, 4);
++    assert_eq!(settle(&mut c, 6 * G), None);
++    let alone = |s: &Statements| s.fits_but_for(&[C].into(), |_| ALL.to_vec(), &Away::default()).is_some();
++    assert!(alone(&c), "from the fourth on the others wait for it");
++    c.states_from(C, Frame(7 * G));
++    assert!(!alone(&c), "nobody waits for it yet");
++}
++
++/// (@chunks-reviewer) Two leave together, and one of them still loaded the domain, so they never stated anything. The other one's part goes on up to where their statements fit. Red with every frame skipped that the one who loaded hasn't stated:
++/// then what the other did in their last seconds is lost.
++#[test]
++fn whoever_leaves_together_with_one_who_loads_keeps_what_they_did() {
++    let mut s = Statements::new(A, G);
++    for n in 1..=6 {
++        assert!(s.own(fine(A, n * G), Heard::default(), Frame(n * G)).is_some());
++        assert_eq!(s.take(&said(B, n, fine(B, n * G)), Frame(n * G)), Taken::Kept);
++    }
++    let fits = |s: &Statements| {
++        let p = s.parted(&B, None, &[C], &none(), &Ends::default(), &Away::default());
++        p.expect("all of mine is stated").fits
++    };
++    assert_eq!(fits(&s), Frame(0), "nobody knows yet that C loads");
++    // From the frame that C names on they count, and there nothing of theirs is here.
++    s.states_from(C, Frame(5 * G));
++    assert_eq!(fits(&s), Frame(4 * G));
++    s.states_from(C, Frame(7 * G));
++    assert_eq!(fits(&s), Frame(6 * G));
++}
+diff --git a/crates/pe-app/src/part_start.rs b/crates/pe-app/src/part_start.rs
+index 0c19b15e414809a7bc5a55cd88b891cfe5533ea0..b2c7b20b4c441100cd7d95d5c0d6779044623032 100644
+--- a/crates/pe-app/src/part_start.rs
++++ b/crates/pe-app/src/part_start.rs
+@@ -52,6 +52,8 @@ const WHOLE: Duration = Duration::from_secs(5);
+ const TOLD: Duration = Duration::from_secs(1);
+ /// How long a join goes on with nobody left who could give anything, once all have left. After a dropout, theirs or this player's own, a lost link is dialled again for longer ([`crate::entering::CUT_OFF`]).
+ pub const ALL_LEFT: Duration = Duration::from_secs(10);
++/// For how long whoever asked for the start of the domain counts as somebody who loads it: they ask again and again.
++const ASKED_LATELY: Duration = Duration::from_secs(30);
+ /// How often one player is asked before the join fails.
+ const TRIES: u32 = 8;
+ /// After how many starts for which somebody had other actions the next one is only asked for after a second each.
+@@ -173,6 +175,8 @@ pub struct Starting {
+     alone: Option<HostTime>,
+     /// Whose link was closed on purpose ([`Self::left_for_good`]).
+     gone: BTreeSet<MemberKey>,
++    /// Who asked this player for the start of the domain, and when last: they have none either ([`Self::who_gives`]).
++    load_too: BTreeMap<MemberKey, HostTime>,
+     /// Who is asked before others that were asked as often ([`Self::asks_first`]).
+     first_asked: BTreeSet<MemberKey>,
+     /// What each last said instead of giving anything ([`Self::refused`]).
+@@ -207,6 +211,7 @@ impl Starting {
+             all_failed: 0,
+             alone: None,
+             gone: BTreeSet::new(),
++            load_too: BTreeMap::new(),
+             first_asked: BTreeSet::new(),
+             refused: BTreeMap::new(),
+             said: Vec::new(),
+@@ -318,7 +323,20 @@ impl Starting {
+         self.gone.insert(who);
+     }
+ 
+-    /// At each tick of a join: who is `linked`, and whose link is `down`. Why the join ends, once nobody could give it for too long: with nobody to ask it waited for good, and the player saw it loading (batch 1105: everybody else quit
++    /// `who` asked this player for the start of the domain, so they load it as well.
++    pub fn loads_too(&mut self, who: MemberKey, now: HostTime) {
++        self.load_too.insert(who, now);
++    }
++
++    /// Those of `linked` who may have the domain: not whoever loads it themselves, by their own word (`loads`) or since they asked for it lately. Two who load as everybody else leaves would each wait for the other (@engine-architect).
++    pub fn who_gives(&self, linked: &[MemberKey], loads: &dyn Fn(&MemberKey) -> bool, now: HostTime) -> Vec<MemberKey> {
++        // Whoever has given something since has it now, however lately they asked (@chunks-reviewer).
++        let asked =
++            |k: &MemberKey| !self.gave.contains(k) && self.load_too.get(k).is_some_and(|t| now < t.plus(ASKED_LATELY));
++        linked.iter().copied().filter(|k| !loads(k) && !asked(k)).collect()
++    }
++
++    /// At each tick of a join: who is `linked` and may have it ([`Self::who_gives`]), and whose link is `down`. Why the join ends, once nobody could give it for too long: with nobody to ask it waited for good, and the player saw it loading (batch 1105: everybody else quit
+     /// while somebody still loaded). A link that only fell silent is dialled again, theirs or this player's own, so whoever isn't known to be [`Self::left_for_good`] may be back (@chunks-reviewer). Once the domain is here in full, [`Follows`] looks at that.
+     pub fn nobody_gives(
+         &mut self,
+@@ -548,16 +566,22 @@ pub struct Follows {
+     /// Whose link was closed on purpose ([`Starting::left_for_good`]).
+     gone: BTreeSet<MemberKey>,
+     alone: Option<HostTime>,
++    /// How many actions were here at most, and since when.
++    had: Option<(usize, HostTime)>,
+ }
+ 
+ /// What there is to see for it on a tick.
+ pub struct Followed<'a> {
+     pub linked: &'a [MemberKey],
++    /// Those of them who still load the domain themselves: they have no more than this player.
++    pub load: &'a [MemberKey],
+     /// The members here, this player among them or not.
+     pub members: &'a [MemberKey],
+     pub me: MemberKey,
+     /// Up to where everything that those who are heard did is here, and the present.
+     pub complete: Frame,
++    /// How many actions are here in all.
++    pub acts: usize,
+     pub at: Frame,
+     pub hz: u32,
+ }
+@@ -574,7 +598,7 @@ pub enum Follow {
+ 
+ impl Follows {
+     pub fn new(start: &Starting) -> Follows {
+-        Follows { gone: start.gone.clone(), alone: None }
++        Follows { gone: start.gone.clone(), alone: None, had: None }
+     }
+ 
+     pub fn left_for_good(&mut self, who: MemberKey) {
+@@ -583,19 +607,28 @@ impl Follows {
+ 
+     pub fn next(&mut self, seen: &Followed<'_>, now: HostTime) -> Follow {
+         self.gone.retain(|k| !seen.linked.contains(k));
+-        let since = match seen.linked {
+-            [] => Some(*self.alone.get_or_insert(now)),
+-            _ => {
+-                self.alone = None;
+-                None
+-            }
++        // Whoever is linked and no member here was let in after what this player started with. They may have all of it, or be no further than this player: it is waited for that, but not for good.
++        let gives = |k: &&MemberKey| !seen.load.contains(k);
++        let since = if seen.linked.iter().filter(gives).any(|k| seen.members.contains(k)) {
++            self.alone = None;
++            None
++        } else {
++            Some(*self.alone.get_or_insert(now))
+         };
+         let near = seen.complete.0.saturating_add(WHOLE.as_secs() * u64::from(seen.hz)) >= seen.at.0;
+         if near && seen.members.contains(&seen.me) && since.is_none_or(|t| now < t.plus(TOLD)) {
+             return Follow::Whole;
+         }
+         let Some(since) = since else { return Follow::Waits };
+-        let have_left = seen.members.iter().all(|k| *k == seen.me || self.gone.contains(k));
++        let over = |k: &MemberKey| *k == seen.me || self.gone.contains(k) || seen.load.contains(k);
++        let have_left = seen.members.iter().all(over) && seen.linked.iter().filter(gives).count() == 0;
++        // Over a slow line it takes a while until what they give makes them a member here, so it counts from the last that came (@chunks-reviewer). `complete` can't tell: with everybody else silent it goes on by itself. As long as this player is no
++        // member either, none of the actions is their own.
++        let news = self.had.is_none_or(|(n, _)| seen.acts > n && !seen.members.contains(&seen.me));
++        if news {
++            self.had = Some((seen.acts, now));
++        }
++        let since = self.had.filter(|_| !have_left).map_or(since, |(_, t)| t.max(since));
+         let (most, why) = nobody_left(have_left);
+         if now >= since.plus(most) { Follow::Ends(why) } else { Follow::Waits }
+     }
+@@ -659,9 +692,11 @@ mod tests {
+         let all = [A, B, C];
+         let see = |linked: &'static [MemberKey], members: &'static [MemberKey], complete: u64, at: u64| Followed {
+             linked,
++            load: &[],
+             members,
+             me: C,
+             complete: Frame(complete),
++            acts: 7,
+             at: Frame(at),
+             hz: 60,
+         };
+@@ -692,6 +727,70 @@ mod tests {
+         assert_eq!(of(&mut s, see(&[], &[A, B], 1_440, 5_400), 0.0), Follow::Waits);
+         assert_eq!(of(&mut s, see(&[B], &[A, B], 1_440, 5_900), 9.0), Follow::Waits);
+         assert_eq!(of(&mut s, see(&[], &[A, B], 1_440, 6_000), 11.0), Follow::Waits, "it counts anew");
++        // (@engine-architect) A is gone, and B loads as well: they can't give the rest either. If B isn't known here at all they might, but they aren't waited for for good.
++        let gone = || {
++            let mut s = new();
++            s.left_for_good(A);
++            s
++        };
++        let mut s = gone();
++        let with_b = |at| Followed { load: &[B], ..see(&[B], &[A, B], 1_440, at) };
++        assert_eq!(of(&mut s, with_b(5_400), 0.0), Follow::Waits);
++        assert_eq!(of(&mut s, with_b(5_900), 9.9), Follow::Waits);
++        assert!(matches!(of(&mut s, with_b(6_000), 10.0), Follow::Ends(_)));
++        let mut s = gone();
++        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 5_400), 0.0), Follow::Waits);
++        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 12_500), 119.9), Follow::Waits);
++        assert!(matches!(of(&mut s, see(&[B], &[A], 1_440, 12_600), 120.0), Follow::Ends(_)));
++        // Something of theirs comes over a slow line, so it counts from then on. Not with all gone who might have it, nor once this player is a member: then it may be their own.
++        let more = |linked: &'static [MemberKey], members: &'static [MemberKey], acts: usize, at: u64| Followed {
++            acts,
++            ..see(linked, members, 1_440, at)
++        };
++        let mut s = gone();
++        assert_eq!(of(&mut s, more(&[B], &[A], 7, 5_400), 0.0), Follow::Waits);
++        assert_eq!(of(&mut s, more(&[B], &[A], 8, 11_400), 100.0), Follow::Waits);
++        assert_eq!(of(&mut s, more(&[B], &[A], 8, 18_500), 219.9), Follow::Waits);
++        assert!(matches!(of(&mut s, more(&[B], &[A], 8, 18_600), 220.0), Follow::Ends(_)));
++        let mut s = gone();
++        assert_eq!(of(&mut s, more(&[B], &[A, C], 7, 5_400), 0.0), Follow::Waits);
++        assert_eq!(of(&mut s, more(&[B], &[A, C], 8, 11_400), 100.0), Follow::Waits);
++        assert!(matches!(of(&mut s, more(&[B], &[A, C], 9, 12_600), 120.0), Follow::Ends(_)));
++        let mut s = gone();
++        assert_eq!(of(&mut s, more(&[], &[A], 7, 5_400), 0.0), Follow::Waits);
++        assert!(matches!(of(&mut s, more(&[], &[A], 8, 6_000), 10.0), Follow::Ends(_)));
++        // What B gives makes them a member here.
++        let mut s = gone();
++        assert_eq!(of(&mut s, see(&[B], &[A], 1_440, 5_400), 0.0), Follow::Waits);
++        assert_eq!(of(&mut s, see(&[B], &[A, B, C], 5_700, 5_800), 6.0), Follow::Whole);
++    }
++
++    /// (@engine-architect) Two load the domain as everybody else leaves. Neither counts for the other as somebody who has it: by their own word, or since they ask for it themselves. Whoever hasn't asked for a while may have it by now.
++    #[test]
++    fn whoever_loads_too_is_nobody_to_wait_for() {
++        let mut s = Starting::new(Some(A), false).with_all().patient();
++        assert_eq!(s.who_gives(&[A, B], &|_| false, at(0.0)), [A, B]);
++        assert_eq!(s.who_gives(&[A, B], &|k| *k == B, at(0.0)), [A]);
++        s.loads_too(B, at(1.0));
++        assert_eq!(s.who_gives(&[A, B], &|_| false, at(30.9)), [A]);
++        assert_eq!(s.who_gives(&[A, B], &|_| false, at(31.0)), [A, B]);
++    }
++
++    /// (@chunks-reviewer) B asked a moment ago and has the domain now, and A leaves. This player loads it from B, so the join goes on. Red with whoever asked lately taken for somebody who has none, also once they gave it.
++    #[test]
++    fn whoever_has_just_got_it_gives_it() {
++        let mut s = Starting::new(Some(B), false).with_all().patient();
++        let ends = |s: &mut Starting, t: f64| {
++            let linked = s.who_gives(&[B], &|_| false, at(t));
++            s.nobody_gives(&linked, &[A].into(), at(t)).is_some()
++        };
++        s.loads_too(B, at(1.0));
++        assert_eq!(s.next(&[B], at(4.0)), Act::Ask(B));
++        gives(&mut s, B, 1, 1, 5.0);
++        s.left_for_good(A);
++        assert!(!ends(&mut s, 6.0) && !ends(&mut s, 20.0));
++        // By their own word they have none after all.
++        assert!(s.who_gives(&[B], &|_| true, at(20.0)).is_empty());
+     }
+ 
+     /// What somebody says instead of giving anything is said once each time it is something else.
+diff --git a/crates/pe-app/src/sim.rs b/crates/pe-app/src/sim.rs
+index d2238dcdeb5b0a25cc5251e1b6230b0c9d2e0410..94620e87f3101c2d0422f3f178baa2bb0b2b818a 100644
+--- a/crates/pe-app/src/sim.rs
++++ b/crates/pe-app/src/sim.rs
+@@ -4938,6 +4938,13 @@ impl Sim {
+         let Some(mut st) = run.parts.take() else { return };
+         let events = self.diverge.as_mut().map(|d| d.d.cells().events()).unwrap_or_default();
+         self.refuse_all(&events);
++        for e in &events {
++            if let pe_diverge::CellEvent::Wanted { asker, cells, .. } = e
++                && cells.iter().any(|a| a.cell == crate::part_start::ASK.cell)
++            {
++                st.loads_too(*asker, now);
++            }
++        }
+         hear_start(&mut st, events, line, &mut *self.agree, now);
+         let act = st.next(up, now);
+         if act != Act::Wait {
+@@ -4947,7 +4954,8 @@ impl Sim {
+             self.set_status(Some(crate::entering::loading_all_status(loads)));
+         }
+         let mut failed = None;
+-        let alone = st.nobody_gives(up, &self.down, now);
++        let gives = st.who_gives(up, &|k| self.agree.loads(k), now);
++        let alone = st.nobody_gives(&gives, &self.down, now);
+         match act {
+             Act::Ask(k) => {
+                 // As for an image: whoever is asked knows this member's `Admit` first.
+@@ -5017,7 +5025,9 @@ impl Sim {
+         }
+         let (linked, members, hz) = (self.links_now(), self.agree.present(), self.clock.rate_hz());
+         let complete = self.agree.stating().and_then(|s| s.complete()).unwrap_or_default();
+-        let seen = Followed { linked: &linked, members: &members, me, complete, at: present, hz };
++        let load: Vec<MemberKey> = linked.iter().copied().filter(|k| self.agree.loads(k)).collect();
++        let acts = self.agree.stats().log_entries;
++        let seen = Followed { linked: &linked, load: &load, members: &members, me, complete, acts, at: present, hz };
+         match self.follows.as_mut().map(|f| f.next(&seen, now)) {
+             None | Some(Follow::Waits) => {}
+             Some(Follow::Whole) => self.follows = None,
+@@ -9927,6 +9937,11 @@ impl Sim {
+         let stepped = self.replica.frame();
+         self.stamp_floor = self.stamp_floor.max(stepped);
+         self.agree.stepped(stepped);
++        if self.joining.is_some() || self.joins_part() {
++            // Whoever isn't in yet does nothing that is from before now, and the others are told so: they settle on meanwhile.
++            self.stamp_floor = self.stamp_floor.max(p);
++            self.agree.loads_at(p);
++        }
+         let out = self.agree.tick(now, &*self.clock);
+         match &mut self.net {
+             Some(net) => {
+@@ -20450,6 +20465,14 @@ pub(crate) mod tests {
+         WhileAReturnWaitsBesideTheGame,
+         /// The same with both of the two building, and the newcomer has no notes until they have been asked for them for a while.
+         WhileAReturnWaitsForNotes,
++        /// The two don't answer what the third one asks for in the first 45 s, so it takes that long until they have the domain.
++        LoadsForLong,
++        /// The domain takes a minute to them, as a large one does on an ordinary line: what repairs goes there at 11 KB a second while it is on its way, and at 150 KB before and after. What every part has comes
++        /// before that, at the ordinary speed: at 11 KB nobody got in, since whoever joins asks again after four seconds. The first one builds all the while, and the third one builds and pushes something
++        /// as soon as they are in.
++        OnASlowLine,
++        /// The same line, but nobody builds: the second one has walked far away, and the first one lets crates fall where they stand.
++        OnASlowLineAsTheSecondIsFar,
+     }
+ 
+     /// What was seen each second of `a_third_joins`: at which one, up to when all had settled for each of the first two, and whether the third one was going over; and in which frame they were in.
+@@ -20469,6 +20492,12 @@ pub(crate) mod tests {
+         built: Vec<ObjectId>,
+         /// What the third one built, each with whether their part had ended by then.
+         own: Vec<(ObjectId, bool)>,
++        /// What was built, at which second and by whom.
++        made: Vec<(ObjectId, u64, MemberKey)>,
++        /// When the third one had a body.
++        body: Option<u64>,
++        /// Which crates the first one let fall, from when on, and in which frame each lay on the floor for the first and for the second one.
++        fell: Vec<(i32, u64, [Option<u64>; 2])>,
+     }
+ 
+     /// `who`, whose game `s` is, builds a loose box where they all stand, or further away: the `n`th place.
+@@ -20691,6 +20720,42 @@ pub(crate) mod tests {
+         TheyCame { sims, joined, failed, each_s, at_once, made, left }
+     }
+ 
++    /// (@engine-architect; agreement.md 3b) Friends come together: the second one 15 s after the first, who still loads the domain by then, and does so for a minute. Once through the same player, and once through the other one. All that time
++    /// everything settles for the two who are there, and in the end all four have all that was built meanwhile, where the others have it. Red with one of them waited for.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: three minutes of four games on scripted time, twice (run with --release)"
++    )]
++    fn two_who_load_at_the_same_time_hold_nobody_up_and_have_all_of_it() {
++        let (hz, end) = (u64::from(RATE.hz()), 190);
++        for (seed, through) in [(86, 0), (87, 1)] {
++            let TheyCame { mut sims, joined, failed, each_s, at_once, made, .. } =
++                they_come(seed, &[(25, 0), (40, through)], BothLeave::Never, end);
++            assert_eq!(failed, [None, None]);
++            assert_eq!(at_once, 2, "it tests nothing: they didn't load at the same time");
++            assert!(joined.iter().all(Option::is_some), "somebody never got in: {joined:?}");
++            let late: Vec<_> =
++                each_s.iter().filter(|(s, at, joining)| *joining > 0 && *s > at[0].min(at[1]) + 10).collect();
++            let settled: Vec<u64> = sims.iter_mut().map(settled_s).collect();
++            let worlds: Vec<_> = sims.iter().map(|s| crate::api::snapshot_of(&*s.replica).expect("a world")).collect();
++            let crates = (-CRATES..=CRATES).map(crate_at);
++            let other: Vec<_> = (made.iter().copied().chain(crates))
++                .map(|x| (x, worlds.iter().map(|w| w.world_transform(x).map(|t| (t.pos, t.rot))).collect::<Vec<_>>()))
++                .filter(|(_, at)| at[0].is_none() || at.iter().any(|p| *p != at[0]))
++                .collect();
++            println!(
++                "through {through}: in at {:?}, {} built, settled in the end {settled:?}; late: {late:?}; otherwise for somebody: {other:?}",
++                joined.iter().map(|j| j.map(|j| j / hz)).collect::<Vec<_>>(),
++                made.len()
++            );
++            assert!(late.is_empty(), "nothing settled for the two meanwhile");
++            assert!(other.is_empty(), "{} of {} are missing or elsewhere for somebody", other.len(), made.len());
++            assert!(settled.iter().all(|s| s + 10 >= end), "in the end all settle: {settled:?}");
++            nothing_is_lost(&sims);
++        }
++    }
++
+     /// (@engine-architect; batch 1105) Friends come together: the second one 15 s after the first, who still loads the domain by then, once through the same player and once through the other one of the two who are there. In the end all four have the
+     /// same world, with all that was built, and everything settles for all of them. Red if the second one takes the first for somebody they had been apart from: then nothing ever settles again for anybody.
+     #[test]
+@@ -20764,6 +20829,38 @@ pub(crate) mod tests {
+         as_they_leave(89, BothLeave::OnceItIsHere, 150);
+     }
+ 
++    /// (@engine-architect; `after-regions.md`, 23) Two load the domain at the same time, and the two who have it are gone: halfway, or just as the first one has it. Neither newcomer can give the other what is missing. So each is told within two
++    /// minutes, or is in and has a world in which everything settles; nobody waits for the other without an end. Red with whoever loads taken for somebody who has the domain.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: four minutes of four games on scripted time, twice (run with --release)"
++    )]
++    fn two_who_load_as_everybody_leaves_don_t_wait_for_each_other_for_good() {
++        let (hz, end) = (u64::from(RATE.hz()), 260);
++        for leave in [BothLeave::Halfway, BothLeave::GoneAtOnce] {
++            let TheyCame { mut sims, joined, failed, left, at_once, .. } =
++                they_come(90, &[(25, 0), (27, 1)], leave, end);
++            let left = left.expect("they left");
++            let settled = [2, 3].map(|i| settled_s(&mut sims[i]));
++            println!(
++                "{leave:?}: they left at second {}, in at {:?}, failed {failed:?}, settled up to {settled:?}",
++                left / hz,
++                joined.iter().map(|j| j.map(|j| j / hz)).collect::<Vec<_>>()
++            );
++            assert_eq!(at_once, 2, "it tests nothing: they didn't load at the same time");
++            for i in 0..2 {
++                match (&failed[i], joined[i]) {
++                    (Some((at, why)), _) => {
++                        assert!(*at <= left + 130 * hz, "{leave:?}, {i}: told only after {} s: {why}", (at - left) / hz)
++                    }
++                    (None, Some(_)) => assert!(settled[i] + 10 >= end, "{leave:?}, {i}: in, and nothing settles"),
++                    (None, None) => panic!("{leave:?}, {i}: they still wait"),
++                }
++            }
++        }
++    }
++
+     fn as_they_leave(seed: u64, leave: BothLeave, end: u64) {
+         let hz = u64::from(RATE.hz());
+         let TheyCame { mut sims, joined, failed, left, each_s, at_once, made } =
+@@ -20825,6 +20922,7 @@ pub(crate) mod tests {
+         let comes = match what {
+             _ if waits => back + 5 * hz,
+             Joins::StatesNothingMore => 85 * hz,
++            Joins::OnASlowLineAsTheSecondIsFar => 60 * hz,
+             _ => 25 * hz,
+         };
+         let plan = [(HostTime(at(comes)), admit)].into_iter().collect();
+@@ -20833,6 +20931,7 @@ pub(crate) mod tests {
+         members.sort();
+         let set = JoinSet { clock: clock.clone(), keys, hub: hub.clone(), line, members, genesis, parts: true };
+         let world = a_row_to_push(line, &[]);
++        let far = what == Joins::OnASlowLineAsTheSecondIsFar;
+         let founder = |i: usize| {
+             let hands = Arc::new(StillHands([0.0, 1.2, -0.4]));
+             let hook = if i == 0 { hook.take() } else { None };
+@@ -20840,12 +20939,16 @@ pub(crate) mod tests {
+             s.returning.odd.from = waits.then_some(Frame(back + 90 * hz));
+             let goes = GoesAndComes { out: 20.0, back: f64::INFINITY, secs: 8.0, again: None, turned: i == 0 };
+             let s = if walks { s.with_moves(Arc::new(goes)) } else { s };
++            let s = if far && i == 1 { s.with_moves(Arc::new(Strolls(1.0, 40.0))) } else { s };
+             if beside { s } else { s.with_returns_in_the_tick() }
+         };
+         let mut sims: Vec<Sim> = [0, 1].map(founder).into();
+         let (mut joined, mut each_s, mut times, mut was) = (None, Vec::new(), 0, false);
+         let (mut back, mut behind, mut held, mut own) = ([0; 2], 0, Vec::new(), Vec::new());
+         let mut built = Vec::new();
++        let (mut made, mut body) = (Vec::new(), None);
++        let (slow, mut loads_from) = (far || what == Joins::OnASlowLine, None);
++        let mut fell: Vec<(i32, u64, [Option<u64>; 2])> = Vec::new();
+         for f in 1..=end_s * hz {
+             let now = clock.host_time_of(Frame(f));
+             hub.now.store(now.0, Ordering::SeqCst);
+@@ -20880,13 +20983,61 @@ pub(crate) mod tests {
+             if what == Joins::StatesNothingBesideSlowOnes {
+                 sims.iter_mut().take(2).for_each(|s| s.driver.end_part(f % (14 * hz) < 12 * hz));
+             }
++            if what == Joins::LoadsForLong {
++                sims[..2].iter_mut().for_each(|s| s.walking.mute = (comes..comes + 45 * hz).contains(&f));
++            }
++            if slow {
++                let mut wide = hub.wide.lock().expect("the widths");
++                let start = sims.get(2).and_then(|s| s.image_join.as_ref()?.parts.as_ref());
++                let loads = start.is_some_and(crate::part_start::Starting::loads);
++                if loads && loads_from.is_none() {
++                    loads_from = Some(f);
++                    println!("the domain is asked for {} frames after they came", f - comes);
++                }
++                for from in [a, b] {
++                    wide.entry((from, c)).or_default().0 = if loads { 11_000 } else { 150_000 };
++                }
++            }
+             for (i, s) in sims.iter_mut().enumerate() {
+                 if i == 2 && is_slow && times == 0 && !f.is_multiple_of(6) {
+                     continue;
+                 }
+                 assert!(s.tick(now).is_some() || i == 2, "{i} didn't tick at {f}");
+             }
+-            if (f + 20 * hz < end_s * hz) && f.is_multiple_of(hz) {
++            if far {
++                // Once before the third one comes, and twice while the domain is on its way to them.
++                let after = |secs: u64| loads_from.is_some_and(|l| f == l + secs * hz);
++                let n = [(f == 45 * hz, 1), (after(5), 2), (after(25), -2)].into_iter().find(|(now, _)| *now);
++                if let Some((_, n)) = n {
++                    let at = (pos_of_crate(n) - Pos::ORIGIN).0;
++                    puts_crate(&mut sims[0], n, [at[0], at[1] + 3.0, at[2]]);
++                    fell.push((n, f, [None; 2]));
++                }
++                for (n, from, lies) in &mut fell {
++                    for (s, lies) in sims.iter().zip(lies).filter(|(_, lies)| lies.is_none()) {
++                        // Not as it lay before.
++                        let y = in_world(s, *n).expect("a crate")[1];
++                        *lies = (f > *from + hz && y < 0.6).then_some(f);
++                    }
++                }
++            }
++            if slow && !far && f % (2 * hz) == hz / 2 && f + 20 * hz < end_s * hz {
++                let id = builds_a_box(&mut sims[0], line, a, i32::try_from(made.len()).expect("few"));
++                made.push((id, f / hz, a));
++            }
++            if slow
++                && !far
++                && body.is_none()
++                && sims
++                    .get(2)
++                    .is_some_and(|s| s.arrives_since.is_none() && s.replica.view().heads.iter().any(|h| h.own))
++            {
++                body = Some(f);
++                let id = builds_a_box(&mut sims[2], line, c, 2 * i32::try_from(made.len()).expect("few"));
++                made.push((id, f / hz, c));
++                pushes_by(&mut sims[2], crate_at(3), 400.0, f);
++            }
++            if !far && (f + 20 * hz < end_s * hz) && f.is_multiple_of(hz) {
+                 pushes_by(&mut sims[1], crate_at(1), if f.is_multiple_of(2 * hz) { 150.0 } else { -150.0 }, f);
+             }
+             if builds && (from..comes + 30 * hz).contains(&f) && f.is_multiple_of(2 * hz) {
+@@ -20950,6 +21101,13 @@ pub(crate) mod tests {
+                         );
+                     }
+                 }
++                if slow && f.is_multiple_of(10 * hz) {
++                    println!(
++                        "second {}: settled for the two up to {x} and {y}, they are in: {}",
++                        f / hz,
++                        joined.is_some()
++                    );
++                }
+             }
+             // What goes on beside the game takes real time.
+             if works(&sims) || beside && f >= comes {
+@@ -20975,7 +21133,20 @@ pub(crate) mod tests {
+                 println!("{i} has them as of frame, at, who: {said:?}");
+             }
+         }
+-        AThird { sims, each_s, joined: joined.expect("they never got in"), third: c, back, behind, held, built, own }
++        AThird {
++            sims,
++            each_s,
++            joined: joined.expect("they never got in"),
++            third: c,
++            back,
++            behind,
++            held,
++            built,
++            own,
++            made,
++            body,
++            fell,
++        }
+     }
+ 
+     /// (`102-no-wait-without-a-limit.md`; case 40, `h40-1024`) Somebody joins, their world is at the present, and they never get to state a frame. After half a minute their part ends by their own word, and the others go on; as they still state
+@@ -21073,6 +21244,101 @@ pub(crate) mod tests {
+         nothing_is_lost(&sims);
+     }
+ 
++    /// Whether somebody who is let in and still loads the domain holds up what settles for the others: no longer than ten seconds.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: two minutes of three games on scripted time (run with --release)"
++    )]
++    fn whoever_still_loads_holds_nobody_up() {
++        let hz = u64::from(RATE.hz());
++        let AThird { each_s, joined, .. } = a_third_joins(Joins::LoadsForLong, 83, 120);
++        let loads: Vec<_> = each_s.iter().filter(|e| e.0 > 25 && e.0 * hz < joined).map(|e| (e.0, e.1[0])).collect();
++        println!("loads from second 25 to {}; settled then: {loads:?}", joined / hz);
++        assert!(loads.len() > 40, "it tests nothing: in at second {}", joined / hz);
++        let late: Vec<_> = loads.iter().filter(|(at, settled)| *at > settled + 10).collect();
++        assert!(late.is_empty(), "nothing settled for the others while the third one loaded: {late:?}");
++    }
++
++    /// (@engine-architect) What changes far away is told only as of a frame up to which everybody's actions are there. Somebody who still loads the domain, for a minute, holds that up no more than settling: a crate that somebody lets fall lies on the floor
++    /// for whoever is 100 m away about as soon as before the newcomer came, and long before they are in. Red with them waited for: then it hangs in the air there until they are in.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: two and a half minutes of three games on scripted time (run with --release)"
++    )]
++    fn whoever_still_loads_keeps_no_news_of_far_places_from_the_others() {
++        let hz = u64::from(RATE.hz());
++        let AThird { sims, joined, fell, .. } = a_third_joins(Joins::OnASlowLineAsTheSecondIsFar, 88, 150);
++        let far = sims[1].replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0);
++        let secs = |f: u64| f as f64 / hz as f64;
++        let took: Vec<_> =
++            fell.iter().map(|(n, from, lies)| (*n, secs(*from), lies.map(|l| l.map(|l| secs(l - from))))).collect();
++        println!(
++            "in at {:.1} s; the far one is at {far:?}; crate, let go of at, lies there after: {took:?}",
++            secs(joined)
++        );
++        assert!(far.is_some_and(|at| at[2].abs() > 80.0), "it tests nothing: {far:?}");
++        assert_eq!(fell.len(), 3);
++        assert!(fell[1..].iter().all(|(_, from, _)| from + 20 * hz < joined), "it tests nothing: they are in too soon");
++        assert!(took.iter().all(|t| t.2[0].is_some_and(|s| s < 5.0)), "it falls where it is let go of: {took:?}");
++        let before = took[0].2[1].expect("before anybody came it is told");
++        assert!(took[1..].iter().all(|t| t.2[1].is_some_and(|s| s < before + 5.0)), "it hangs in the air: {took:?}");
++    }
++
++    /// (@engine-architect; `loading-gap-cure.md`) The same with a domain that takes a minute to come, while the others build and push things. They settle on all that time, and so they may let go of what is from before that; what the newcomer
++    /// needs from then on they still have to have. Nothing that was built is missing for anybody, and everything lies where it does for the others. What the newcomer does in the very moment in which they are in counts for all.
++    #[test]
++    #[cfg_attr(
++        debug_assertions,
++        ignore = "release only: two and a half minutes of three games on scripted time (run with --release)"
++    )]
++    fn whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile() {
++        let hz = u64::from(RATE.hz());
++        let end = 170;
++        let AThird { mut sims, each_s, joined, third, made, body, .. } = a_third_joins(Joins::OnASlowLine, 85, end);
++        let body = body.expect("they never had a body");
++        let settled: Vec<u64> = sims.iter_mut().map(settled_s).collect();
++        let late: Vec<_> =
++            each_s.iter().filter(|(s, at, _)| *s > 27 && *s * hz < joined && *s > at[0].min(at[1]) + 10).collect();
++        println!(
++            "the domain came after {} s, a body after {} s more; settled in the end {settled:?}",
++            joined / hz - 25,
++            (body - joined) / hz
++        );
++        println!("late while they loaded: {late:?}");
++        let worlds: Vec<_> = sims.iter().map(|s| crate::api::snapshot_of(&*s.replica).expect("a world")).collect();
++        let at =
++            |x: ObjectId| -> Vec<_> { worlds.iter().map(|w| w.world_transform(x).map(|t| (t.pos, t.rot))).collect() };
++        let crates = (-CRATES..=CRATES).map(|n| (crate_at(n), 0, MemberKey::LOGIC));
++        let all: Vec<_> = made.iter().copied().chain(crates).map(|(x, s, by)| (x, s, by == third, at(x))).collect();
++        let other: Vec<_> = all.iter().filter(|(.., at)| at[0].is_none() || at.iter().any(|p| *p != at[0])).collect();
++        println!(
++            "built: {}, of those while they loaded {}; otherwise for somebody: {other:?}",
++            made.len(),
++            made.iter().filter(|m| m.1 > 26 && m.1 * hz < joined).count()
++        );
++        println!(
++            "the newcomer: asked for a jump {} times, {:?}, {:?}",
++            sims[2].stats().jump_asks,
++            sims[2].walk_counts(),
++            sims[2].returned()
++        );
++        assert!(
++            joined > (25 + 45) * hz && made.iter().filter(|m| m.1 > 26 && m.1 * hz < joined).count() > 15,
++            "it tests nothing"
++        );
++        assert!(other.is_empty(), "{} of {} are missing or elsewhere for somebody", other.len(), all.len());
++        assert!(
++            at(crate_at(3))[0].is_some_and(|(p, _)| p.dist2(&pos_of_crate(3)) > 0.01),
++            "the newcomer's push had no effect"
++        );
++        assert!(late.is_empty(), "nothing settled for the others while the domain came: {late:?}");
++        assert!(settled.iter().all(|s| s + 10 >= end), "in the end all settle: {settled:?}");
++        assert_eq!(sims[2].stats().jump_asks, 0, "they were put over to the others' world");
++        nothing_is_lost(&sims);
++    }
++
+     /// (@engine-architect) Somebody joins, and somebody else holds settling up for a minute and a half, so nothing settles for anybody all that time. That is none of the newcomer's doing: they stay where they are, and all settle once the other
+     /// one states again. Red if it goes by nothing having settled for them alone.
+     #[test]
+@@ -32720,8 +32986,15 @@ pub(crate) mod tests {
+     fn pushes_by(s: &mut Sim, x: ObjectId, by: f32, f: u64) {
+         let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+         let push = pe_world::Input::Push { object: x, impulse: [by, 0.0, 0.0], at: None }.encode();
+-        let entry = l.chain.entry(domain, Frame(f + u64::from(RATE.hz()) / 10), Class::Input, push);
+-        l.chain.submit(&mut *s.agree, entry).expect("its own");
++        let mut stamp = Frame(f + u64::from(RATE.hz()) / 10);
++        loop {
++            let entry = l.chain.entry(domain, stamp, Class::Input, push.clone());
++            match l.chain.submit(&mut *s.agree, entry) {
++                // They have just done something else that is from later than this.
++                Err(pe_seams::SubmitError::BelowOwnStamp) => stamp.0 += 1,
++                done => return drop(done.expect("its own")),
++            }
++        }
+     }
+ 
+     /// Ticks all of them from `from` up to `to`, in seconds.
+diff --git a/crates/pe-seams/src/agree.rs b/crates/pe-seams/src/agree.rs
+index 83259d239b49de798152e1b30ff02c4aa20b6d18..e3b3a41d86ea4cdb23380c492e5062a82066b4f8 100644
+--- a/crates/pe-seams/src/agree.rs
++++ b/crates/pe-seams/src/agree.rs
+@@ -1014,6 +1014,19 @@ pub trait Agreement: EntrySource + Send {
+         let _ = frame;
+     }
+ 
++    /// (Regions; agreement.md 3b) At `frame` this player still loads the domain, or works out what was done since it was given. The driver stamps nothing below that any more, though it has stepped less far, and states
++    /// nothing up to it either. Both are announced and hold for good, so the others settle on meanwhile; without it they would settle nothing from the frame that let this player in until they are in.
++    /// Nothing in a world that isn't stated in parts.
++    fn loads_at(&mut self, frame: Frame) {
++        let _ = frame;
++    }
++
++    /// Whether `who` still loads the domain, by their own last word ([`Self::loads_at`]): then they can give it to nobody.
++    fn loads(&self, who: &MemberKey) -> bool {
++        let _ = who;
++        false
++    }
++
+     /// (S3 v1.14; agreement.md 8, "Silent members".) A payload this member's agreement asks the driver to sign as a
+     /// class Protocol entry of its own chain, at the frame's stamp, as it writes a `Leave` or an `Admit`: a silence
+     /// vote (`Remove{k, Silent}`) once this member has heard nothing new signed by k for the silence time, or a
+diff --git a/docs/spec/agreement.md b/docs/spec/agreement.md
+index ba1aee7d6c15d295872e338e7cd4513c644fc921..46143129c8134767d54c2f4900efbfac7317f4a0 100644
+--- a/docs/spec/agreement.md
++++ b/docs/spec/agreement.md
+@@ -1535,6 +1535,17 @@ together. Until then this member's world has to stay what its own side made (`no
+   stated anew under a new number, as long as the running hashes haven't gone past it (`Passed::from`). Only those who wait for this member take
+   that: for everybody else the frame is settled and stays so. To take back what is settled it has to be opened again first (`reopen`),
+   and then all of it is taken back at once: two old statements would settle it again.
++- **Nobody waits for somebody who still loads the domain** (`Agreement::loads_at`). They are a member from the frame that lets them in, but have no world until all of it is here, over a slow line after minutes. Until they are in,
++  and have worked out what was done since the domain was given, they promise with their clock to stamp nothing earlier (`next`; the driver keeps to it with its stamp floor), and to state nothing up to that frame
++  (`Counts::states`, the one after it, signed). Once they are in that frame stays, and `next` goes on.
++  - **Below it nobody waits for their statement, compares it, or counts them where it is drawn whose version of a guess stays.** From it on they count like anybody. That goes by the frame they named, not by whether their first
++    statement is here: two who had heard different things could each have ended the same guess with their own version (@chunks-reviewer) [test:
++    `whoever_has_not_heard_a_newcomer_yet_ends_no_guess_that_the_newcomer_ends`]. Whoever doesn't know the frame yet waits for them, which costs time and nothing else. It never goes back.
++  - **They themselves settle nothing below it.**
++  - If they leave, or fall silent, together with somebody else, that one's part goes on up to where their statements fit, over the frames that the one who loaded never stated [test: `whoever_leaves_together_with_one_who_loads_keeps_what_they_did`].
++  - The first two settle on, never more than 3 s behind, while a domain takes 45 s or 64 s; before that they stood still for as long. What was built meanwhile is there for all three, and all settle in the end [V, games
++    `whoever_still_loads_holds_nobody_up`, `whoever_loads_on_a_slow_line_has_all_that_was_done_meanwhile`].
++  - It says nothing of who is in and then never settles anything: for that they have a minute (divergence.md).
+ - **Somebody whose game had ended and who is let in anew** counts like any newcomer from there on. What turns up of their old game stays held back
+   until it is named: an admin may have to agree first (`HeldBack::needs_a_word`). For that the first and the last frame of which anything of that
+   game was ever held back stay known here, also once some of it is in.
+diff --git a/scripts/ci_rows.py b/scripts/ci_rows.py
+index fafaec862e959df237be6a6ee30d02f4b9755382..6969f97389e4e21c4bc72a5b6c72cc2db7c0185f 100644
+--- a/scripts/ci_rows.py
++++ b/scripts/ci_rows.py
+@@ -131,7 +131,7 @@ def test_args(argv, kind):
+ def check_args(crates, features):
+     if not crates or not all(ZERO_NAME.fullmatch(c) for c in crates + features):
+         raise Bad("a check row names its crates: `crates pe-app pe-world`")
+-    args = ["check", "--locked", "--all-targets", "--keep-going"]
++    args = ["check", "--locked", "--all-targets"]
+     for c in crates:
+         args += ["-p", c]
+     return args + (["--features", ",".join(features)] if features else [])

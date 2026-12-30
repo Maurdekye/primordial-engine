@@ -1,0 +1,56 @@
+{
+ "rows": [
+  {
+   "name": "check 1",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "ba68fa4d4681db2ae982a051f158110fc7fccf00",
+   "crates": [
+    "pe-agree",
+    "pe-app",
+    "pe-seams"
+   ],
+   "features": [],
+   "patch": "t1.patch"
+  },
+  {
+   "name": "check 2",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "4d01feeb6f9dddef54e860883bcf33eb12443461",
+   "crates": [
+    "pe-agree",
+    "pe-app",
+    "pe-seams"
+   ],
+   "features": [],
+   "patch": "t2.patch"
+  },
+  {
+   "name": "check 3",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "4598c941b23d4312d9995a9741ec754ff53b1516",
+   "crates": [
+    "pe-agree",
+    "pe-app",
+    "pe-seams"
+   ],
+   "features": [],
+   "patch": "t3.patch"
+  },
+  {
+   "name": "check 4",
+   "kind": "check",
+   "platform": "linux-x64",
+   "tree": "72047565f2532ec95922f805d2dee7aa147bbdb8",
+   "crates": [
+    "pe-agree",
+    "pe-app",
+    "pe-seams"
+   ],
+   "features": [],
+   "patch": "t4.patch"
+  }
+ ]
+}
