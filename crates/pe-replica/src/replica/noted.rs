@@ -175,6 +175,17 @@ impl<W: WorldModel> ReplicaImpl<W> {
     }
 }
 
+/// The places that this side began between `apart` and `frame` without their real state, each with how.
+pub(super) fn started_since(world: &World, apart: Frame, frame: Frame) -> Vec<(CellKey, HowNew)> {
+    if world.here().is_all() {
+        return Vec::new();
+    }
+    // Everybody on this side has the same table of these. Those from before that both sides have.
+    let all = world.started_in((Frame(apart.0.saturating_sub(1)), frame)).into_iter();
+    let how = |c: CellKey| Some((c, world.began(&c)?.copy.map_or(HowNew::Empty, |k| HowNew::of(k.step, k.hash))));
+    all.filter_map(|(c, _)| how(c)).collect()
+}
+
 impl NotesOf {
     /// [`ReplicaImpl::noted`]
     pub fn put_together(self) -> Option<Noted> {
@@ -238,14 +249,7 @@ impl NotesOf {
             let [lo, hi] = lies.map_or(everywhere, |p| [p; 2]);
             out.changed.push(Change { id: x, from: s.from.max(apart), lo, hi });
         }
-        if !world.here().is_all() {
-            // Everybody on this side has the same table of these. Those from before that both sides have.
-            for (c, _) in world.started_in((Frame(apart.0.saturating_sub(1)), self.frame)) {
-                if let Some(b) = world.began(&c) {
-                    out.started.insert(c, b.copy.map_or(HowNew::Empty, |k| HowNew::of(k.step, k.hash)));
-                }
-            }
-        }
+        out.started.extend(started_since(world, apart, self.frame));
         out.guests.extend(notes.made_from(apart));
         // Before the last joining this side was two, and what the other one noted counts as this one's.
         self.before.iter().for_each(|n| out.with(Noted::clone(n)));

@@ -2436,7 +2436,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Of somebody whose part had ended by then nobody will ever know where they were, for they were nowhere. All know of that end alike, and nothing of theirs is waited for any more: it goes by the rules for all
         // things. As something this machine can't tell it stayed a guess for good, and as nobody had it for certain, they couldn't come back either (batch 1216).
         if !self.cells.arrivals.ends().counts(&who, at) {
-            return OwnBody::No;
+            return OwnBody::Among(who);
         }
         // Nothing is known of who was where between somebody's coming or going and the next step. Whoever knows it goes by it meanwhile, so this machine doesn't draw by lot (@chunks-reviewer).
         let Some(near) = self.telling.near_now() else { return OwnBody::Unknown };
@@ -2444,7 +2444,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             Company::Unknown => OwnBody::Unknown,
             Company::Nobody => OwnBody::Of(who),
             // Whoever was nowhere wasn't in their body either, though they may count again: until they have arrived it is like any other thing, or it would stay a guess for as long (@world-model).
-            Company::Somebody | Company::Nowhere => OwnBody::No,
+            Company::Somebody | Company::Nowhere => OwnBody::Among(who),
         }
     }
 
@@ -4590,7 +4590,7 @@ mod tests {
             let how = format!("{cells} cells away, a guess: {open}");
             let (mut r, theirs) = (scene(16.3, cells, true), scene(40.3, cells, false));
             assert!(part(&r).open().things.contains_key(&BODY), "{how}: it tests nothing");
-            let alone = if cells > 1.0 { OwnBody::Of(keys.key(0)) } else { OwnBody::No };
+            let alone = if cells > 1.0 { OwnBody::Of } else { OwnBody::Among }(keys.key(0));
             assert_eq!(r.is_own_body(BODY, at), alone, "{how}");
             let a = theirs.things_at(at, [BODY]).expect("it is kept");
             let state: Arc<[u8]> = [&[THINGS], &a.to_bytes().expect("sound")[..]].concat().into();
@@ -4612,16 +4612,16 @@ mod tests {
             r.cells.arrivals.set_ends([(keys.key(0), gap)].into_iter().collect());
             r.is_own_body(BODY, at)
         };
-        assert_eq!(ended(&r, 40, None), OwnBody::No);
+        assert_eq!(ended(&r, 40, None), OwnBody::Among(keys.key(0)));
         assert_eq!([ended(&r, 40, Some(50)), ended(&r, 63, None)], [OwnBody::Of(keys.key(0)); 2]);
         r.telling.near.clear();
-        assert_eq!(ended(&r, 40, None), OwnBody::No);
+        assert_eq!(ended(&r, 40, None), OwnBody::Among(keys.key(0)));
         assert_eq!(ended(&r, 40, Some(50)), OwnBody::Unknown);
         // They count again by then and haven't arrived yet, or never have: they were nowhere, and that is known.
         let mut away = scene_of(16.3, 2.0, true, &[1]);
-        assert_eq!(ended(&away, 40, Some(50)), OwnBody::No);
+        assert_eq!(ended(&away, 40, Some(50)), OwnBody::Among(keys.key(0)));
         away.cells.arrivals.set_ends(Ends::default());
-        assert_eq!(away.is_own_body(BODY, at), OwnBody::No);
+        assert_eq!(away.is_own_body(BODY, at), OwnBody::Among(keys.key(0)));
         away.telling.near.clear();
         assert_eq!(away.is_own_body(BODY, at), OwnBody::Unknown);
         r.cells.arrivals.set_ends(Ends::default());

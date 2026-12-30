@@ -246,8 +246,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // By this very state: an answer that came since isn't in it, however old what it says is (@chunks-reviewer).
             let mut words = world.words().clone();
             words.insert(own.0, own.1);
-            let old =
-                world.old_places(at, MayBeOld { cell: &cell, cube: &cube, before: old.before, floor, cut: old.cut });
+            let old = world.old_places(at, MayBeOld { cell: &cell, cube: &cube, floor, ..old });
             Some((word, state.digest, heads, world.clone(), Arc::clone(&given.key.image), old, words))
         };
         let (word, set, heads, world, image, old, words) = of().ok_or_else(|| none(Says::NotWhole))?;
