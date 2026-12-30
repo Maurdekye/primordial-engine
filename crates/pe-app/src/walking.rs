@@ -26,12 +26,13 @@ use pe_diverge::exchange::Lately;
 use pe_diverge::{CellEvent, Cells, CellsProof, Want};
 use pe_seams::cubes::{EVERYTHING, cube_at};
 use pe_seams::presence::walking::{
-    Came, CellAsk, Gave as Gives, LinkCounts, MayBeOld, Newly, NotTaken, Says, Sees, Walks, Wanted, Zone,
+    Came, CellAsk, Gave as Gives, LinkCounts, Making, MayBeOld, Newly, NotTaken, Says, Sees, Walks, Wanted, Zone,
 };
 use pe_seams::presence::{
     Centres, Event, GROUND, Going, Lack as Lacking, Loading, ORDINARY, Presences, Range, Reach, Trail, Untold, Whom,
 };
 use pe_seams::quick::QuickMap;
+use pe_seams::returning::{OldIs, OldPlace};
 use pe_seams::statement::{Lack, Part};
 use pe_seams::told::Carries;
 use pe_seams::{
@@ -51,6 +52,7 @@ use crate::mending::{Mend, Whose, later, verdict};
 pub mod differ;
 mod handed;
 mod held;
+mod waited;
 pub(crate) use handed::LEANS;
 
 use differ::Differ;
@@ -443,6 +445,31 @@ struct MakesAll {
     made: Receiver<Gives>,
 }
 
+/// A place as [`MayBeOld::named`] has it.
+type Named = (CellKey, bool, Frame, bool);
+
+/// What is said of the places that are `named` as old in a state of `at` which is kept for a merge later, by where this player was, and from which frame on what was done is needed for them. One is said to
+/// have stood still only if nothing speaks against that: this player wasn't next to it either, and this machine didn't get it as something old from somebody else.
+pub(crate) fn old_in(named: &[Named], trail: &Trail, me: &MemberKey, at: Frame) -> (Vec<OldPlace>, Frame) {
+    let is = |c: &CellKey, upto: Frame, guess: bool| match upto {
+        Frame(0) => OldIs::NoFrame,
+        _ if guess || upto < trail.old_before() || trail.may_have_run(me, c, (upto, at)) => OldIs::Unsure,
+        _ => OldIs::Stood,
+    };
+    let place = |&(cell, within, upto, guess): &Named| OldPlace { cell, within, upto, is: is(&cell, upto, guess) };
+    let all: Vec<OldPlace> = named.iter().map(place).collect();
+    let from = all.iter().filter(|p| p.is == OldIs::Stood).map(|p| p.upto).min().unwrap_or(at);
+    (all, from)
+}
+
+/// An answer with the whole domain as [`pe_seams::returning::Common::pack`] has it. `None` if there was none to give.
+fn base_bytes(g: Gives) -> Option<Vec<u8>> {
+    let [Says::Here(word)] = g.says[..] else { return None };
+    let mut out = [word.0, g.set.0, g.rest.0].concat();
+    out.extend(g.bytes);
+    Some(out)
+}
+
 /// What is in doubt ([`Walking::doubt`]), for a look that asks it of thousands of cubes: gone through once, and not again for each of them.
 struct Doubts<'a> {
     cells: &'a BTreeSet<CellKey>,
@@ -655,6 +682,8 @@ pub struct Walking {
     of_all: Vec<CellEvent>,
     /// What came to be stored.
     far: Vec<CellEvent>,
+    /// What came for a merge much later ([`Cells::ask_real`]).
+    real: Vec<CellEvent>,
     /// For each player who stores this one's places, the cells that they don't have as they are here ([`Walking::stored`]).
     unstored: Vec<BTreeSet<CellKey>>,
     trail: Option<Trail>,
@@ -703,6 +732,9 @@ pub struct Walking {
     of_own: Vec<(MemberKey, u32, Frame, Zone, Vec<CellAsk>)>,
     /// The whole domain for somebody who starts, while it is put together ([`Walking::give_all`]).
     making: Vec<MakesAll>,
+    /// From before which frame a state of the whole domain is wanted, for what this player's version is merged from later, and that once there is one.
+    base_before: Option<Frame>,
+    base: Option<pe_seams::returning::Common>,
     /// As of which frames somebody was given the whole domain, lately.
     gave_all: VecDeque<Frame>,
     /// What it takes to say what has changed lately, for whoever is given that ([`Walking::can_tell`]).
@@ -1758,6 +1790,12 @@ impl Walking {
         self.old_copies.get(cell).filter(|old| old.beside.is_some()).map(|old| old.used)
     }
 
+    /// As if this player had come to be in doubt about this cell.
+    #[cfg(test)]
+    pub(crate) fn doubts_for_test(&mut self, cell: CellKey) {
+        self.doubt.insert(cell);
+    }
+
     /// As if an older copy had stood in this cell since the beginning, and nobody had used it.
     #[cfg(test)]
     pub(crate) fn stands_from_the_start(&mut self, cell: CellKey) {
@@ -2170,6 +2208,7 @@ impl Walking {
         }
         self.follow(s, &*replica, &*agree);
         self.give_made(s, &*replica, agree, cells);
+        self.look_for_base(s, replica);
         let ends = replica.ends();
         let over = |m: &MemberKey| ends.of(m).last().is_some_and(|g| g.again.is_none());
         self.over = s.linked.iter().copied().filter(over).collect();
@@ -2231,10 +2270,12 @@ impl Walking {
                     let who = crate::leave::player(from);
                     crate::out!("regions: the answer of {who} as of frame {} doesn't fit together: {why}", at.0);
                 }
-                CellEvent::Wanted { asker, re, zone, cells: asks, far: true, .. } => {
-                    self.give_to_store(s, (asker, re), (&zone, &asks), replica, agree, cells);
+                CellEvent::Wanted { asker, re, at, zone, cells: asks, old, far: true, most, .. } => {
+                    let merges = old.then_some((at, most));
+                    self.give_to_store(s, (asker, re, merges), (&zone, &asks), replica, agree, cells);
                 }
                 CellEvent::Far { .. } => self.far.push(e),
+                CellEvent::Real { .. } => self.real.push(e),
                 CellEvent::Wanted { asker, re, at, zone, cells: asks, only_hashes: false, old: false, .. }
                     if s.ended.is_some_and(|last| at <= last) && !asks.iter().any(|a| a.cell == EVERYTHING) =>
                 {
@@ -2343,13 +2384,13 @@ impl Walking {
                         // This player's own is newer than any that is kept elsewhere.
                         if alone && self.had_later(s, &cell, &*replica) {
                             self.later.insert(cell);
-                            self.handed.want(cell, s.now);
+                            self.look_for(s, cell, replica.frame(), cells);
                         } else if alone && !silent {
                             self.mine.insert(cell, at);
                         }
                     } else if alone {
                         // Somebody slow has it, as it was when their part ended, or the newest older copy counts.
-                        self.handed.want(cell, s.now);
+                        self.look_for(s, cell, replica.frame(), cells);
                     } else if let (Some(e), Some(zone), Some(trail)) = (&mut self.elsewhere, zone, &self.trail) {
                         let (present, steps_before, over) = (replica.frame(), s.steps_before, &self.over);
                         // The cells in it of which others may have a newer copy stay out.
@@ -2451,6 +2492,13 @@ impl Walking {
         let brought = self.handed.bring(replica, s.steps_before, s.now, &is_own, &far);
         let handed::Brought { starts, woke, older, stand, stay, own, line } = brought;
         self.said.extend(line);
+        let began = |s: &Start| match s {
+            Start::Copy { cell, .. } => *cell,
+            Start::Empty { lowest, .. } => *lowest,
+        };
+        self.handed.went_on(&starts.iter().map(began).collect::<Vec<_>>(), true, s.now);
+        self.handed.went_on(stand.iter().map(|(c, ..)| c), false, s.now);
+        self.said.append(&mut self.handed.say_waited(s.now));
         if let Some((places, (things, deleted), first, right)) = older {
             self.said.push(format!(
                 "regions: {places} places went on from an older copy with {things} things in them, {deleted} of which were deleted since; the first of level {} at {:?}, right up to {}",
@@ -2497,6 +2545,8 @@ impl Walking {
             let told = |c: &CellKey| trail.as_ref().and_then(|t| e.as_of(c, t)).unwrap_or_default();
             let from = |w: &Stood| Frame(w.step.saturating_sub(s.steps_before)).max(told(&w.cell)).min(present);
             let stand: Vec<_> = stood.iter().map(|w| (w.cell, Some((from(w), Some(w.hash))), Some(w.step))).collect();
+            self.handed.went_on(&starts.iter().map(began).collect::<Vec<_>>(), true, s.now);
+            self.handed.went_on(stood.iter().map(|w| &w.cell), false, s.now);
             self.came_from_file(&came, &stood);
             self.began(&starts);
             self.starts.extend(starts);
@@ -2965,48 +3015,14 @@ impl Walking {
         let asks = [CellAsk::ALL];
         let wanted =
             Wanted { asker, at, cells: &asks, zone: &zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
-        // Something else is about to go in here.
-        let later = s.behind.is_some() || self.waits;
-        let state = replica.part_at(at).filter(|_| !later);
-        let news = state.map(|(_, state)| self.lately.changed(&*state)).unwrap_or_default();
         // Only of whoever is heard again: of somebody who is away nothing later is in it either, and of an old game nobody has more.
         let returns = |h: &pe_seams::holding::HeldBack| {
             matches!(h.again, Some(Some(_))) && h.count > 0 && h.first.is_some_and(|f| f < at)
         };
         let lacks = agree.holds_back().is_some_and(|h| h.held_back().iter().any(returns));
-        let making = match (&self.trail, replica.walks()) {
-            (Some(trail), Some(walks)) if !later => {
-                let whole = walks.is_whole();
-                let (doubt, untold) = (Doubts::of(&self.doubt), trail.untold(&s.me, s.all, at));
-                let copies: BTreeSet<CellKey> = self.old_copies.keys().copied().collect();
-                let copies = Doubts::of(&copies);
-                let cell = |c: &CellKey, since: Frame| {
-                    !whole && (copies.has(c) || doubt.has(c) || trail.is_old(c, &s.me, s.all, (since, at)))
-                };
-                let cube = |c: &CellKey, since: Frame| {
-                    !whole && (copies.are_in(c) || doubt.are_in(c) || untold.is_old_in(c, since))
-                };
-                let floors = s.all.ranges().filter_map(|(_, r)| Some(r.centres()?.floor()));
-                let named = self.doubt.iter().chain(self.old_copies.keys()).map(|c| c.level);
-                let floor = floors.chain(named).min().unwrap_or(ORDINARY);
-                let cut = |named: usize, word: Frame| {
-                    let who = crate::leave::player(asker);
-                    crate::err!(
-                        "regions: much of the domain may be old for {who}, so {named} places are named, most of them large; the oldest word still owed is as of frame {}",
-                        word.0
-                    );
-                };
-                let old = MayBeOld { cell: &cell, cube: &cube, before: trail.old_before(), floor, cut: &cut };
-                // That very state is kept to compare with ([`Self::gave_all`]).
-                let began = std::time::Instant::now();
-                let making = walks.give_all(&wanted, old, (s.me, at), news, lacks);
-                let (who, took) = (crate::leave::player(asker), began.elapsed().as_secs_f64() * 1e3);
-                crate::out!("regions: what may be old for {who} was looked up in {took:.1} ms");
-                making
-            }
-            _ => Err(Gives { at, ..Gives::none(1, Says::NotYet) }),
-        };
+        let making = self.begin_all(s, &wanted, lacks, replica).map(|(make, _)| make);
         if making.is_ok() && !self.gave_all.contains(&at) {
+            // That very state is kept to compare with ([`Self::gave_all`]).
             self.gave_all.push_back(at);
             self.gave_all.drain(..self.gave_all.len().saturating_sub(16));
         }
@@ -3034,6 +3050,107 @@ impl Walking {
             }
         };
         self.hand_all(s, &wanted, re, gave, &*replica, agree, cells);
+    }
+
+    /// The whole domain as this machine has it as of that frame, for whoever starts from it ([`Walks::give_all`]). What may be old here is looked up now, and the rest is made on whatever thread. With it all
+    /// that it names as old.
+    fn begin_all(
+        &self,
+        s: &Step<'_>,
+        wanted: &Wanted<'_>,
+        lacks: bool,
+        replica: &mut dyn Replica,
+    ) -> Result<(Making, Vec<Named>), Gives> {
+        let at = wanted.at;
+        // Something else is about to go in here.
+        let later = s.behind.is_some() || self.waits;
+        let state = replica.part_at(at).filter(|_| !later);
+        let news = state.map(|(_, state)| self.lately.changed(&*state)).unwrap_or_default();
+        match (&self.trail, replica.walks()) {
+            (Some(trail), Some(walks)) if !later => {
+                let whole = walks.is_whole();
+                let (doubt, untold) = (Doubts::of(&self.doubt), trail.untold(&s.me, s.all, at));
+                let copies: BTreeSet<CellKey> = self.old_copies.keys().copied().collect();
+                let copies = Doubts::of(&copies);
+                let all = std::cell::RefCell::new(Vec::new());
+                let cell = |c: &CellKey, since: Frame| {
+                    !whole && (copies.has(c) || doubt.has(c) || trail.is_old(c, &s.me, s.all, (since, at)))
+                };
+                let cube = |c: &CellKey, since: Frame| {
+                    !whole && (copies.are_in(c) || doubt.are_in(c) || untold.is_old_in(c, since))
+                };
+                let floors = s.all.ranges().filter_map(|(_, r)| Some(r.centres()?.floor()));
+                let named = self.doubt.iter().chain(self.old_copies.keys()).map(|c| c.level);
+                let floor = floors.chain(named).min().unwrap_or(ORDINARY);
+                let cut = |named: usize, word: Frame| {
+                    let who = crate::leave::player(wanted.asker);
+                    crate::err!(
+                        "regions: much of the domain may be old for {who}, so {named} places are named, most of them large; the oldest word still owed is as of frame {}",
+                        word.0
+                    );
+                };
+                let named = |c: CellKey, within: bool, upto: Frame, guess: bool| {
+                    all.borrow_mut().push((c, within, upto, guess))
+                };
+                let old =
+                    MayBeOld { cell: &cell, cube: &cube, before: trail.old_before(), floor, cut: &cut, named: &named };
+                let began = std::time::Instant::now();
+                let making = walks.give_all(wanted, old, (s.me, at), news, lacks);
+                let (who, took) = (crate::leave::player(wanted.asker), began.elapsed().as_secs_f64() * 1e3);
+                crate::out!("regions: what may be old for {who} was looked up in {took:.1} ms");
+                making.map(|make| (make, all.take()))
+            }
+            _ => Err(Gives { at, ..Gives::none(1, Says::NotYet) }),
+        }
+    }
+
+    /// A state of the whole domain from before that frame is wanted, the newest there is; `None`: not any more.
+    pub fn wants_base(&mut self, before: Option<Frame>) {
+        self.base_before = before;
+        if before.is_none() {
+            self.base = None;
+        }
+    }
+
+    pub fn take_base(&mut self) -> Option<pe_seams::returning::Common> {
+        self.base.take()
+    }
+
+    fn look_for_base(&mut self, s: &Step<'_>, replica: &mut dyn Replica) {
+        let Some(before) = self.base_before.take() else { return };
+        // Nothing of what is given goes by it.
+        let Some(centres) = pe_seams::presence::Centres::of(Pos::ORIGIN, ORDINARY) else { return };
+        let zone = Zone { centres, cells: 0 };
+        let (asks, frames) = ([CellAsk::ALL], replica.parts_held());
+        for (at, _) in frames.into_iter().rev().filter(|(f, _)| *f <= before) {
+            let wanted = Wanted {
+                asker: s.me,
+                at,
+                cells: &asks,
+                zone: &zone,
+                guessed: &[],
+                only_hashes: false,
+                alone: true,
+                most: 0,
+            };
+            // It is from before the first of all who are apart, so nothing that is held back belongs before it ([`pe_seams::GoesOn::lacks`]).
+            let Ok((making, named)) = self.begin_all(s, &wanted, false, replica) else { continue };
+            let Some(world) = replica.walks().and_then(|w| w.snapshot_at(at)) else { continue };
+            let Some(trail) = &self.trail else { return };
+            let (old, old_from) = old_in(&named, trail, &s.me, at);
+            // Made once, by whoever needs it first.
+            let made = std::sync::Mutex::new((Some(making), None::<Arc<Vec<u8>>>));
+            let pack = move || {
+                let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(make) = made.0.take() {
+                    made.1 = base_bytes(make()).map(Arc::new);
+                }
+                made.1.as_ref().map(|b| b.to_vec())
+            };
+            self.base =
+                Some(pe_seams::returning::Common { at, old: old.into(), old_from, pack: Arc::new(pack), world });
+            return;
+        }
     }
 
     #[expect(clippy::too_many_arguments, reason = "an answer, and all it takes")]
@@ -3196,10 +3313,13 @@ impl Walking {
     /// **Not while somebody who was cut off is heard again and isn't put together with this player yet.** What is here is still the world of one side, up to the present, and what the others did meanwhile isn't in it. Whoever asks
     /// may be done with that already: they would take it for the newest there is, and this player in turn would take it back from them (case 44: a box that both had made was gone for all,
     /// @provenance-eng). Whoever was cut off themselves is given it: they know whose world it is.
+    ///
+    /// `merges`: it is for a merge much later ([`Cells::ask_real`]), as of that frame if there still is a state of it, and with about so many bytes. Only what is certain here is given then, and it says nothing of what
+    /// whoever asks has in the running world.
     fn give_to_store(
         &mut self,
         s: &Step<'_>,
-        (asker, re): (MemberKey, u32),
+        (asker, re, merges): (MemberKey, u32, Option<(Frame, usize)>),
         (zone, asks): (&Zone, &[CellAsk]),
         replica: &mut dyn Replica,
         agree: &mut dyn Agreement,
@@ -3217,40 +3337,57 @@ impl Walking {
             self.hand(s, &wanted, re, gave, &*replica, agree, cells);
             return;
         }
-        self.is_asked(s, asker, asks, &|m, c| cells.said_not_yet(m, c), &mut |w, cell, within| {
-            w.has_whole(s, (cell, within), &mut *replica)
-        });
+        if merges.is_none() {
+            self.is_asked(s, asker, asks, &|m, c| cells.said_not_yet(m, c), &mut |w, cell, within| {
+                w.has_whole(s, (cell, within), &mut *replica)
+            });
+        }
+        let (then, most) = merges.unwrap_or_default();
         let (present, trail) = (replica.frame(), self.trail.as_ref());
         let (doubt, old) = (&self.doubt, &self.old_copies);
-        let gone = replica.walks().map(|w| w.gone_from(s.horizon)).unwrap_or_default();
-        // The same judgment as for what this machine names, where the state has one of its own.
-        let by_itself = replica.walks().is_some_and(|w| w.says_what_is_old(s.horizon));
-        // An older copy that stands in where nobody is counts for this player's world, so it is named to everybody. Before all begin anew it isn't given, since somebody may have the real place. From then on it is a version like
-        // any other ([`Old::counts_since`]): with it named and never given, whoever had lost that place asked for it for good, and nothing settled for either of them (`1355p6`).
-        let anew = crate::api::snapshot_of(&*replica).and_then(|w| Some(w.anew()?.from)).filter(|f| *f <= s.horizon);
-        let sure = |c: &CellKey, since: Frame| {
-            let is_old = |t: &Trail| match by_itself {
-                true => t.was_undone(c, &s.me, s.all, since),
-                false => t.is_old(c, &s.me, s.all, (since, present)),
+        let give = |horizon: Frame, given: &[CellAsk], replica: &mut dyn Replica| {
+            // An older copy that stands in where nobody is counts for this player's world, so it is named to everybody. Before all begin anew it isn't given, since somebody may have the real place. From then on it is a version like
+            // any other ([`Old::counts_since`]): with it named and never given, whoever had lost that place asked for it for good, and nothing settled for either of them (`1355p6`).
+            let anew = crate::api::snapshot_of(&*replica).and_then(|w| Some(w.anew()?.from)).filter(|f| *f <= horizon);
+            let walks = replica.walks()?;
+            let gone = walks.gone_from(horizon);
+            // The same judgment as for what this machine names, where the state has one of its own.
+            let by_itself = walks.says_what_is_old(horizon);
+            let sure = |c: &CellKey, since: Frame| {
+                let is_old = |t: &Trail| match by_itself {
+                    true => t.was_undone(c, &s.me, s.all, since),
+                    false => t.is_old(c, &s.me, s.all, (since, present)),
+                };
+                let is_right = match old.get(c) {
+                    Some(o) => o.counts_since(anew),
+                    None => !doubt.contains(c),
+                };
+                is_right && !gone.contains(c) && trail.is_some_and(|t| !is_old(t))
             };
-            let is_right = match old.get(c) {
-                Some(o) => o.counts_since(anew),
-                None => !doubt.contains(c),
-            };
-            is_right && !gone.contains(c) && trail.is_some_and(|t| !is_old(t))
+            Some(walks.give_to_store((asker, horizon, most), given, zone, &sure))
         };
         // What came here as a guess nobody gets from here: it may be older than what they have, and is as of now all the same.
-        let guess = |a: &CellAsk| self.came_as_guess(a);
-        let given: Vec<CellAsk> = asks.iter().copied().filter(|a| !guess(a)).collect();
-        let Some(mut gave) = replica.walks().map(|w| w.give_to_store((asker, s.horizon), &given, zone, &sure)) else {
-            return;
+        let mut given: Vec<CellAsk> = asks.iter().copied().filter(|a| !self.came_as_guess(a)).collect();
+        let is_given = |g: &Gives| g.says.iter().any(|says| matches!(says, Says::Here(_)));
+        // For a merge as of the frame that it starts from, if it can still be had.
+        let as_of_then = match then {
+            Frame(0) => None,
+            then => give(then.min(s.horizon), &given, &mut *replica).filter(|g| g.at == then && is_given(g)),
         };
+        let Some(mut gave) = as_of_then.or_else(|| give(s.horizon, &given, &mut *replica)) else { return };
+        let guessed = |says: &Says| matches!(says, Says::Guess(_));
+        if merges.is_some() && gave.says.iter().any(guessed) {
+            // A guess is of no use to them, and its bytes would be among the others'.
+            let sure = given.iter().zip(&gave.says).filter(|(_, says)| !guessed(says)).map(|(a, _)| *a);
+            given = sure.collect();
+            let Some(again) = give(gave.at, &given, &mut *replica) else { return };
+            gave = again;
+        }
         if given.len() < asks.len() {
-            let mut said = std::mem::take(&mut gave.says).into_iter();
-            gave.says = asks
-                .iter()
-                .map(|a| if guess(a) { Says::NotYet } else { said.next().unwrap_or(Says::NotYet) })
-                .collect();
+            let mut said = given.iter().zip(std::mem::take(&mut gave.says)).peekable();
+            // In the order asked.
+            let word = |a: &CellAsk| said.next_if(|(g, _)| *g == a).map_or(Says::NotYet, |(_, says)| says);
+            gave.says = asks.iter().map(word).collect();
         }
         let at = gave.at;
         let wanted = Wanted { asker, at, cells: asks, zone, guessed: &[], only_hashes: false, alone: true, most: 0 };
@@ -3266,6 +3403,18 @@ impl Walking {
             #[cfg(test)]
             self.far_said.extend(cells.iter().map(|(a, says)| (*from, a.cell, *says)));
             out.push((e, signed));
+        }
+        out
+    }
+
+    /// What came for a merge much later ([`Cells::ask_real`]). Only what is signed by whom it is from has any places.
+    pub fn take_real(&mut self, s: &Step<'_>, agree: &mut dyn Agreement) -> Vec<crate::home::real::Came> {
+        let mut out = Vec::new();
+        for e in std::mem::take(&mut self.real) {
+            let CellEvent::Real { from, at, zone, cells, proof, arrival } = e else { continue };
+            let signed = Self::signed(s, &from, (at, &zone), &cells, proof.as_ref(), agree);
+            let rest = proof.as_ref().map_or(Hash::ZERO, |p| p.rest);
+            out.push(crate::home::real::Came { from, at, signed, says: cells, zone, rest, bytes: arrival });
         }
         out
     }
@@ -3639,6 +3788,15 @@ impl Walking {
             let who = crate::leave::player(from.0);
             self.said.push(format!("regions: {who} gave an older copy as of frame {} wrongly: {why:?}", came.at.0));
         }
+    }
+
+    /// Nobody gives this cell as it is now: it is looked for among older copies. For the log it counts as lacking since it was wanted and this player was there.
+    fn look_for(&mut self, s: &Step<'_>, cell: CellKey, present: Frame, cells: &Cells) {
+        let there = s.all.present(&s.me, &cell).unwrap_or(present);
+        let came = s.now.plus_nanos(-((present.0.saturating_sub(there.0) * 1_000_000_000 / u64::from(s.hz)) as i64));
+        let since = cells.wanted_since(&cell).unwrap_or(s.now).max(came);
+        let unsaid = || cells.unsaid(&cell).into_iter().map(|(m, _, not_yet)| (m, not_yet)).collect();
+        self.handed.want_since(cell, s.now, || waited::Waited::after_all(since, unsaid(), s.now));
     }
 
     /// Whether somebody who is waited for may have this cell.
@@ -4018,6 +4176,10 @@ impl Walking {
         let secs = |f: Frame| Duration::from_secs((present.0 - f.0) / u64::from(s.hz));
         let anew_for = self.began_anew(&world, present).map(secs);
         let own = Own { here: &here, soon: &soon, older: &older, lacks: &lacks, owes: &owes, anew_for };
+        handed.count_waits(s.now, &|c| {
+            let waits = |(m, since, _): &(MemberKey, HostTime, bool)| self.is_waited_for(s, m, *since, c);
+            cells.unsaid(c).into_iter().filter(waits).map(|(m, _, not_yet)| (m, not_yet)).collect()
+        });
         let next = handed.look(&at, &own);
         if let Some((c, m, last)) =
             next.waits.first().filter(|_| self.said_who_owes.is_none_or(|t| s.now >= t.plus(OWES_SAID)))
@@ -4165,6 +4327,7 @@ impl Walking {
             }
         }
         if !nothing.is_empty() && replica.walks().is_some_and(|w| w.stands_empty(&nothing, as_of)) {
+            self.handed.went_on(&nothing, false, s.now);
             self.handed.begun(&nothing);
             self.stand_in(nothing.into_iter().map(|c| (c, None, None)).collect(), &mut *replica);
         }
@@ -4174,6 +4337,7 @@ impl Walking {
             // From when somebody came, or as soon after that as can still be stepped.
             let mut put = |at: Frame| places.empty_place(&all, at).is_some_and(|p| places.put_in(p).is_ok());
             if put(from) || put(present) {
+                self.handed.went_on(&all, true, s.now);
                 self.handed.begun(&all);
                 starts.extend(all.iter().map(|&lowest| Start::Empty { lowest, size: [1; 3] }));
             }

@@ -504,6 +504,10 @@ impl Replica for Timed<'_> {
         self.inner.module(hash)
     }
 
+    fn modules(&self) -> Vec<(Hash, Bytes)> {
+        self.inner.modules()
+    }
+
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         self.inner.script_notes()
     }

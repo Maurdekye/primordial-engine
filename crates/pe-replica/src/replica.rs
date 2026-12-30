@@ -14165,6 +14165,10 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
         self.runner.as_ref().and_then(|r| r.module(hash))
     }
 
+    fn modules(&self) -> Vec<(Hash, Bytes)> {
+        self.runner.as_ref().map_or_else(Vec::new, |r| r.modules())
+    }
+
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         let faults = self.runner.as_ref().map(|r| r.faults()).unwrap_or_default();
         let no_room = self.runner.as_ref().map(|r| r.no_room()).unwrap_or_default();
