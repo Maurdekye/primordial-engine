@@ -46,7 +46,7 @@ pub struct Version {
     pub id: VersionId,
 }
 
-fn hex(b: &[u8]) -> String {
+pub(super) fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -151,6 +151,8 @@ pub struct Listed {
     /// How many bytes its folder takes.
     pub bytes: u64,
     pub health: Health,
+    /// Whether this player's own can be merged later.
+    pub later: super::apart::Later,
 }
 
 /// What a version's file was when it was last read whole, so that a list costs a look at each file: its time and length.
@@ -272,6 +274,12 @@ impl Versions {
         Ok(n)
     }
 
+    /// The folders of this domain's, each with its id.
+    pub(super) fn of_domain(&self, domain: &[u8; 16]) -> Vec<([u8; 16], PathBuf)> {
+        let all = self.folders().map(|f| f.0).unwrap_or_default();
+        all.into_iter().filter(|v| v.domain == *domain).map(|v| (v.id.0, self.folder(&v))).collect()
+    }
+
     /// All saved versions, newest first. One whose settings can't be read isn't left out: it is listed as `Lost`.
     pub fn list(&self) -> io::Result<Vec<Listed>> {
         let mut out = Vec::new();
@@ -294,6 +302,7 @@ impl Versions {
                 about: about.unwrap_or(none),
                 bytes,
                 health,
+                later: super::apart::later(&dir),
             });
         }
         out.sort_by(|a, b| b.about.saved.cmp(&a.about.saved).then(a.version.cmp(&b.version)));
@@ -378,6 +387,38 @@ impl Versions {
         self.create_with(settings, about, built, snap, physics, &[])
     }
 
+    /// The same with what this player's own version is merged from later ([`super::apart`]) beside it. `apart`: that, or whether there is none since they came in after the others had parted. Whether it is there: not if there is nothing to write. If the disk doesn't take it, nothing is saved
+    /// at all, so that whoever was to go stays, and it is tried again.
+    pub fn create_own(
+        &self,
+        settings: &Settings,
+        about: About,
+        built: (LineId, u64),
+        snap: &Arc<WorldSnapshot>,
+        physics: Option<&Arc<Keyframe>>,
+        apart: Result<&super::apart::Parts, bool>,
+    ) -> io::Result<(Keeper, bool)> {
+        if let Ok(parts) = apart {
+            let writes = |dir: &Path| parts.write(&dir.join(super::apart::FILE), snap);
+            match self.create_beside(settings, about.clone(), built, snap, physics, &writes) {
+                Ok(keeper) => return Ok((keeper, true)),
+                // What can't be put together today can't be in a minute either ([`super::apart::Parts::write`]).
+                Err(e) if e.kind() == io::ErrorKind::Other => {
+                    crate::err!(
+                        "versions: with what it is merged from later it couldn't be saved ({e}): once more without that"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if apart.is_ok() || apart.is_err_and(|came_after| !came_after) {
+            return Ok((self.create(settings, about, built, snap, physics)?, false));
+        }
+        let says = super::apart::says_came_after()?;
+        let beside = [(super::apart::FILE, &says[..])];
+        Ok((self.create_with(settings, about, built, snap, physics, &beside)?, false))
+    }
+
     /// The same with `files` beside it, by name.
     pub(super) fn create_with(
         &self,
@@ -387,6 +428,21 @@ impl Versions {
         snap: &Arc<WorldSnapshot>,
         physics: Option<&Arc<Keyframe>>,
         files: &[(&str, &[u8])],
+    ) -> io::Result<Keeper> {
+        self.create_beside(settings, about, built, snap, physics, &|dir| {
+            files.iter().try_for_each(|(name, bytes)| super::atomic_write(&dir.join(name), bytes))
+        })
+    }
+
+    /// The same with whatever `more` writes into the folder.
+    fn create_beside(
+        &self,
+        settings: &Settings,
+        about: About,
+        built: (LineId, u64),
+        snap: &Arc<WorldSnapshot>,
+        physics: Option<&Arc<Keyframe>>,
+        more: &dyn Fn(&Path) -> io::Result<()>,
     ) -> io::Result<Keeper> {
         let domain = settings.domain.ok_or_else(|| io::Error::other("the domain has no lasting id"))?;
         let mut id = [0; 16];
@@ -399,9 +455,7 @@ impl Versions {
             let lock = store.try_lock()?.ok_or_else(in_use)?;
             let mut running = Running::new(&store, built)?;
             let wrote = running.save(&store, snap, physics, false)?;
-            for (name, bytes) in files {
-                super::atomic_write(&part.join(name), bytes)?;
-            }
+            more(&part)?;
             let about = About { saved: unix_s(), missing: wrote.map_or(0, |w| w.missing), ..about };
             // Nobody gets into a copy by what was set for another world (design, 6): it is Private, with nobody invited.
             let mut settings =
@@ -535,6 +589,8 @@ impl Keeper {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use pe_seams::{Frame, Hash, Pos};
     use pe_world::World;
     use pe_world::components::Who;
@@ -641,6 +697,45 @@ mod tests {
         assert_eq!(all.list().unwrap(), []);
         assert_eq!(files(&dir.join("domains").join("saved")), []);
         assert_eq!(files(home.dir()), before, "the home's files are as they were");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A room that comes with the game, and not only a home, can be saved as a version and opens again with all that is solid in it: whoever is sent out of one has built there (the user, 2026-12-28). Red with
+    /// one of its objects taken for scenery and left out.
+    #[test]
+    fn a_room_that_comes_with_the_game_opens_again_as_a_version() {
+        use pe_world::components::ids;
+        use pe_world::preset::{Preset, Session, m1_session};
+        let dir = temp("rooms");
+        let all = Versions::beside(&dir.join("identity.key"));
+        let solids = |w: &World| {
+            let mut all: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+            w.store().rows(ids::COLLIDER).for_each(|(_, row)| *all.entry(row.to_vec()).or_default() += 1);
+            all
+        };
+        for preset in [Preset::BallPit { balls: 20 }, Preset::Plane, Preset::Tower, Preset::Gym, Preset::Mercaz] {
+            let of = Session {
+                seed: 5,
+                origin: Pos::ORIGIN,
+                preset,
+                line: LINE,
+                rate: pe_seams::SimRate::DEFAULT,
+                gravity: [0.0, -9.81, 0.0],
+                agree: vec![0; 32],
+                members: Vec::new(),
+            };
+            let room = m1_session(&of, pe_world::BlobStore::default()).expect("a room");
+            let about = About { whose: Whose::Own, people: Vec::new(), merging: false, ..about() };
+            let kept = all.create(&settings(), about, (LINE, 5), &room.snapshot(Frame(0)), None).unwrap();
+            let v = kept.version;
+            drop(kept);
+            let (content, _, health) = all.open(&v).unwrap();
+            assert_eq!(health, Health::Whole);
+            let (was, is) = (solids(&room), solids(&world(&content)));
+            assert!(!was.is_empty(), "{preset:?}: it tests nothing");
+            let gone: usize = was.iter().map(|(row, n)| n.saturating_sub(is.get(row).copied().unwrap_or(0))).sum();
+            assert_eq!(gone, 0, "{preset:?}: of {} solid things", was.values().sum::<usize>());
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

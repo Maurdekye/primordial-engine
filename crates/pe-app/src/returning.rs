@@ -38,6 +38,7 @@ use pe_seams::{
 };
 use pe_world::presence::{Copied, Started};
 
+use crate::home::apart::Gathered;
 use crate::their_world::{SOON, Theirs};
 use crate::walking::{Awaited, Guessed, Join, OnceMore, Step, Walking, has_since};
 
@@ -538,7 +539,7 @@ const TOLD_NOT_YET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// This player's world as it was just before others' actions were taken into it, for their own versions if they go to the others' world after all ([`crate::way_out`]). From there on the running one is of
 /// both, and may be minutes behind.
-pub struct OwnWorld<T = crate::api::ToSave> {
+pub struct OwnWorld<T = crate::home::apart::Own> {
     /// Before the first return: what that may have left out is in this alone.
     first: Option<T>,
     /// Before the last one since they parted once more: with what this player did by themselves the second time.
@@ -554,20 +555,6 @@ impl<T> Default for OwnWorld<T> {
 }
 
 impl<T: Clone> OwnWorld<T> {
-    /// Others' actions are about to go into the `running` world. A job for places alone takes in nobody's: then nothing of this player's is held back anywhere, and what is kept would only grow old.
-    /// `whole`: those of whom all goes in.
-    fn goes_in(
-        &mut self,
-        log: &dyn pe_seams::holding::HoldsBack,
-        whole: &[MemberKey],
-        running: impl FnOnce() -> Option<T>,
-    ) {
-        let apart: Vec<MemberKey> = log.held_back().iter().filter(|h| h.again.is_some()).map(|h| h.who).collect();
-        if !apart.is_empty() {
-            self.keeps(running, apart.iter().any(|k| !whole.contains(k)));
-        }
-    }
-
     /// `still`: somebody is still apart from this player after that, so what they do from here on is their own again.
     pub(crate) fn keeps(&mut self, running: impl FnOnce() -> Option<T>, still: bool) {
         if self.first.is_none() {
@@ -629,9 +616,86 @@ impl ToldNotYet {
     }
 }
 
+/// Others' actions are about to go into this player's world. Whether it is to be kept as it is before that: `None` if not. A job for places alone takes in nobody's: then nothing of this player's is held
+/// back anywhere, and what is kept would only grow old. `whole`: those of whom all goes in. If so, whether somebody is still apart after it.
+fn still_apart(log: &dyn HoldsBack, whole: &[MemberKey]) -> Option<bool> {
+    let apart: Vec<MemberKey> = log.held_back().iter().filter(|h| h.again.is_some()).map(|h| h.who).collect();
+    (!apart.is_empty()).then(|| apart.iter().any(|k| !whole.contains(k)))
+}
+
+/// The log of a world that goes on without somebody.
+struct GoesOn {
+    common: pe_seams::returning::Common,
+    began_with: Holds,
+    acts: Gathered,
+    out: BTreeSet<MemberKey>,
+}
+
+/// Somebody of whom all is in here that they had done.
+struct AllIn {
+    /// Since when they were a member then.
+    since: Option<Frame>,
+    /// That they leave was among it, so nothing of that game of theirs comes any more.
+    left: bool,
+    /// It is written down that they have gone ([`crate::home::kept::has_all_of`]).
+    told: bool,
+}
+
+/// The stamp of the last action of `who`'s that is here, of those from before `below`.
+fn last_of(log: &dyn pe_seams::holding::HoldsBack, who: &MemberKey, below: Option<Frame>) -> Option<Frame> {
+    let below = below.unwrap_or(Frame(u64::MAX));
+    let of = |(chain, to): (pe_seams::ChainId, u64)| log.stamp_from(&chain, log.last_place(&chain, to, below)?);
+    log.chains_of(who).into_iter().filter_map(of).filter(|f| *f < below).max()
+}
+
+/// How soon it is asked again for the last state that both sides had, if it couldn't be said.
+const COMMON_AGAIN: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 pub struct Returning {
     own: OwnWorld,
+    /// The last state that both sides had, held here from the parting on until all of it is over: a joining or a new beginning lets go of it, and a version that is saved after that couldn't be merged any more.
+    /// One for both versions of [`OwnWorld`]: from it on all actions are saved, whichever side they are of.
+    common: Option<pe_seams::returning::Common>,
+    /// What this world held as of that.
+    began_with: Holds,
+    /// The session's record, for whoever puts the two together in another game.
+    record: Vec<u8>,
+    common_next: Option<HostTime>,
+    /// It has to be from before this frame, or as of it: this world was stepped otherwise from there on after one was taken, or while one was asked for.
+    common_upto: Option<Frame>,
+    /// Whose part of the world had ended where when that was looked at last.
+    common_ends: Option<Ends>,
+    /// This player leaves, and an admin on their side keeps it: nothing of it stays with them ([`Self::leaves`]).
+    keeps_none: bool,
+    /// All that was done since.
+    acts: Gathered,
+    /// Whoever was apart since then, and since when they were a member: a later one is another game of theirs.
+    went: BTreeMap<MemberKey, Option<Frame>>,
+    /// Those of them who aren't missing anything here any more, since a return with all of theirs went in.
+    all_in: BTreeMap<MemberKey, AllIn>,
+    /// Who was away as [`Self::who_is_apart`] was told last.
+    away: BTreeSet<MemberKey>,
+    /// This player is an admin, as [`Self::gathers`] was told last.
+    admin: bool,
+    /// This player came in after the others had parted, so there is no state that both sides had ([`pe_seams::returning::Returns::shares_what_was`]).
+    came_after: bool,
+    /// The world as it goes on without somebody who went out from it, or never came back, for whoever puts the two together later (`103-saved-to-merge-later.md`, 1 and 2).
+    goes_on: Option<GoesOn>,
+    /// Those for whom an earlier session of this domain was kept here already: this one is too, from its beginning on.
+    goes_on_for: Vec<MemberKey>,
+    /// A state is asked for that.
+    asked: Option<HostTime>,
+    /// What this PC has of this domain that was never put together with the others' world, as its game began.
+    unmerged: Vec<(MemberKey, crate::home::kept::Unmerged)>,
+    /// They read that their drive is full ([`Self::says_full`]).
+    told_full: bool,
+    /// Who checks a signature of what was fetched for a log, in a test. `None`: as any.
+    by: Option<std::sync::Arc<dyn pe_seams::Verifier>>,
+    /// Where that is, and the domain.
+    of_domain: Option<(std::path::PathBuf, [u8; 16])>,
+    /// Whether whoever this game has a link to has something like that, by what their game says.
+    has_left: BTreeMap<MemberKey, bool>,
     /// Who asks for the notes of this player and was told "not yet".
     told_not_yet: BTreeMap<MemberKey, ToldNotYet>,
     course: Option<Course>,
@@ -672,7 +736,7 @@ pub struct Returning {
     /// Nor is whoever gave nothing for all of [`WITHIN`], in this return: with each thing that is lacked after that it would take as long again.
     mute: BTreeSet<MemberKey>,
     /// Those whose histories this return is made of, and from when on each of them is in another world than before, if they ever went over to one: as the return was planned.
-    made_of: BTreeMap<MemberKey, Option<Frame>>,
+    made_of: BTreeMap<MemberKey, BTreeSet<Frame>>,
     /// Those of them whose part has ended and who aren't in another world yet, each with since when that is known here.
     leaving: BTreeMap<MemberKey, HostTime>,
     /// Who has gone over to another world, and from when on they are in it, as of the last look.
@@ -749,9 +813,14 @@ fn newest(me: MemberKey, trail: Option<&Trail>, gone: impl Fn(&MemberKey) -> boo
     Newest::by(move |(cube, within), since, at| trail.is_newest((cube, *within), &me, (since, at), &gone))
 }
 
-/// From when on `who` counts again after the last end of their part ([`pe_seams::statement::Gap::again`]).
+/// From when on `who` counts again after an end of their part ([`pe_seams::statement::Gap::again`]), the newest of them. The last end needn't have it: its part may still be over.
 fn went_over(ends: &Ends, who: &MemberKey) -> Option<Frame> {
-    ends.of(who).last()?.again
+    went_over_at(ends, who).last().copied()
+}
+
+/// All of them.
+fn went_over_at(ends: &Ends, who: &MemberKey) -> BTreeSet<Frame> {
+    ends.of(who).iter().filter_map(|g| g.again).collect()
 }
 
 struct HereNow<'a> {
@@ -1024,7 +1093,490 @@ impl Returning {
         self.said.push(format!("regions: a return finds no state to begin with: {}", r.kept_around(apart)));
     }
 
-    /// What of this player's world is kept for their own versions.
+    /// Somebody is apart from this player: what is done since the state that both had last is gathered.
+    pub fn gathers(
+        &mut self,
+        of: crate::home::apart::Of,
+        (table, held, admin, with_admin): (&pe_seams::GovTable, &[pe_seams::holding::HeldBack], bool, bool),
+        replica: &mut dyn Replica,
+        agree: &mut dyn Agreement,
+    ) {
+        self.admin = admin;
+        self.who_is_apart(table, held);
+        self.tells_who_has_gone(table, of.0, &mut |k, below| last_of(&*agree.holds_back()?, k, below));
+        // Also where this world came from somebody else after that: then no frame of it is stepped again.
+        let ends = replica.ends();
+        if let Some(f) = self.common_ends.as_ref().and_then(|was| was.changed_from(&ends)) {
+            self.is_another_from(f);
+        }
+        self.common_ends = Some(ends);
+        if let Some(c) = &self.common {
+            self.acts.tick(c, replica.frame(), of.2, agree);
+            let out = self.went.keys().copied().collect();
+            let shared = crate::home::apart::Shared { admin, with_admin, over: false, out };
+            self.acts.keep(of, (c, &self.began_with, &self.record), &shared, replica, agree);
+        }
+    }
+
+    /// Whose actions may be missing here: whoever is apart, until all of theirs has gone in. What they do after that goes in at once, unless they are cut off once more.
+    fn who_is_apart(&mut self, table: &pe_seams::GovTable, held: &[pe_seams::holding::HeldBack]) {
+        self.knows_since_when(table);
+        let away = held.iter().filter(|h| h.again == Some(None)).map(|h| h.who).collect();
+        let were_away = std::mem::replace(&mut self.away, away);
+        for h in held.iter().filter(|h| h.again.is_some()) {
+            let since = table.members().get(&h.who).map(|m| m.since);
+            if let Some(a) = self.all_in.get(&h.who) {
+                let is_heard = h.count == 0 && matches!(h.again, Some(Some(_)));
+                if (since.is_none() || since == a.since) && (a.left || is_heard) {
+                    continue;
+                }
+                self.all_in.remove(&h.who);
+            }
+            let is_new = !self.went.contains_key(&h.who);
+            self.went.entry(h.who).or_insert(since);
+            // Whatever they said they had was before this. Once their link is back they say it again. Whoever has an old game held back is still among them as they are cut off once more.
+            if is_new || self.away.contains(&h.who) && !were_away.contains(&h.who) {
+                self.has_left.remove(&h.who);
+            }
+        }
+    }
+
+    /// Whom only the others had let in is a member here from when all of theirs is in.
+    fn knows_since_when(&mut self, table: &pe_seams::GovTable) {
+        for (who, a) in self.all_in.iter_mut().filter(|(_, a)| a.since.is_none()) {
+            a.since = table.members().get(who).map(|m| m.since);
+        }
+    }
+
+    /// All of `whole` has gone in. `before`: who was a member until then; `held`: what is held back after it. Whoever was let in anew since they were apart, or has an old game held back, goes on as before: what they did in that
+    /// one isn't in, or was never sent here (@chunks-reviewer).
+    fn are_all_in(
+        &mut self,
+        whole: &[MemberKey],
+        left: &BTreeSet<MemberKey>,
+        before: &pe_seams::GovTable,
+        held: &[pe_seams::holding::HeldBack],
+    ) {
+        for k in whole {
+            let Some(since) = self.went.get(k).copied() else { continue };
+            let is_another = before.members().get(k).is_some_and(|m| Some(m.since) != since);
+            if is_another || held.iter().any(|h| h.who == *k && h.old.is_some()) {
+                continue;
+            }
+            self.went.remove(k);
+            self.all_in.insert(*k, AllIn { since, left: left.contains(k), told: false });
+        }
+    }
+
+    /// Whoever has left with all of theirs in doesn't count as out, and nothing is kept for them. But what they did while they were apart may still lie on their own PC. So that nobody ever merges it a second time, an
+    /// admin's PC writes down that all of that game of theirs is in, up to the last action that is here (`last`, of those from before a frame): what they did in the seconds after their line dropped may be only on their PC
+    /// (@chunks-reviewer).
+    fn tells_who_has_gone(
+        &mut self,
+        table: &pe_seams::GovTable,
+        line: pe_seams::LineId,
+        last: &mut dyn FnMut(&MemberKey, Option<Frame>) -> Option<Frame>,
+    ) {
+        self.knows_since_when(table);
+        let mut gone = Vec::new();
+        for (who, a) in self.all_in.iter_mut().filter(|(_, a)| !a.told) {
+            let now = table.members().get(who).map(|m| m.since);
+            if now == a.since {
+                continue;
+            }
+            a.told = true;
+            match last(who, now) {
+                Some(to) => gone.push(crate::home::kept::AllOf { line, who: *who, to }),
+                None => crate::err!(
+                    "regions: it isn't written down that all is in of {}, who left: none of it is here any more",
+                    crate::leave::player(*who)
+                ),
+            }
+        }
+        let Some((data, domain)) = self.of_domain.as_ref().filter(|_| self.admin && !gone.is_empty()) else { return };
+        let (data, domain) = (data.clone(), *domain);
+        let write = move || crate::home::kept::has_all_of(&data, &domain, &gone);
+        if let Err(e) = std::thread::Builder::new().name("all-is-in".into()).spawn(write) {
+            crate::err!("regions: it isn't written down that all is in of somebody who left: {e}");
+        }
+    }
+
+    /// Those of [`Self::went`] who aren't back with what they did: whoever isn't a member any more, or only as somebody who came in anew.
+    fn are_out(&self, table: &pe_seams::GovTable, held: &[pe_seams::holding::HeldBack]) -> BTreeSet<MemberKey> {
+        let is_out = |(k, since): &(&MemberKey, &Option<Frame>)| {
+            table.members().get(k).map(|m| m.since) != **since || held.iter().any(|h| h.who == **k && h.old.is_some())
+        };
+        self.went.iter().filter(is_out).map(|(k, _)| *k).collect()
+    }
+
+    /// Nobody is apart any more. If somebody went out, or never came back, what is kept goes on for them; one log is enough for all of them, and the older one has all that the newer one has.
+    pub fn ends(
+        &mut self,
+        line: pe_seams::LineId,
+        table: &pe_seams::GovTable,
+        held: &[pe_seams::holding::HeldBack],
+        agree: &mut dyn Agreement,
+    ) {
+        self.tells_who_has_gone(table, line, &mut |k, below| last_of(&*agree.holds_back()?, k, below));
+        let mut out = self.are_out(table, held);
+        // Who was sent out has a version of it, and what their game said before it went out doesn't count.
+        for k in held.iter().filter(|h| h.out).map(|h| h.who) {
+            if out.contains(&k) {
+                self.has_left.remove(&k);
+            }
+        }
+        out.retain(|k| self.has_left.get(k) != Some(&false));
+        if !out.is_empty() && self.acts.is_kept() {
+            for k in &out {
+                crate::out!("regions: the world is kept as it goes on without what {} did", crate::leave::player(*k));
+            }
+            match (&mut self.goes_on, self.common.take()) {
+                (Some(g), _) => g.out.extend(out),
+                (none, Some(common)) => {
+                    let began_with = std::mem::take(&mut self.began_with);
+                    let acts =
+                        std::mem::replace(&mut self.acts, Gathered::new(self.of_domain.as_ref().map(|d| d.0.clone())));
+                    *none = Some(GoesOn { common, began_with, acts, out });
+                }
+                (None, None) => {}
+            }
+        }
+        self.is_over();
+    }
+
+    /// Goes on with that. Whether a state is wanted to begin it from: as of where everything has settled, for nothing from before that comes any more.
+    pub fn goes_on(
+        &mut self,
+        of: crate::home::apart::Of,
+        (admin, now): (bool, HostTime),
+        replica: &mut dyn Replica,
+        agree: &mut dyn Agreement,
+    ) -> bool {
+        // Whoever is here again and has nothing needs none of it.
+        let has = |k: &MemberKey| self.has_left.get(k) != Some(&false);
+        if let Some((data, domain)) = &self.of_domain
+            && !self.goes_on_for.iter().chain(self.goes_on.iter().flat_map(|g| &g.out)).all(has)
+        {
+            // What earlier sessions kept, beside the game.
+            let (data, domain) = (data.clone(), *domain);
+            let none = self.has_left.iter().filter(|(_, has)| !**has).map(|(k, _)| *k).collect();
+            let run = move || crate::home::kept::have_nothing(&data, &domain, &none);
+            if let Err(e) = std::thread::Builder::new().name("nobody-needs-it".into()).spawn(run) {
+                crate::err!("regions: what nobody needs any more stays on the disk: {e}");
+            }
+        }
+        self.goes_on_for.retain(has);
+        if let Some(mut g) = self.goes_on.take_if(|g| {
+            g.out.retain(has);
+            g.out.is_empty()
+        }) {
+            crate::out!(
+                "regions: nobody who was apart has anything left to put together, so this world isn't kept any longer"
+            );
+            g.acts.is_over();
+        }
+        if let Some(g) = &mut self.goes_on {
+            g.acts.tick(&g.common, replica.frame(), of.2, agree);
+            let out = g.out.iter().copied().collect();
+            let shared = crate::home::apart::Shared { admin, with_admin: false, over: true, out };
+            g.acts.keep(of, (&g.common, &g.began_with, &self.record), &shared, replica, agree);
+            return false;
+        }
+        if !admin || self.goes_on_for.is_empty() || self.asked.is_some_and(|at| now < at.plus(COMMON_AGAIN)) {
+            return false;
+        }
+        self.asked = Some(now);
+        true
+    }
+
+    /// That state. `None` if it isn't for this.
+    pub fn goes_on_from(&mut self, common: pe_seams::returning::Common, agree: &mut dyn Agreement) {
+        let Some(log) = agree.holds_back().filter(|_| self.asked.take().is_some() && self.goes_on.is_none()) else {
+            return;
+        };
+        crate::out!(
+            "regions: this domain is kept from frame {} on for {} who went on without the others",
+            common.at.0,
+            self.goes_on_for.len()
+        );
+        let (began_with, out) = (log.holds_below(common.at), std::mem::take(&mut self.goes_on_for));
+        let out = out.into_iter().collect();
+        let acts = Gathered::new(self.of_domain.as_ref().map(|d| d.0.clone()));
+        self.goes_on = Some(GoesOn { common, began_with, acts, out });
+    }
+
+    /// What an admin's log lacks of what was done far away from them, and who is to be asked for it ([`crate::home::far`]).
+    pub fn fetches(
+        &mut self,
+        of: crate::home::apart::Of,
+        linked: &[MemberKey],
+        ends: &mut dyn FnMut() -> Vec<crate::home::far::End>,
+        present: Frame,
+    ) -> Vec<(MemberKey, crate::home::far::Ask)> {
+        // The older log has all that the newer one has.
+        let log = match (&mut self.goes_on, &self.common) {
+            (Some(g), _) => (&mut g.acts, &g.common, &g.began_with),
+            (None, Some(c)) => (&mut self.acts, c, &self.began_with),
+            (None, None) => return Vec::new(),
+        };
+        log.0.fetches(of, (log.1, log.2), linked, ends, present)
+    }
+
+    /// Which places aren't right in what a merge later starts from, and who is to be asked now how they really were ([`crate::home::real`]).
+    pub fn wants_real(
+        &mut self,
+        linked: &[MemberKey],
+        near: crate::home::real::Near<'_>,
+        now: (Frame, u64),
+    ) -> Vec<crate::home::real::Ask> {
+        let mut out = Vec::new();
+        if let Some(c) = &self.common {
+            out.extend(self.acts.wants_real(c, linked, near, now));
+        }
+        if let Some(g) = &mut self.goes_on {
+            out.extend(g.acts.wants_real(&g.common, linked, near, now));
+        }
+        out
+    }
+
+    /// An answer to that.
+    pub fn real_came(
+        &mut self,
+        came: &crate::home::real::Came,
+        look: crate::home::apart::Looks<'_>,
+        now: (Frame, u64),
+    ) {
+        if !self.acts.real_came(came, &mut *look, now)
+            && let Some(g) = &mut self.goes_on
+        {
+            g.acts.real_came(came, look, now);
+        }
+    }
+
+    /// What the player reads once a log can't be written, until it can again.
+    pub fn says_full(&mut self) -> Option<&'static str> {
+        let own = self.acts.waits_for_room();
+        let shared = self.goes_on.as_ref().is_some_and(|g| g.acts.waits_for_room());
+        let was = std::mem::replace(&mut self.told_full, own || shared);
+        (self.told_full && !was).then_some(if own { crate::way_out::FULL } else { crate::way_out::FULL_FOR_OTHERS })
+    }
+
+    /// Whether there is a log that it would go into.
+    pub fn keeps_a_log(&self) -> bool {
+        self.goes_on.is_some() || self.common.is_some()
+    }
+
+    /// What came of that.
+    pub fn far_came(&mut self, from: MemberKey, answer: crate::home::far::Answer, line: pe_seams::LineId) {
+        let by = self.by.clone().unwrap_or_else(|| std::sync::Arc::new(pe_net_crypto::identity::StrictVerifier));
+        let acts = self.goes_on.as_mut().map_or(&mut self.acts, |g| &mut g.acts);
+        acts.far_came(from, answer, (line, by));
+    }
+
+    /// Whether a state is asked for that: whoever is apart now needs another one, and this one is asked for once more later.
+    pub fn asks_no_more(&mut self) -> bool {
+        self.asked.take().is_some()
+    }
+
+    /// What this player's game says to every other one that it has a link to: what they have that was never put together with the others' world, also of right now.
+    pub fn says_unmerged(&self, me: MemberKey, line: pe_seams::LineId) -> Vec<crate::home::kept::Unmerged> {
+        let now = self.common.as_ref().map(|c| crate::home::kept::Unmerged { line, parted: c.at, version: None });
+        self.unmerged.iter().filter(|(who, _)| *who == me).map(|(_, u)| *u).chain(now).collect()
+    }
+
+    /// The same as somebody else's game says it.
+    pub fn hears_unmerged(&mut self, from: MemberKey, all: &[crate::home::kept::Unmerged]) {
+        self.has_left.insert(from, !all.is_empty());
+    }
+
+    /// Their link is gone. Whoever comes next with their key may be another game.
+    pub fn hears_no_more(&mut self, from: &MemberKey) {
+        self.has_left.remove(from);
+    }
+
+    /// This player goes. `admin`: what is kept of a world that goes on without somebody stays only with those. `with_admin`: one besides them is on their side. Then a guest keeps nothing of a parting that is still open
+    /// either. With no admin there it is their own work, and nobody else has it (@chunks-reviewer).
+    pub fn leaves(&mut self, admin: bool, with_admin: bool) {
+        if admin {
+            return;
+        }
+        if let Some(mut g) = self.goes_on.take() {
+            g.acts.is_over();
+        }
+        if with_admin {
+            self.acts.is_over();
+            (self.common, self.keeps_none) = (None, true);
+        }
+    }
+
+    /// From before which frame a state is wanted for that ([`crate::walking::Walking::wants_base`]), if it is time to ask.
+    pub fn wants_common(
+        &mut self,
+        replica: &mut dyn Replica,
+        agree: &mut dyn Agreement,
+        now: HostTime,
+    ) -> Option<Frame> {
+        if self.keeps_none || self.common.is_some() {
+            return None;
+        }
+        // One from before that isn't kept: a merge that began from it would take one side's world for that of both (@chunks-reviewer).
+        self.came_after = !replica.returns()?.shares_what_was();
+        if self.came_after || self.common_next.is_some_and(|at| now < at) {
+            return None;
+        }
+        self.common_next = Some(now.plus(COMMON_AGAIN));
+        // Not before all that this side did up to there is here: an action from before that state would never get into it.
+        let there = agree.holds_back().and_then(|log| log.side_here_to())?;
+        replica.returns()?.apart().filter(|a| *a <= there).map(|a| self.common_before(a))
+    }
+
+    /// The last frame that it may be as of, with the two sides apart from `apart` on.
+    fn common_before(&self, apart: Frame) -> Frame {
+        self.common_upto.map_or(apart, |f| f.min(apart))
+    }
+
+    /// This player's world is another one from `from` on than it was, mostly since it turned out that somebody's part ended there. If that is from before the common state, this world doesn't come from it any more, and
+    /// whoever puts the two together would begin with a wrong one. The other side had the same up to there as well, so an older one will do. It is taken as soon as there is one, and all since then is gathered anew.
+    fn is_another_from(&mut self, from: Frame) {
+        // A log that goes on takes its start only from what has settled with nobody apart, and nobody's part ends before what somebody has settled ([`Ends::of_all`]). If it does all the same the log says so.
+        if let Some(g) = self.goes_on.as_mut().filter(|g| from < g.common.at) {
+            crate::err!(
+                "regions: this world is another one from frame {} on, before the state of frame {} that it is kept from: it can't be merged later",
+                from.0,
+                g.common.at.0
+            );
+            g.acts.starts_wrong(g.common.at);
+        }
+        if !self.common.as_ref().map_or(self.common_next.is_some(), |c| from < c.at) {
+            return;
+        }
+        self.common_upto = Some(self.common_before(from));
+        if let Some(c) = self.common.take() {
+            crate::out!(
+                "regions: this world is another one from frame {} on, so the last common state, of frame {}, is replaced by an older one",
+                from.0,
+                c.at.0
+            );
+            self.acts.is_over();
+            self.common_next = None;
+        }
+    }
+
+    pub fn holds_common(&mut self, common: pe_seams::returning::Common, agree: &mut dyn Agreement) {
+        let is_wanted = !self.keeps_none && self.common_before(common.at) == common.at;
+        let Some(log) = agree.holds_back().filter(|_| is_wanted) else { return };
+        crate::out!("regions: the last common state, of frame {}, is held from here on", common.at.0);
+        self.began_with = log.holds_below(common.at);
+        self.common = Some(common);
+    }
+
+    /// What has an effect from there on is another than before.
+    pub fn has_changed(&mut self, from: Frame) {
+        self.is_another_from(from);
+        self.acts.has_changed(from);
+        if let Some(g) = &mut self.goes_on {
+            g.acts.has_changed(from);
+        }
+    }
+
+    /// The session's record ([`crate::genesis::Genesis`]), and what this PC has of its domain already ([`crate::home::kept`]), in this data folder.
+    pub fn has_record(&mut self, record: &crate::genesis::Genesis, data: Option<std::path::PathBuf>) {
+        self.record = record.encode();
+        self.acts = Gathered::new(data.clone());
+        if let Some(data) = data {
+            self.goes_on_for = crate::home::kept::open_for(&data, &record.domain);
+            self.unmerged = crate::home::kept::unmerged(&data, &record.domain);
+            self.of_domain = Some((data, record.domain));
+        }
+    }
+
+    /// Whether there is anything of that to go on with, or to look for: else a tick has nothing to do for it.
+    pub fn may_go_on(&self) -> bool {
+        self.goes_on.is_some() || !self.goes_on_for.is_empty()
+    }
+
+    /// As [`Self::has_record`], for a game that has no record.
+    #[cfg(test)]
+    pub fn has_data(&mut self, data: std::path::PathBuf, domain: [u8; 16], by: std::sync::Arc<dyn pe_seams::Verifier>) {
+        self.by = Some(by);
+        self.acts = Gathered::new(Some(data.clone()));
+        self.of_domain = Some((data, domain));
+    }
+
+    /// For whom this world is kept as it goes on without them.
+    #[cfg(test)]
+    pub fn goes_on_without(&self) -> Vec<MemberKey> {
+        self.goes_on.iter().flat_map(|g| g.out.iter().copied()).collect()
+    }
+
+    /// The frame from which on it is kept, and the oldest up to which a place was right in what it starts from.
+    #[cfg(test)]
+    pub fn goes_on_since(&self) -> Option<(Frame, Frame)> {
+        self.goes_on.as_ref().map(|g| (g.common.at, g.common.old_from))
+    }
+
+    /// Whether somebody was apart since it was over last.
+    pub fn anybody_went(&self) -> bool {
+        !self.went.is_empty() || !self.all_in.is_empty()
+    }
+
+    /// Nobody is apart from anybody any more, so nothing of it is saved.
+    pub fn is_over(&mut self) {
+        self.own.is_over();
+        self.acts.is_over();
+        self.went.clear();
+        self.all_in.clear();
+        self.away.clear();
+        self.came_after = false;
+        (self.common, self.common_next, self.common_upto, self.common_ends) = (None, None, None, None);
+    }
+
+    /// This player's version as it is now, with what it is merged from later.
+    pub fn own_now(
+        &mut self,
+        of: (pe_seams::LineId, MemberKey, u32),
+        replica: &mut dyn Replica,
+        agree: &mut dyn Agreement,
+    ) -> Option<crate::home::apart::Own> {
+        let common = self.common.as_ref().map(|c| (c, &self.began_with, &mut self.acts));
+        own_now(common, (of, &self.record, self.common_upto.is_some(), self.came_after), replica, agree)
+    }
+
+    /// Takes in what `take` says, once this player's world is kept as it is before that.
+    fn takes_in(
+        &mut self,
+        s: &Step<'_>,
+        (whole, runs, as_of): (&[MemberKey], &[(pe_seams::ChainId, u64, u64)], Option<Frame>),
+        replica: &mut dyn Replica,
+        agree: &mut dyn Agreement,
+    ) {
+        if let Some(still) = agree.holds_back().and_then(|log| still_apart(&*log, whole)) {
+            let common = self.common.as_ref().map(|c| (c, &self.began_with, &mut self.acts));
+            let of = ((s.line, s.me, s.hz), &self.record[..], self.common_upto.is_some(), self.came_after);
+            self.own.keeps(|| own_now(common, of, replica, agree), still);
+        }
+        // Also where no version is kept once more: none of what goes in is held back any longer. A job for places alone takes in nothing.
+        let any = !whole.is_empty() || !runs.is_empty();
+        if any && self.common.is_some() {
+            self.acts.all_held(agree);
+        }
+        if let Some(g) = self.goes_on.as_mut().filter(|_| any) {
+            g.acts.all_held(agree);
+        }
+        let before = agree.present_table();
+        if let Some(log) = agree.holds_back() {
+            let left: BTreeSet<MemberKey> = log.held_back().iter().filter(|h| h.left).map(|h| h.who).collect();
+            log.take_in(whole, runs, as_of);
+            self.are_all_in(whole, &left, &before, &log.held_back());
+        }
+        if any {
+            self.acts.takes_in();
+            if let Some(g) = &mut self.goes_on {
+                g.acts.takes_in();
+            }
+        }
+    }
+
     pub fn own(&mut self) -> &mut OwnWorld {
         &mut self.own
     }
@@ -1400,10 +1952,7 @@ impl Returning {
                         }
                     }
                     _ => {
-                        if let Some(log) = agree.holds_back() {
-                            self.own.goes_in(&*log, &job.take.whole, || crate::api::to_save_of(replica));
-                            log.take_in(&job.take.whole, &job.take.runs, None);
-                        }
+                        self.takes_in(&s, (&job.take.whole, &job.take.runs, None), replica, agree);
                         self.doing = Some(Doing {
                             job: *job,
                             since: s.now,
@@ -1567,7 +2116,8 @@ impl Returning {
     /// `job` is to be worked out, now or once it can be: by what everybody was in as it was planned (@world-model).
     fn is_planned(&mut self, job: &Job, me: MemberKey, ends: &Ends) {
         let of_now = job.ours.iter().chain(&job.theirs).filter(|w| w.old.is_none() && w.who != me);
-        self.made_of = of_now.map(|w| (w.who, went_over(ends, &w.who))).collect();
+        // All of them, as [`Self::is_outdated`] looks at all of them. With the last one alone every return with them was out of date as soon as it was planned, 69 times in one game, and two players were sent out for it.
+        self.made_of = of_now.map(|w| (w.who, went_over_at(ends, &w.who))).collect();
     }
 
     /// Who of those whose histories this return is made of has gone over to another world since it was planned, and had a part in their old one no longer than up to a frame before the one as of which it goes
@@ -1575,8 +2125,8 @@ impl Returning {
     /// only later, all that they did up to there counts (@chunks-reviewer, @engine-architect).
     fn is_outdated(&self, d: &Doing, ends: &Ends) -> Option<MemberKey> {
         let as_of = d.job.as_of.filter(|_| matches!(d.stage, Stage::Waits | Stage::Working { .. }))?;
-        let out = |who: &MemberKey, before: &Option<Frame>| {
-            ends.of(who).iter().any(|g| g.again.is_some() && g.again > *before && g.last < as_of)
+        let out = |who: &MemberKey, before: &BTreeSet<Frame>| {
+            ends.of(who).iter().any(|g| g.again.is_some_and(|f| !before.contains(&f)) && g.last < as_of)
         };
         self.made_of.iter().find(|(who, before)| out(who, before)).map(|(who, _)| *who)
     }
@@ -1717,9 +2267,14 @@ impl Returning {
             let ends = replica.ends();
             if let Some(who) = self.is_outdated(&d, &ends) {
                 self.counts.failed += 1;
+                let on = |f: Option<Frame>| f.map_or_else(|| "over".into(), |f| format!("on from {}", f.0));
+                let all: Vec<String> =
+                    ends.of(&who).iter().map(|g| format!("{} ({})", g.last.0, on(g.again))).collect();
+                let knew: Vec<u64> = self.made_of.get(&who).into_iter().flatten().map(|f| f.0).collect();
                 self.said.push(format!(
-                    "regions: player {} has gone over to another world, so this return is planned anew",
-                    alike::short(&who)
+                    "regions: player {} has gone over to another world, so this return is planned anew: their part ended with {}, and it was planned with them on from {knew:?}",
+                    alike::short(&who),
+                    all.join(", ")
                 ));
                 self.asks_all_again();
                 if let Some(c) = &mut self.course {
@@ -1859,14 +2414,13 @@ impl Returning {
                         _ => {}
                     }
                 }
-                match (stage, agree.holds_back()) {
-                    (Some((together, came)), Some(log)) => {
+                match (stage, agree.holds_back().is_some()) {
+                    (Some((together, came)), true) => {
                         // From here on there is no way back: the log has everybody's actions.
-                        self.own.goes_in(&*log, &d.job.take.whole, || crate::api::to_save_of(replica));
                         if let Some(own) = crate::api::snapshot_of(&*replica) {
                             self.counts.looks_for = self.missing.goes_in(&d.job, (&s.me, s.steps_before), &own) as u64;
                         }
-                        log.take_in(&d.job.take.whole, &d.job.take.runs, Some(to));
+                        self.takes_in(&s, (&d.job.take.whole, &d.job.take.runs, Some(to)), replica, agree);
                         d.ahead = Some(s.now);
                         let root = start(&together, &d.job, s, replica, agree);
                         Stage::GoingOn { together, root, old, came }
@@ -2474,6 +3028,28 @@ impl Returning {
     }
 }
 
+/// [`Returning::own_now`]. `had`: there was a common state, and none that is old enough was found since.
+fn own_now(
+    mut common: Option<(&pe_seams::returning::Common, &Holds, &mut Gathered)>,
+    (of, record, had, came_after): ((pe_seams::LineId, MemberKey, u32), &[u8], bool, bool),
+    replica: &mut dyn Replica,
+    agree: &mut dyn Agreement,
+) -> Option<crate::home::apart::Own> {
+    let state = crate::api::to_save_of(replica)?;
+    let began = std::time::Instant::now();
+    let parts = common
+        .as_mut()
+        .and_then(|(c, held, acts)| crate::home::apart::parts(of, (c, held, acts), record, replica, agree));
+    crate::out!(
+        "regions: this player's version is kept, {} what it is merged from later ({:.1} ms; {})",
+        if parts.is_some() { "with" } else { "without" },
+        began.elapsed().as_secs_f64() * 1e3,
+        common.as_ref().map_or_else(|| "no common state".into(), |(_, _, acts)| acts.told())
+    );
+    let merges = common.is_some() || had || came_after;
+    Some(crate::home::apart::Own { state, parts: parts.map(std::sync::Arc::new), merges, came_after })
+}
+
 /// Whether what is stepped again from `from` on holds up the plan of a return: only if this machine's history has become a mixture from there on or later, or it isn't known from where on.
 fn holds_up_the_plan(from: Frame, holds: Option<Holds>) -> bool {
     holds.is_none_or(|h| h.until.is_none_or(|u| u >= from))
@@ -2700,7 +3276,13 @@ mod tests {
             unreachable!()
         }
 
-        fn gives_past(&self, _: &MemberKey, _: &[Cube], _: (Frame, Frame), _: &Newest) -> Option<GivesPast> {
+        fn gives_past(
+            &self,
+            _: &MemberKey,
+            _: &[Cube],
+            _: (Frame, Frame),
+            _: &Newest,
+        ) -> Option<pe_seams::returning::GivesPast> {
             Some(Box::new(|| Some(vec![9; 40])))
         }
 
@@ -2778,6 +3360,174 @@ mod tests {
         fn left_by(&self, _: &BTreeSet<EntryRef>, _: Frame) -> Option<Left> {
             unreachable!()
         }
+    }
+
+    /// (@chunks-reviewer) A guest who leaves while somebody is apart keeps nothing of it if an admin is on their side, and none is begun anew. An admin does, and so does whoever is cut off from all of them: nobody else has
+    /// what they did. Red with only a world that goes on looked at.
+    #[test]
+    fn a_guest_who_leaves_keeps_only_what_no_admin_has() {
+        for (admin, with_admin, keeps) in [(false, true, false), (false, false, true), (true, true, true)] {
+            let common = pe_seams::returning::Common {
+                at: Frame(600),
+                old: Vec::new().into(),
+                old_from: Frame(600),
+                pack: Arc::new(|| None),
+                world: Arc::new(()),
+            };
+            let mut r = Returning { common: Some(common), ..Returning::default() };
+            r.leaves(admin, with_admin);
+            assert_eq!((r.common.is_some(), r.keeps_none), (keeps, !keeps), "{admin}, {with_admin}");
+        }
+    }
+
+    /// (@chunks-reviewer, @engine-architect) Whoever has all of theirs in and leaves after that isn't out: nothing is missing, so nothing is kept for them. Whoever leaves without that is, and whoever is cut off once more
+    /// after it. Red with everybody out who isn't a member any more, and with whoever was in once never apart again.
+    #[test]
+    fn whoever_leaves_with_all_of_theirs_in_is_not_out() {
+        use pe_seams::holding::HeldBack;
+        let (b, c) = (B, MemberKey([3; 32]));
+        let table = |who: &[MemberKey]| {
+            pe_seams::GovTable::of_rights(Frame(0), who.iter().map(|k| (*k, pe_world::perm::ADMIN)))
+        };
+        let (all, none) = (table(&[A, b, c]), table(&[A]));
+        let held = |who, again: Option<u64>, count, left| HeldBack {
+            who,
+            again: Some(again.map(Frame)),
+            anew: None,
+            old: None,
+            out: false,
+            left,
+            count,
+            first: None,
+        };
+        let is_in = |r: &mut Returning, k: MemberKey, left| {
+            let gone: BTreeSet<_> = [k].into_iter().filter(|_| left).collect();
+            r.are_all_in(&[k], &gone, &all, &[held(k, Some(900), 0, left)]);
+            assert!(!r.went.contains_key(&k) && r.all_in.contains_key(&k));
+        };
+        let line = pe_world::preset::m1_line();
+        // `left`: they left while they were cut off, and else some time after they were back.
+        for left in [false, true] {
+            let mut r = Returning::default();
+            // That they had nothing as they came in says nothing of what they do while they are apart. What they say after that counts.
+            r.hears_unmerged(b, &[]);
+            r.who_is_apart(&all, &[held(b, None, 0, false), held(c, None, 0, false)]);
+            assert!(!r.has_left.contains_key(&b));
+            r.hears_unmerged(c, &[]);
+            r.who_is_apart(&all, &[held(b, None, 0, false), held(c, None, 0, false)]);
+            assert_eq!(r.has_left, [(c, false)].into());
+            assert_eq!(r.are_out(&none, &[]), [b, c].into());
+            is_in(&mut r, b, left);
+            r.who_is_apart(&all, &[held(b, Some(900), 0, false), held(c, None, 0, false)]);
+            r.who_is_apart(&none, &[held(b, if left { None } else { Some(900) }, 0, false)]);
+            assert_eq!(r.are_out(&none, &[]), [c].into(), "{left}");
+            let mut asked = Vec::new();
+            let mut last = |k: &MemberKey, below: Option<Frame>| {
+                asked.push((*k, below));
+                Some(Frame(950))
+            };
+            r.tells_who_has_gone(&all, line, &mut last);
+            assert!(!r.all_in[&b].told, "they are still there");
+            r.tells_who_has_gone(&none, line, &mut last);
+            assert_eq!(asked, [(b, None)]);
+            assert!(r.all_in[&b].told && r.anybody_went());
+        }
+        let mut r = Returning::default();
+        r.who_is_apart(&all, &[held(b, None, 0, false)]);
+        is_in(&mut r, b, false);
+        r.who_is_apart(&all, &[held(b, None, 0, false)]);
+        assert_eq!((r.are_out(&none, &[]), r.all_in.len()), ([b].into(), 0), "cut off once more");
+    }
+
+    /// (@chunks-reviewer) Whose game ended while they were apart, and who was let in anew: as a return of the present game goes in, the old one still isn't in. So they stay out, and nothing says that all of theirs is in. Red
+    /// with everybody whose return went in taken as all in.
+    #[test]
+    fn whoever_has_an_old_game_held_back_is_not_all_in() {
+        use pe_seams::holding::HeldBack;
+        let table = |since: u64| {
+            pe_seams::GovTable::of_rights(Frame(since), [A, B].into_iter().map(|k| (k, pe_world::perm::ADMIN)))
+        };
+        let held = |again: Option<u64>, old: Option<(Frame, Frame)>| {
+            let anew = old.map(|_| Frame(700));
+            [HeldBack {
+                who: B,
+                again: Some(again.map(Frame)),
+                anew,
+                old,
+                out: false,
+                left: false,
+                count: 0,
+                first: None,
+            }]
+        };
+        let old = Some((Frame(500), Frame(600)));
+        let none = BTreeSet::new();
+        // Its frames are held back; or nothing of it is, since it never came here, and only the time since when they are a member tells.
+        for old in [old, None] {
+            let mut r = Returning::default();
+            r.who_is_apart(&table(0), &held(None, None));
+            r.hears_unmerged(B, &[]);
+            r.who_is_apart(&table(700), &held(None, old));
+            assert_eq!(r.has_left, [(B, false)].into(), "it goes on");
+            r.are_all_in(&[B], &none, &table(700), &held(Some(900), old));
+            assert_eq!((r.went.len(), r.all_in.len()), (1, 0), "{old:?}");
+            r.who_is_apart(&table(700), &held(Some(900), old));
+            assert_eq!(r.are_out(&table(700), &held(Some(900), old)), [B].into(), "{old:?}");
+            r.tells_who_has_gone(&table(700), pe_world::preset::m1_line(), &mut |_, _| unreachable!("nothing to tell"));
+            // Cut off once more: what they said before that doesn't count.
+            r.who_is_apart(&table(700), &held(None, old));
+            assert_eq!(r.has_left, [].into(), "{old:?}");
+        }
+        // Of the same game, if an old one is held back all the same.
+        let mut r = Returning::default();
+        r.who_is_apart(&table(700), &held(None, old));
+        r.are_all_in(&[B], &none, &table(700), &held(Some(900), old));
+        assert_eq!((r.went.len(), r.all_in.len()), (1, 0));
+        // Whom only the others had let in is here from then on, and hasn't gone.
+        let mut r = Returning::default();
+        let without = pe_seams::GovTable::of_rights(Frame(0), [(A, pe_world::perm::ADMIN)]);
+        r.who_is_apart(&without, &held(None, None));
+        r.are_all_in(&[B], &none, &without, &held(Some(900), None));
+        r.tells_who_has_gone(&table(700), pe_world::preset::m1_line(), &mut |_, _| unreachable!("they are here"));
+        r.who_is_apart(&table(700), &held(Some(900), None));
+        assert_eq!((r.went.len(), r.all_in.len()), (0, 1));
+    }
+
+    /// It turns out later that somebody's part had ended before the common state: this world doesn't come from it any more, and an older one is wanted. Red if the one that was taken stays, and if the next one may be as
+    /// new again.
+    #[test]
+    fn a_common_state_that_this_world_no_longer_comes_from_is_replaced_by_an_older_one() {
+        let of = |at: u64| pe_seams::returning::Common {
+            at: Frame(at),
+            old: Vec::new().into(),
+            old_from: Frame(at),
+            pack: Arc::new(|| None),
+            world: Arc::new(()),
+        };
+        let mut r = Returning { common: Some(of(600)), common_next: Some(at(1.0)), ..Returning::default() };
+        // What changes from its own frame on isn't in it yet.
+        [900, 600].into_iter().for_each(|f| r.has_changed(Frame(f)));
+        assert_eq!((r.common.is_some(), r.common_before(Frame(720))), (true, Frame(720)));
+        r.has_changed(Frame(500));
+        assert_eq!((r.common.is_some(), r.common_next), (false, None), "it is asked for at once");
+        assert_eq!([720, 400].map(|apart| r.common_before(Frame(apart))), [Frame(500), Frame(400)]);
+        // The same while it is asked for, and none of it counts any more once nobody is apart.
+        r.common_next = Some(at(2.0));
+        [550, 480].into_iter().for_each(|f| r.has_changed(Frame(f)));
+        assert_eq!(r.common_before(Frame(720)), Frame(480));
+        r.goes_on = Some(GoesOn {
+            common: of(600),
+            began_with: Holds::default(),
+            acts: Gathered::default(),
+            out: BTreeSet::new(),
+        });
+        r.has_changed(Frame(600));
+        assert_eq!(r.goes_on.as_ref().and_then(|g| g.acts.missing_from()), None);
+        r.has_changed(Frame(599));
+        assert_eq!(r.goes_on.as_ref().and_then(|g| g.acts.missing_from()), Some(Frame(600)), "that one says so");
+        r.is_over();
+        r.has_changed(Frame(300));
+        assert_eq!(r.common_before(Frame(720)), Frame(720));
     }
 
     /// Nothing leaves this machine while its log and its world aren't about the same: while the other side's actions are in and the world is still
@@ -3681,7 +4431,7 @@ mod tests {
 
     /// (@engine-architect, @chunks-reviewer; case 44) Somebody whose history a return is made of goes over to another world while it is worked out, or while it waits to be (@world-model). It is out of date from
     /// then on if their part ended before the frame as of which it goes in, and goes on if it ended there or later. Not by the end of their part alone, nor by their having gone over before it was
-    /// planned. Red with the end enough, with one that ended later, and without a look at one that waits.
+    /// planned. Red with the end enough, with one that ended later, without a look at one that waits, and with only their last end looked at as it is planned.
     #[test]
     fn a_return_is_out_of_date_once_one_of_them_has_gone_over() {
         use pe_seams::statement::Gap;
@@ -3711,9 +4461,17 @@ mod tests {
                 }
                 r.is_planned(&d.job, A, &with(89, Some(120)));
                 assert_eq!(r.is_outdated(&d, &with(89, Some(120))), None, "{before:?}: made of what they have now");
+                // Whatever their last end says.
+                for last in [gap(200, 95, None), gap(200, 60, Some(100)), gap(200, 60, None)] {
+                    let all = ends(&[&before[..], &[gap(100, 89, Some(120)), last]].concat());
+                    r.is_planned(&d.job, A, &all);
+                    assert_eq!(r.is_outdated(&d, &all), None, "{before:?}, {last:?}: planned with it");
+                }
             }
         }
         assert_eq!(Returning::default().is_outdated(&doing(Stage::Late(Frame(95))), &ends(&[])), None);
+        // The plan goes by the newest, too (@diverge-eng).
+        assert_eq!(went_over(&ends(&[gap(100, 89, Some(120)), gap(200, 150, None)]), &B), Some(Frame(120)));
     }
 
     /// Everybody of a side is asked for its history, but not this machine itself. The small world steps only once all have answered, or there is

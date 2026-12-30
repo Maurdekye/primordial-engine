@@ -354,6 +354,27 @@ fn a_group_goes_whole() {
     assert_eq!(pw.reaching(&at(20.0)), []);
 }
 
+/// What is held together goes apart if one of the two stays away: the other one is as it was, as fast as before. Whoever wants the two only together is told so.
+#[test]
+fn what_was_held_comes_as_fast_as_it_was() {
+    let mut pw = meeting();
+    let [a, b] = CUBES;
+    let held = JointDesc::Weld { a, b: Some(b), anchor_a: [1.0, 0.0, 0.05], anchor_b: [-1.0, 0.0, -0.05] };
+    pw.add_joint(JointKey(7), &held).unwrap();
+    (0..5).for_each(|_| pw.step(DT).unwrap());
+    let state = save(&mut pw, None);
+    let (both, _) = grouped(&state).only(&[a]).unwrap();
+    assert!(both.holds(b), "one group");
+    assert!(pw.velocity(a).unwrap().0[0] > 1.0, "it moves");
+    assert!(pw.without(&both, &[b]).unwrap().is_none(), "only together");
+    let alone = pw.without_joined(&both, &[b]).unwrap().expect("by group");
+    assert!(alone.holds(a) && !alone.holds(b));
+    let mut w = world_of(&alone, &pw);
+    assert_eq!(bits(&w, a), bits(&pw, a));
+    assert_eq!(w.joint_kind(JointKey(7)), None);
+    w.step(DT).unwrap();
+}
+
 /// Whoever is open passes that on: in an island all go as one, a lift or a hand too. A wall is only open if it is named, since
 /// nobody knows where it was, and then passes on to all it touched, also where they parted in that step.
 #[test]

@@ -1567,6 +1567,11 @@ impl Trail {
         self.stays.iter().filter(was).map(|(m, _)| *m).collect()
     }
 
+    /// Whether `who` was present from `from` to `to` in `cell` or in one of those around it, or may have been, since the trail begins only after `from`. If not, nothing of that ran at theirs.
+    pub fn may_have_run(&self, who: &MemberKey, cell: &CellKey, (from, to): (Frame, Frame)) -> bool {
+        self.begins > from || self.stays.get(who).is_some_and(|way| way.latest(cell, 1, false, (from, to)).is_some())
+    }
+
     /// All events, in order: for somebody who joins, or a keeper.
     pub fn events(&self) -> impl Iterator<Item = (Frame, u64, &Event)> {
         self.events.iter().map(|(p, e)| (p.0, p.3, e))
