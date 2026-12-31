@@ -81,7 +81,13 @@ pub struct Parts {
     /// Up to which frame all of the domain is right, and everybody's word ([`World::right_from`]).
     all_right: Frame,
     words: Arc<BTreeMap<MemberKey, Frame>>,
+    /// Who came in after this frame did so a moment ago ([`Part::came_second`]).
+    lately: Frame,
 }
+
+/// For how long somebody who comes into a place after others may state that they have it only as it was before, s. They are told after about two. What is still old then is stated as it is, and
+/// put right as any other difference (@chunks-reviewer).
+const SECOND_S: u64 = 10;
 
 impl Part for Parts {
     fn common(&self) -> Hash {
@@ -111,6 +117,20 @@ impl Part for Parts {
 
     fn lacks(&self, me: &MemberKey) -> Vec<Lack> {
         self.has(me).map_or_else(Vec::new, |has| lacked(&has, &self.open, &self.here))
+    }
+
+    /// It costs the cells that `me` came into since [`Self::lately`] and that hold anything, whoever else is anywhere.
+    fn came_second(&self, me: &MemberKey) -> Vec<Lack> {
+        let Some(mine) = self.presences.range(me) else { return Vec::new() };
+        let lately = |f: Option<Frame>| f.is_some_and(|f| f > self.lately);
+        let of = self.old_with_somebody(me, &|cube| lately(mine.newest_in(cube, true)), &|c| lately(mine.since(c)));
+        of.into_iter().map(|cell| Lack { cell, within: false }).collect()
+    }
+
+    fn stays_old(&self, me: &MemberKey) -> Vec<CellKey> {
+        let Some(mine) = self.presences.range(me) else { return Vec::new() };
+        let long = |c: &CellKey| mine.since(c).is_some_and(|f| f <= self.lately);
+        self.old_with_somebody(me, &|cube| mine.meets(cube), &long)
     }
 
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
@@ -304,6 +324,33 @@ impl Has<'_> {
 }
 
 impl Parts {
+    /// Of the cells that `me` is in, that hold anything and that `holds` says, those that are old here though somebody else who is heard is in them too, and came in before `me`. In order.
+    fn old_with_somebody(
+        &self,
+        me: &MemberKey,
+        meets: &dyn Fn(&CellKey) -> bool,
+        holds: &dyn Fn(&CellKey) -> bool,
+    ) -> Vec<CellKey> {
+        // Only where everybody holds the whole domain: else what isn't as it really is is missing.
+        let old = self.old.as_ref().filter(|_| self.told.is_some());
+        let (Some(old), Some(mine)) = (old, self.presences.range(me)) else { return Vec::new() };
+        let is = |c: &CellKey| {
+            let Some(came) = mine.since(c).filter(|_| holds(c)) else { return false };
+            let first = |(m, f): (MemberKey, Frame)| (m != *me && f < came).then_some(m);
+            let first: Vec<MemberKey> = self.presences.in_cell(c).filter_map(first).collect();
+            // Whoever isn't heard states nothing, so nobody would have it.
+            !first.is_empty() && old.place(c) && {
+                let unheard = old.unheard(c);
+                first.iter().any(|m| !unheard.contains(m))
+            }
+        };
+        let mut found = Vec::new();
+        Cubes::each_in(self.cells.cells.as_ref(), &meets, &is, &mut found);
+        let mut out: Vec<CellKey> = found.into_iter().map(|(cell, _)| cell).collect();
+        out.sort_unstable();
+        out
+    }
+
     fn is_coming(&self, c: &CellKey) -> bool {
         self.here.known(c).is_some_and(|k| k.state == CellState::Coming)
     }
@@ -470,6 +517,7 @@ impl World {
             late: Arc::clone(&self.old.late),
             all_right: self.is_all_right_as_of(),
             words: self.all_words(),
+            lately: Frame(self.store.frame().0.saturating_sub(SECOND_S * u64::from(self.rate().hz()))),
         })
     }
 
@@ -559,6 +607,70 @@ mod tests {
     /// The cell of 32 m that lies `x` along.
     fn cell(x: i128) -> CellKey {
         CellKey { level: -5, c: [x, 0, 0] }
+    }
+
+    /// These cells are old here, and nobody hears from those.
+    #[derive(Debug)]
+    struct AreOld(Vec<CellKey>, Vec<MemberKey>);
+
+    impl crate::stage_part::Others for AreOld {
+        fn thing(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn runs_elsewhere(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn followed_since(&self, _: ObjectId, _: Frame) -> bool {
+            true
+        }
+        fn place(&self, c: &CellKey) -> bool {
+            self.0.contains(c)
+        }
+        fn around(&self, _: Pos, _: f32) -> bool {
+            false
+        }
+        fn unheard(&self, _: &CellKey) -> Vec<MemberKey> {
+            self.1.clone()
+        }
+    }
+
+    /// (@chunks-reviewer, @engine-architect) Two come along the row to the same places, one after the other, and those are old for `ME`. They name them only if the other one is in them in that very state, came first and is
+    /// heard, and for ten seconds. Each cell by itself. Later they stand in the log. Red with whoever was there at any time, with both who come at once, and without the ten seconds.
+    #[test]
+    fn whoever_comes_into_a_place_second_names_it_for_a_moment() {
+        // Where each stands in cells of 32 m, from which frame on.
+        let named = |stands: &[(MemberKey, u64, f64)], at: u64, unheard: &[MemberKey]| {
+            let mut w = row(20);
+            w.hold_all(Frame(0));
+            let mut t = Trail::new(60, Frame(0), Presences::default());
+            t.add(Frame(0), 0, Event::Reach { reach: Reach::NEAR, members: vec![ME, YOU] });
+            for (n, (who, from, x)) in stands.iter().enumerate() {
+                let centres = Centres::of(pos(x * 32.0 + 1.0), -5).expect("a place");
+                t.add(Frame(*from), 1 + n as u64, Event::Signed { who: *who, centres, jumps: true });
+            }
+            w.present.at = t.at(Frame(at));
+            w.store.set_frame(Frame(at));
+            w.set_others(Some(Arc::new(AreOld((0..20).map(cell).collect(), unheard.to_vec()))));
+            let p = w.parts().expect("a part");
+            let of = |who: &MemberKey| p.came_second(who).iter().map(|l| (l.cell.c[0], l.within)).collect::<Vec<_>>();
+            let old = p.stays_old(&ME).iter().map(|c| c.c[0]).collect::<Vec<_>>();
+            assert!(p.lacks(&ME).is_empty(), "nothing is missing");
+            (of(&ME), of(&YOU), old)
+        };
+        let three = vec![(8, false), (9, false), (10, false)];
+        // `YOU` has the cells 8 to 12 from the start. `ME` comes from 2, and has 6 to 10 then.
+        let comes = [(ME, 1, 2.0), (YOU, 1, 10.0), (ME, 900, 8.0)];
+        assert_eq!(named(&comes, 800, &[]), (vec![], vec![], vec![]), "not there yet");
+        assert_eq!(named(&comes, 901, &[]), (three.clone(), vec![], vec![]));
+        assert_eq!(named(&comes, 900 + 599, &[]), (three, vec![], vec![]));
+        assert_eq!(named(&comes, 900 + 600, &[]), (vec![], vec![], vec![8, 9, 10]), "after ten seconds");
+        assert_eq!(named(&comes, 901, &[YOU]), (vec![], vec![], vec![]), "nobody hears from the other one");
+        // The other one has walked on: nobody has it whole in this state.
+        let goes_on = [(ME, 1, 2.0), (YOU, 1, 10.0), (ME, 900, 8.0), (YOU, 910, 16.0)];
+        assert_eq!(named(&goes_on, 920, &[]).0, vec![]);
+        // Both at once, from two sides.
+        let at_once = [(ME, 1, 2.0), (YOU, 1, 16.0), (ME, 900, 8.0), (YOU, 900, 10.0)];
+        assert_eq!(named(&at_once, 901, &[]), (vec![], vec![], vec![]));
     }
 
     fn cells(all: &[SharedCell]) -> Vec<i128> {

@@ -46,6 +46,22 @@ pub enum Stands {
     TakenBack,
     /// The author can't say it yet: they are coming back, or going over to the others' world.
     NotYet,
+    /// The author isn't through with what was done from `from` on, and is at it: nothing settles because of them, and it will. It counts for as long as they say it, once a minute, however long that takes.
+    Busy { from: Frame, why: Why },
+}
+
+/// Why somebody isn't through yet ([`Stands::Busy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Why {
+    /// Their machine builds a script that runs from there on, or is to build it.
+    Script = 0,
+}
+
+impl Why {
+    fn of(n: u8) -> Option<Why> {
+        (n == Why::Script as u8).then_some(Why::Script)
+    }
 }
 
 fn eight(b: &mut &[u8]) -> Option<u64> {
@@ -103,7 +119,7 @@ fn read_acts(b: &mut &[u8]) -> Option<Vec<(MemberKey, LastAct)>> {
 
 impl Stands {
     /// `0 ‖ how many u32 ‖ the places it lacks, in order ‖ how many u32 ‖ those that are a guess, in order ‖ how many u8 ‖ those who hang, in order: 32 ‖ the frame of their last action u64 ‖ its
-    /// place u64 ‖ its id 32`; `1`: taken back; `2`: not yet.
+    /// place u64 ‖ its id 32`; `1`: taken back; `2`: not yet; `3 ‖ since which frame u64 ‖ why u8`: at it.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Stands::Still { lacks, guesses, without } => {
@@ -114,6 +130,11 @@ impl Stands {
             }
             Stands::TakenBack => out.push(1),
             Stands::NotYet => out.push(2),
+            Stands::Busy { from, why } => {
+                out.push(3);
+                out.extend(from.0.to_le_bytes());
+                out.push(*why as u8);
+            }
         }
     }
 
@@ -124,6 +145,12 @@ impl Stands {
             0 => Stands::Still { lacks: read_cells(b)?, guesses: read_cells(b)?, without: read_acts(b)? },
             1 => Stands::TakenBack,
             2 => Stands::NotYet,
+            3 => {
+                let from = Frame(eight(b)?);
+                let (&why, rest) = b.split_first()?;
+                *b = rest;
+                Stands::Busy { from, why: Why::of(why)? }
+            }
             _ => return None,
         })
     }
@@ -153,7 +180,7 @@ impl Said {
             Stands::Still { .. } => None,
             Stands::TakenBack => Some(after(self.at)),
             // Said again and again, it goes by the first.
-            Stands::NotYet => Some(after(self.since)),
+            Stands::NotYet | Stands::Busy { .. } => Some(after(self.since)),
         }
     }
 }
@@ -365,10 +392,12 @@ impl World {
                 }
             }
             Stands::TakenBack if !was.is_some_and(Said::stands) => return Err(invalid()),
-            Stands::TakenBack | Stands::NotYet => {}
+            Stands::Busy { from, .. } if *from > frame => return Err(invalid()),
+            Stands::TakenBack | Stands::NotYet | Stands::Busy { .. } => {}
         }
         let hz = u64::from(self.rate.hz());
-        let goes_on = |s: &&Said| what != Stands::NotYet || frame.0 <= s.at.0 + NOT_YET_AGAIN_S * hz;
+        let again = matches!(what, Stands::NotYet | Stands::Busy { .. });
+        let goes_on = |s: &&Said| !again || frame.0 <= s.at.0 + NOT_YET_AGAIN_S * hz;
         let same = was.filter(|s| std::mem::discriminant(&s.what) == std::mem::discriminant(&what)).filter(goes_on);
         let since = same.map_or(frame, |s| s.since);
         Arc::make_mut(&mut self.present.standing.said).insert(author, Said { since, at: frame, what });

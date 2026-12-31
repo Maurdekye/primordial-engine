@@ -53,6 +53,19 @@ pub(super) struct GoesIn {
     stood: BTreeSet<CellKey>,
     /// Of which things in places of theirs it counted instead of what this machine had worked out, when that was compared last ([`ReplicaImpl::knows_itself`]). One set for the live line and all copies that step beside it.
     counted: Arc<Mutex<BTreeSet<ObjectId>>>,
+    /// Of the places that are the same, what lay in each here as it was taken, hashed. The two were compared then, and it goes in again each time its frame is stepped again: if the place isn't as it was by
+    /// then, it says nothing of what is there (point 30). The hash costs next to nothing, but goes by the bodies' digests too, which are written only where a root is taken. So if it is another, the two
+    /// worlds are compared without them ([`World::places_that_differ`]): else a machine that often steps again would ask for places that are right (@chunks-reviewer).
+    same: Option<Same>,
+}
+
+/// How the places were here that somebody said to be the same ([`GoesIn::same`]).
+#[derive(Clone, Debug)]
+struct Same {
+    /// The world then, which shares all that hasn't changed since.
+    was: World,
+    /// What lay in each, hashed.
+    cells: BTreeMap<CellKey, Hash>,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +206,7 @@ impl GoesIn {
             self.also.iter().copied().filter(|x| self.lies(*x).is_some_and(|c| cells.contains(&c))).collect();
         self.also.retain(|x| !gone.contains(x));
         self.places.retain(|(c, _)| !cells.contains(c));
+        self.same.iter_mut().for_each(|s| s.cells.retain(|c, _| !cells.contains(c)));
     }
 
     /// It without these cells, and without what else it names in them. `None` if nothing is left, or if it is somebody's word. What it brings stays: of that only what it names counts.
@@ -204,6 +218,7 @@ impl GoesIn {
         let gone: BTreeSet<ObjectId> = self.also.iter().copied().filter(in_one).collect();
         self.also.retain(|x| !gone.contains(x));
         self.places.retain(|(c, _)| !cells.contains(c));
+        self.same.iter_mut().for_each(|s| s.cells.retain(|c, _| !cells.contains(c)));
         self.alone.retain(|c| !cells.contains(c));
         self.stood.retain(|c| !cells.contains(c));
         (!self.places.is_empty() || !self.also.is_empty()).then_some(self)
@@ -432,7 +447,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let log = Arc::new(log);
         let stood = BTreeSet::new();
         let (from, at, since, counted) = (a.from, a.at, a.since, Arc::default());
-        let mut whole = GoesIn { from, at, since, places, alone, log, also, brings, stood, counted };
+        let mut whole = GoesIn { from, at, since, places, alone, log, also, brings, stood, counted, same: None };
         // As in [`Self::arrive`]: what somebody says who has the world of before goes over nothing that is certain. Nor does it make that any newer if it is the same.
         let mut stayed = BTreeSet::new();
         if a.from != me && self.is_behind(&a.from) {
@@ -500,6 +515,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             None => now,
         };
+        let same: BTreeSet<CellKey> = far.places.iter().filter(|p| p.1 == PlaceIs::Same).map(|p| p.0).collect();
+        if let Some(w) = self.world.part_world().filter(|_| !same.is_empty()) {
+            far.same = Some(Same { was: w.clone(), cells: w.hash_of_each(&same) });
+        }
         self.note_from_before(a, &far, at, out.things);
         self.cells.arrivals.far().with(|l| l.answers.entry(at).or_default().push(Arc::new(far)));
         self.begin_again_at(at);
@@ -637,7 +656,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         };
         // Not what was deleted: this says only how it was before.
         let certain = same.iter().copied().filter(|x| w.store().exists(*x)).filter(was_right).collect();
-        NoNews { same, certain, below: BTreeMap::new() }
+        NoNews { same, certain, below: BTreeMap::new(), rings: BTreeMap::new() }
     }
 
     /// What of `ids` an edit has deleted here since `a`'s frame that is still kept, and that was here `then` as `came` has it ([`Self::no_news`]).
@@ -884,6 +903,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // An edit since then may have changed one of them all the same, and what that makes of it goes in.
         no_news.same.retain(|x| !out.ids.contains(x));
         no_news.certain.retain(|x| !out.ids.contains(x));
+        no_news.rings = w.rings_with(&out.world, &out.ids);
+        for x in no_news.rings.keys() {
+            out.ids.remove(x);
+            out.edited.remove(x);
+            out.along.remove(x);
+        }
         Ok((out, no_news))
     }
 
@@ -907,6 +932,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // A place that is waking stays on its way: what comes of its minute is of what lay there with its mark. If something here changed that, it is woken anew.
         let waking: BTreeSet<CellKey> =
             a.places.iter().map(|(c, _)| *c).filter(|c| w.is_waking(&now.there, c)).collect();
+        let others = self.not_the_same_now(a, w);
         if let Some(b) = &a.brings {
             let awake = w.marks_of_awake(&b.world, &b.ids);
             let awake = awake.into_values().filter(|c| !a.stood.contains(c) && a.places.iter().any(|(x, _)| x == c));
@@ -987,6 +1013,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 here.set(*c, Known { state: CellState::Whole { since }, within: false });
             }
         }
+        // Before that: these are as right as they were. They count as before all the same, or whatever waits for a word on them would wait on.
+        let certain = |c: &CellKey| {
+            !others.contains(c) && a.places.iter().any(|(x, is)| x == c && !matches!(is, PlaceIs::Guess(_)))
+        };
+        w.are_as_said(|c, n| n.at <= a.at && certain(c));
+        w.arent_as_said(others, a.at);
         w.set_here(here);
         // A place that this player came to and left again while it was a guess ends as one with this. Where they are themselves it comes otherwise ([`super::cells`]).
         let is_over = |(c, is): &(CellKey, PlaceIs)| {
@@ -1008,6 +1040,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             rows.into_iter().for_each(|(at, all)| w.rows_are_as_of(all, a.from, at, &b.world));
         }
         w.are_astray(astray, a.at);
+        // It is asked for like any guess, with all that it hangs on. What hangs on it lies where it does by that.
+        no_news.rings.iter().for_each(|(x, since)| w.mark_open(w.with_all_below([*x]), (*since).min(a.at)));
         self.cells.wakes_swapped |= !waking.is_empty() || !comes.is_empty();
         self.telling.just_came.extend(&named);
         w.are_certain(no_news.certain.iter().copied());
@@ -1029,6 +1063,44 @@ impl<W: WorldModel> ReplicaImpl<W> {
         self.faults += u64::from(self.reconcile(f, &bodies).faults);
         self.stand_as_came(&stand)?;
         Ok(ids.len())
+    }
+
+    /// [`pe_seams::presence::walking::Walks::loses_what_came`].
+    pub(super) fn lose_what_came(&mut self, really: bool) -> usize {
+        let (mut first, mut lost) = (None, 0);
+        // What went in before that stays: it can't be stepped again without it.
+        let oldest = self.oldest_to_begin_at();
+        self.cells.arrivals.far().with(|l| {
+            for (f, all) in l.answers.range_mut(oldest..) {
+                let brings = all.iter().filter(|a| a.brings.is_some()).count();
+                if brings > 0 {
+                    first = first.or(Some(*f));
+                    lost += brings;
+                }
+                if really {
+                    all.retain(|a| a.brings.is_none());
+                }
+            }
+        });
+        if let Some(f) = first.filter(|f| self.may_begin_at(*f).is_ok()) {
+            self.begin_again_at(f);
+            return lost;
+        }
+        0
+    }
+
+    /// Which of the places that `a` says are the same aren't as they were when that was compared, though what is here of them is no newer. Mostly something that had gone in before is missing, as these frames
+    /// are stepped again. If it's only an edit that came late, the place is right, and asking for it once more costs a question. It costs these places, and nothing without any.
+    fn not_the_same_now(&self, a: &GoesIn, w: &World) -> BTreeSet<CellKey> {
+        let Some(same) = &a.same else { return BTreeSet::new() };
+        // One that is noted already counts as right as of then by now, and a second one who says the same as of the same frame would take the note away unseen (@chunks-reviewer).
+        let old = |c: &CellKey| w.as_of(c) < Some(a.at) || w.not_as_said().contains_key(c);
+        let looks: BTreeSet<CellKey> = same.cells.keys().filter(|c| old(c)).copied().collect();
+        if looks.is_empty() {
+            return looks;
+        }
+        let is = w.hash_of_each(&looks);
+        w.places_that_differ(&same.was, looks.into_iter().filter(|c| is.get(c) != same.cells.get(c)))
     }
 
     /// The bodies of `ids` go, and those that the answer has as they are to be come in with all that the physics has of them. Gives what is still to be done by
@@ -1113,6 +1185,8 @@ struct NoNews {
     certain: BTreeSet<ObjectId>,
     /// And what goes with something it hung on that was deleted ([`World::below_gone`]).
     below: BTreeMap<ObjectId, ObjectId>,
+    /// And what would come to hang on itself if it went in: only a part of what hangs together goes in now. Since when that is a guess ([`World::rings_with`]).
+    rings: BTreeMap<ObjectId, Frame>,
 }
 
 impl GoesIn {
@@ -1185,7 +1259,7 @@ fn only_these(b: &Arrival, cells: &BTreeSet<CellKey>, at: &dyn Fn(&CellKey) -> F
 mod tests {
     use pe_seams::test_util::TestKeys;
 
-    use super::super::joined::tests::{BOX, and_boxes, given, lies, part, two_boxes, with_people};
+    use super::super::joined::tests::{BOX, and_boxes, boxes_and, given, lies, part, two_boxes, with_people};
     use super::*;
     use crate::PeWorld;
 
@@ -1241,7 +1315,7 @@ mod tests {
             let brings = Some(Arrival { cells: Vec::new(), ..giver.things_at(at, [BOX]).expect("it is kept") });
             let (places, stood, also) = (Vec::new(), BTreeSet::new(), BTreeSet::from([BOX]));
             let (alone, log, counted, from) = (BTreeSet::new(), Arc::default(), Arc::default(), keys.key(1));
-            let a = GoesIn { from, at, since: None, places, alone, log, also, brings, stood, counted };
+            let a = GoesIn { from, at, since: None, places, alone, log, also, brings, stood, counted, same: None };
             r.cells.arrivals.far().with(|l| l.answers.insert(at, vec![Arc::new(a)]));
             r.step(&[], false);
             assert_eq!(r.world.part_world().is_some(), goes_in, "since {since}: whether it has a map at 50");
@@ -1250,6 +1324,80 @@ mod tests {
             (at.next().0..=60).for_each(|_| _ = r.step(&[], false));
             let holds = r.world.pe_world().expect("a world").holds_all();
             assert_eq!(holds, Some(Frame(since)), "since when all of it is held");
+        }
+    }
+
+    /// (Point 30) Somebody has the box 1 m elsewhere as of 50, and that goes in. Later somebody says as of 52 that the place is the same as here. All is stepped again since 50, with the first answer or
+    /// without it. Without, the box lies where it did before, and the place isn't taken for the one that they said:
+    /// - for whatever waits for a word on it nothing changes, so nobody waits;
+    /// - it is noted, up to when it's right by itself;
+    /// - an answer as of that very frame counts instead, and then the note is gone. So it is once this player is there, or nobody has it.
+    ///
+    /// Two say so as of the same frame, and the second one takes nothing back (@chunks-reviewer).
+    ///
+    /// Red without the comparison: then nothing is noted, and the wrong place counts as right for good. And red if a place isn't compared any more once it's noted.
+    #[test]
+    fn what_is_said_to_be_the_same_is_looked_at_again_as_it_goes_in_again() {
+        let keys = TestKeys::new(5, 3);
+        let scene = |x: f64| {
+            let mut r = with_people((-12.3, 0.25), (x, 0.25), &[], &since_ever(&keys, -200.0, 10.0));
+            r.step(&[&is_away(&keys)], false);
+            (31..50).for_each(|_| _ = r.step(&[], false));
+            r.keyframe(Frame(50));
+            assert!(r.count_as_stated(Frame(50)), "it is kept");
+            r
+        };
+        for (lost, then) in [(false, "nothing"), (true, "an answer"), (true, "nobody has it")] {
+            let what = format!("lost {lost}, then {then}");
+            let (mut r, mut giver) = (scene(18.3), scene(19.3));
+            let c = part(&giver).places().cell(BOX).expect("a place");
+            for r in [&mut r, &mut giver] {
+                r.tell_others(keys.key(0), 60);
+                r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(NobodyNear)));
+            }
+            let vector = r.vector.clone();
+            let (world, image) = r.save_state().expect("a state");
+            let first = says(&giver, keys.key(1), Frame(50), None, c);
+            r.take_far(&first).expect("it is taken");
+            (50..52).for_each(|_| _ = r.step(&[], false));
+            (50..52).for_each(|_| _ = giver.step(&[], false));
+            giver.keyframe(Frame(52));
+            assert!(giver.count_as_stated(Frame(52)), "it is kept");
+            assert_eq!(lies(&r, BOX), lies(&giver, BOX), "{what}: it is in");
+            (52..55).for_each(|_| _ = r.step(&[], false));
+            let (from, at, since) = (keys.key(1), Frame(52), None);
+            let same = Answer { from, at, since, places: vec![(c, PlaceIs::Same)], also: vec![], bytes: vec![] };
+            r.take_far(&same).expect("it is taken");
+            // And a third one says so of the same frame, right after.
+            r.take_far(&Answer { from: keys.key(2), ..same.clone() }).expect("it is taken");
+            (55..60).for_each(|_| _ = r.step(&[], false));
+            assert!(part(&r).not_as_said().is_empty(), "{what}: it is the same");
+            let right = part(&r).right_up_to(&c);
+            if lost {
+                r.cells.arrivals.far().with(|l| l.answers.retain(|f, _| f.0 > 50));
+            }
+            r.restore_state(Frame(50), &world, &image, &vector).expect("it is one of its own");
+            (50..60).for_each(|_| _ = r.step(&[], false));
+            assert_eq!(lies(&r, BOX) == lies(&giver, BOX), !lost, "{what}: it tests nothing");
+            let noted = |r: &ReplicaImpl<PeWorld>| part(r).not_as_said().get(&c).map(|n| n.at);
+            assert_eq!(noted(&r), lost.then_some(at), "{what}: whether it is noted");
+            assert_eq!(part(&r).right_up_to(&c), right, "{what}: nobody waits for it");
+            assert_eq!(part(&r).row_as_of(BOX) < Some(at), lost, "{what}: as of when the box is right");
+            match then {
+                "an answer" => {
+                    let again = says(&giver, keys.key(1), at, None, c);
+                    r.take_far(&again).expect("it is taken");
+                    r.step(&[], false);
+                    assert_eq!(lies(&r, BOX), lies(&giver, BOX), "{what}: it is right again");
+                    assert_eq!(noted(&r), None, "{what}: nobody asks for it any more");
+                }
+                "nobody has it" => {
+                    let had = lies(&r, BOX);
+                    pe_seams::presence::walking::Walks::stay_as_they_are(&mut r, &[c].into());
+                    assert_eq!((noted(&r), lies(&r, BOX)), (None, had), "{what}: it stays");
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1269,6 +1417,7 @@ mod tests {
             brings: None,
             stood: BTreeSet::new(),
             counted: Arc::default(),
+            same: None,
         };
         live.far().with(|l| [2, 5].into_iter().for_each(|f| _ = l.answers.insert(Frame(f), vec![Arc::new(says(f))])));
         let copy = live.held_from(Frame(3));
@@ -1355,6 +1504,7 @@ mod tests {
                 brings,
                 stood,
                 counted: Arc::default(),
+                same: None,
             };
 
             both.into_iter().for_each(|x| push(&mut r, x, 0.3));
@@ -1380,6 +1530,58 @@ mod tests {
             assert_eq!(both.map(|x| part(&r).open().things.contains_key(&x)), left, "{what}: a guess");
             assert_eq!(both.map(|x| part(&r).row_as_of(x)), [Some(Frame(50)); 2], "{what}");
         }
+    }
+
+    /// The table hangs on the lamp here, as of 60, and somebody has the lamp on the table as of 50. With only that, each would hang on the other. So it doesn't go in, and it isn't right as it is
+    /// either: it's a guess and is asked for, and with the next answer, which has both, they are as the other one has them. Red with that not marked: two who stand still would have it otherwise for
+    /// good, and nobody would ask.
+    #[test]
+    fn what_would_hang_on_itself_is_a_guess_until_all_of_it_comes() {
+        let keys = TestKeys::new(5, 2);
+        let [lamp, table] = [1, 2].map(|n| ObjectId::from_u128((1 << 90) + n));
+        let scene = |hangs: ObjectId, on: ObjectId| {
+            let mut r = boxes_and((-12.3, 0.25), (18.3, 0.25), &[], &[], |w: &mut World| {
+                for (x, on) in [(on, None), (hangs, Some(on))] {
+                    w.create(x, on, keys.key(0), pe_world::GENESIS).expect("made");
+                    let at = Pos::ORIGIN.checked_add(Offset([40.0, 1.0, 16.3])).expect("in range");
+                    let t = match on {
+                        Some(_) => pe_sim::Transform::local([0.0, 0.5, 0.0]),
+                        None => pe_sim::Transform::at(at),
+                    };
+                    w.insert(x, t).expect("placed");
+                }
+            });
+            for f in [50, 60] {
+                while r.frame < Frame(f) {
+                    r.step(&[], false);
+                }
+                r.keyframe(Frame(f));
+            }
+            r
+        };
+        let (mut r, giver) = (scene(table, lamp), scene(lamp, table));
+        let c = part(&giver).places().cell(table).expect("a place");
+        let answer = |f: u64| {
+            let f = Frame(f);
+            let cells = vec![(c, Known { state: CellState::Whole { since: f }, within: false })];
+            let brings = Some(Arrival { cells, ..giver.things_at(f, [lamp, table]).expect("it is kept") });
+            let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
+            let (places, stood) = (vec![(c, PlaceIs::Here(Hash::ZERO))], BTreeSet::new());
+            let (from, counted) = (keys.key(1), Arc::default());
+            Arc::new(GoesIn { from, at: f, since: None, places, alone, log, also, brings, stood, counted, same: None })
+        };
+        r.tell_others(keys.key(0), 60);
+        let w = r.world.part_world_mut().expect("a part");
+        w.set_others(Some(Arc::new(NobodyNear)));
+        let now = w.clone();
+        w.rows_are_as_of([table], keys.key(1), Frame(60), &now);
+        let up = |r: &ReplicaImpl<PeWorld>| [lamp, table].map(|x| part(r).store().parent(x));
+        let is_guess = |r: &ReplicaImpl<PeWorld>| [lamp, table].map(|x| part(r).open().things.contains_key(&x));
+        r.answer_goes_in(&answer(50), Frame(60)).expect("it goes in");
+        assert_eq!((up(&r), is_guess(&r)), ([None, Some(lamp)], [true, true]));
+        r.answer_goes_in(&answer(60), Frame(60)).expect("it goes in");
+        assert_eq!((up(&r), is_guess(&r)), ([Some(table), None], [false, false]));
+        assert!(part(&r).same_object(part(&giver), lamp) && part(&r).same_object(part(&giver), table));
     }
 
     /// This player has been beside everything all the while, and all places are old for them, or none.
@@ -1504,6 +1706,7 @@ mod tests {
                 brings,
                 stood,
                 counted: Arc::default(),
+                same: None,
             };
 
             if i.since != 0.0 {
@@ -1594,7 +1797,19 @@ mod tests {
             let (alone, log, also) = (BTreeSet::new(), Arc::default(), BTreeSet::new());
             let (from, at, counted) = (keys.key(1), Frame(50), Arc::default());
             let (places, stood) = (vec![(c, PlaceIs::Here(Hash::ZERO))], BTreeSet::new());
-            let a = Arc::new(GoesIn { from, at, since: None, places, alone, log, also, brings, stood, counted });
+            let a = Arc::new(GoesIn {
+                from,
+                at,
+                since: None,
+                places,
+                alone,
+                log,
+                also,
+                brings,
+                stood,
+                counted,
+                same: None,
+            });
             let said = lies(&giver, BOX);
             // The running game, and then the copy beside it.
             for (again, kept, runs, anew) in [(false, kept, false, false), (true, false, runs, anew)] {
@@ -1683,6 +1898,7 @@ mod tests {
                 brings,
                 stood,
                 counted: Arc::default(),
+                same: None,
             };
             assert!(r.state_of(at).is_some(), "early {early}: it isn't kept");
             for r in [&r, &giver] {
@@ -1801,6 +2017,7 @@ mod tests {
                 brings,
                 stood,
                 counted: Arc::default(),
+                same: None,
             };
             r.world.part_world_mut().expect("a part").set_others(Some(Arc::new(Beside(true))));
             let had = r.physics.velocity(ball).expect("a body");
@@ -2578,6 +2795,48 @@ mod tests {
         both.each_ref().map(|r| lies(r, LAMP).map(|at| at[0]))
     }
 
+    /// (Found with `it_goes_on_settling_while_three_run_side_by_side`) A place wakes as somebody comes into it, and what lies in it settles there, the same for everybody. A moment later an answer comes from before that, with the
+    /// box just as it was here too: it says nothing new, and the box stays as it is since the place woke. But if the box was brought by somebody else meanwhile, the answer counts, as ever. Red with what woke here taken for
+    /// something that others brought: the box went back to where it was before, on this machine alone, and was certain there.
+    #[test]
+    fn what_was_said_from_before_a_place_woke_doesn_t_undo_that() {
+        let keys = TestKeys::new(5, 3);
+        let scene = |me: usize, x: f64| {
+            let mut r = and_boxes((-12.3, 0.25), (x, 0.25), &[]);
+            let w = r.world.part_world_mut().expect("a part");
+            w.hold_all(Frame(0));
+            let far = Pos::ORIGIN.checked_add(Offset([2_000.0, 0.25, 16.3])).expect("in range");
+            pe_world::test_util::stand_at(w, 1, &[(keys.key(0), far), (keys.key(1), far)], Frame(5));
+            r.tell_others(keys.key(me), 60);
+            for f in 30..126 {
+                if f == 120 {
+                    r.keyframe(Frame(f));
+                    assert!(r.count_as_stated(Frame(f)), "it is kept");
+                }
+                r.step(&[], true);
+            }
+            r
+        };
+        for own in [true, false] {
+            let (mut r, giver, mut woken) = (scene(0, 18.3), scene(1, 18.3), scene(0, 18.6));
+            let c = part(&r).places().cell(BOX).expect("a place");
+            let (before, after) = (lies(&r, BOX), lies(&woken, BOX));
+            assert!(before != after && before == lies(&giver, BOX), "it tests nothing: {before:?}, {after:?}");
+            let of = own.then(|| Arc::new(given(&mut r, [BOX], &[c].into())));
+            // The place is only as new as what it was made of.
+            let cells = vec![(c, Known { state: CellState::Whole { since: Frame(0) }, within: false })];
+            let woken = Arrival { woke: true, replaces: true, own: of, cells, ..given(&mut woken, [BOX], &[c].into()) };
+            r.put_arrival(&woken).expect("it goes in");
+            assert_eq!(lies(&r, BOX), after);
+            r.take_far(&says(&giver, keys.key(1), Frame(120), None, c)).expect("it is taken");
+            let waits = r.cells.arrivals.far().with(|l| std::mem::take(&mut l.answers));
+            for a in waits.into_values().flatten() {
+                r.answer_goes_in(&a, r.frame).expect("it goes in");
+            }
+            assert_eq!(lies(&r, BOX), if own { after } else { before }, "its own: {own}");
+        }
+    }
+
     /// By a third player. Whoever deleted it themselves never takes it back, whatever the lot says ([`ReplicaImpl::judge`]).
     fn deletes(keys: &TestKeys, f: u64, x: ObjectId) -> SignedEntry {
         use pe_world::edit::{Actor, Op, Target, Transaction};
@@ -2663,6 +2922,7 @@ mod tests {
                     brings: brings.clone(),
                     stood: BTreeSet::new(),
                     counted: Arc::default(),
+                    same: None,
                 };
                 r.tell_others(TestKeys::new(5, 2).key(0), 60);
                 let w = r.world.part_world_mut().expect("a part");
@@ -2740,6 +3000,7 @@ mod tests {
                     brings: Some(brings),
                     stood: BTreeSet::new(),
                     counted: Arc::default(),
+                    same: None,
                 };
                 let ties: Vec<_> = r.ties_with(&a).into_iter().map(|t| (t.thing, t.at, t.here, t.theirs)).collect();
                 let told = if certain { vec![] } else { vec![(x, Frame(30), x == BOX, true)] };
@@ -2799,6 +3060,7 @@ mod tests {
                 brings,
                 stood,
                 counted: Arc::default(),
+                same: None,
             };
             (40..52).for_each(|_| {
                 r.step(&[], false);

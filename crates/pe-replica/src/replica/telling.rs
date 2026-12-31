@@ -3681,7 +3681,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             a.world.are_certain_yet(still, at);
             let (open, bytes) = (a.world.open(), a.to_bytes()?);
             let bytes = before.map_or_else(|| [&[THINGS], &bytes[..]].concat(), |acts| before_bytes(&acts, &bytes));
-            Some((!(open.things.is_empty() && open.cells.is_empty()), bytes))
+            // Whatever lacks what a script did is a guess, whoever hears it.
+            let without = self.without_a_script_from().is_some_and(|from| from < at);
+            Some((without || !(open.things.is_empty() && open.cells.is_empty()), bytes))
         });
         let Some((open, state)) = state else {
             self.telling.counts.lost += 1;
@@ -3839,6 +3841,10 @@ impl<W: WorldModel> Passed for ReplicaImpl<W> {
 
     fn both(&self, other: &MemberKey, at: Frame) -> Option<Vec<ObjectId>> {
         ReplicaImpl::both(self, other, at)
+    }
+
+    fn left_out(&self, at: Frame) -> Vec<ObjectId> {
+        self.telling.near.get(&at).map_or_else(Vec::new, |near| near.copies.keys().copied().collect())
     }
 
     fn from(&self) -> Frame {

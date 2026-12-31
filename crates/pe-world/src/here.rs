@@ -560,7 +560,10 @@ impl World {
             self.note_happened(frame, &named, entry, matches!(done.0, Outcome::Applied { .. }));
         }
         if traced.is_some() && is_edit {
-            self.note_edit(&before, &missed, &named, &done.1);
+            // What moves along with it, and how large and where a thing is, goes by all of it.
+            let mut whole = done.1.changed();
+            whole.extend(by.iter().flat_map(|(_, t)| t.all()));
+            self.note_edit(&before, &missed, &named, &done.1, whole);
         }
         if !known || guessed {
             // What it named and what it did, where that was before it, and what it made or brought back where that is.
@@ -595,6 +598,9 @@ impl World {
             // Nobody says of a mark by itself that it is right.
             let leans_on = leans_on.filter(|_| known && near_enough && marks.is_empty());
             self.open_cells(marks, frame);
+            if traced.is_some() && is_edit {
+                self.note_marked(changed.clone(), leans_on.as_ref());
+            }
             let changed = before.with_below(changed);
             self.mark_open_in(changed.clone(), frame, &before.places());
             let made: Vec<ObjectId> = done.1.created.iter().copied().filter(|x| self.find(*x) == Found::Here).collect();

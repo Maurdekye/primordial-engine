@@ -1255,6 +1255,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
     pub(super) fn begin_part(&mut self, f: Frame, live: bool) {
         // Read first: whatever is counted is in place by then. And added last, as the state kept for `f` doesn't count it yet.
         let changed = self.cells.arrivals.changed_at(f);
+        // Where this player is themselves, it's theirs, whatever anybody had said of it before (point 30).
+        if let Some(me) = self.cells.arrivals.me()
+            && let Some(w) = self.world.part_world_mut().filter(|w| !w.not_as_said().is_empty())
+        {
+            let there = w.presences();
+            w.are_as_said(|c, _| there.present(&me, c).is_some());
+        }
         self.come_in(f, live);
         self.vector.add_came(changed);
         self.mark_for_the_silent(f);
@@ -1798,6 +1805,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             ids.extend(all.intersection(&a.ids));
         }
         ids.retain(|x| !awake.contains_key(x) && !right.contains(x));
+        // What would hang on itself with only this going in stays as it is, and is a guess until all of it comes.
+        let rings = self.world.part_world().expect("a part").rings_with(&a.world, &ids);
+        ids.retain(|x| !rings.contains_key(x));
+        rings.keys().for_each(|x| _ = self.telling.just_came.remove(x));
         // Whole groups come and go. A guess passes on by touch alone, but a group is all that is near each other: what lies beside a guess
         // without a touch is right here, and it has to go and come with it, as the same that it was. Its rows stay, and so it is no guess.
         let whole = if a.woke { BTreeSet::new() } else { self.beside_those(a, &ids)? };
@@ -1843,11 +1854,13 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
 
         let w = self.world.part_world_mut().expect("a part");
-        w.put_in(&a.world, &ids).map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
+        let went_in = if a.own.is_some() { w.put_in_woken(&a.world, &ids) } else { w.put_in(&a.world, &ids) };
+        went_in.map_err(|_| PhysicsError::InvalidValue("a part of another registry"))?;
         w.went_along(&below, &a.world);
         // An older copy only stands in, and somebody moved a group since that one of its things hangs in: that is where its row says now, not where its body was then.
         let at = |w: &World, x: &ObjectId| w.store().world_transform(*x);
-        let its = ids.iter().filter(|x| a.stands && part.holds(**x) && w.store().exists(**x));
+        let its = ids.iter().filter(|_| a.stands).chain(rings.keys());
+        let its = its.filter(|x| part.holds(**x) && w.store().exists(**x));
         let along: Vec<ObjectId> = its.copied().filter(|x| at(w, x) != at(&a.world, x)).collect();
         let how = |x: &ObjectId| if part.has_static(*x) { Change::Rebuilt } else { Change::Teleported };
         let along: Vec<(ObjectId, Change)> = along.iter().map(|x| (*x, how(x))).collect();
@@ -1858,7 +1871,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         w.are_found(&found, a.at);
         if by_edit && w.holds_all().is_some() {
             let guess = |x: &ObjectId| a.world.open().things.contains_key(x);
-            let exact: Vec<ObjectId> = a.ids.iter().copied().filter(|x| !guess(x)).collect();
+            let exact: Vec<ObjectId> = a.ids.iter().copied().filter(|x| !guess(x) && !rings.contains_key(x)).collect();
             // All of them told the same.
             if let Some(&who) = a.tellers.first() {
                 w.rows_are_as_of(exact.iter().copied(), who, a.at, &a.world);
@@ -1894,6 +1907,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         w.are_certain(right);
         w.close_cells(&came);
+        rings.iter().for_each(|(x, since)| w.mark_open(w.with_all_below([*x]), (*since).min(a.at)));
         w.follow_open();
         if !along.is_empty() {
             self.faults += u64::from(self.reconcile(a.at, &along).faults);

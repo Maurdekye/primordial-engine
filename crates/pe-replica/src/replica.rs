@@ -2756,6 +2756,10 @@ pub struct ReplicaImpl<W: WorldModel> {
     /// an import, even once it arrives (part 3: it then runs from its arrival on, never replayed into the history,
     /// whose base was let go).
     module_gone: BTreeMap<Hash, Frame>,
+    /// (Regions) What the modules counted gone did isn't missed now ([`Replica::goes_on_without_them`]).
+    goes_on_without: bool,
+    /// (Regions) Those of `module_gone` for which that was so once, each with the frame up to which it was: what was stated without them by then stays so.
+    went_without: BTreeMap<Hash, Frame>,
     /// (Test hook) A change below the floor rolls the live line back to it even when nothing above it changed, as
     /// before M2 F6 E: rows that need a live line behind a standing swap build it this way.
     floor_rollback: bool,
@@ -3414,6 +3418,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             swapped_ns_max: 0,
             module_lacking: BTreeMap::new(),
             module_gone: BTreeMap::new(),
+            goes_on_without: false,
+            went_without: BTreeMap::new(),
             floor_rollback: false,
             hold_wait: None,
             hold_answer: None,
@@ -5063,6 +5069,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
             }
             self.missing_from.clear();
             self.module_gone.clear();
+            self.went_without.clear();
             self.late_module_from = None;
             // (S1, the no-keeper serve guard) As an import at its base does: the job fed every entry stamped from the
             // base on, so the new history lacks only what is stamped below it past the image's heads.
@@ -7290,6 +7297,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         let (mut pending, mut gone) = (None::<Frame>, None::<Frame>);
         for (m, at) in self.modules_needed() {
             let slot = if self.module_gone.contains_key(&m) {
+                if self.is_accepted(&m, at) {
+                    continue;
+                }
                 &mut gone
             } else if !runner.holds(&m) || self.missing_from.contains_key(&m) {
                 &mut pending
@@ -7300,6 +7310,19 @@ impl<W: WorldModel> ReplicaImpl<W> {
         }
         // A module that came after the floor passed its activation holds until the re-run from there has ended.
         (([pending, self.late_module_from].into_iter().flatten().min()), gone)
+    }
+
+    /// (Regions) Whether this machine's world counts without what `module` did from `at` on ([`Replica::goes_on_without_them`]).
+    fn is_accepted(&self, module: &Hash, at: Frame) -> bool {
+        let went = || self.went_without.get(module).is_some_and(|until| at < *until);
+        self.module_gone.contains_key(module) && (self.goes_on_without || went())
+    }
+
+    /// (Regions; `70-scripts-that-come-with-a-return.md`, 5a) From which frame on the world here lacks what a script did that this machine hasn't built, whether that may still come or not: every state from after that is
+    /// without it. Nobody is told of one as if it were certain, and none is stated; all that the script didn't touch is right in it, so it is given on as a guess ([`Walks::give`]).
+    pub(super) fn without_a_script_from(&self) -> Option<Frame> {
+        let (pending, gone) = self.module_holds();
+        [pending, gone].into_iter().flatten().min().filter(|_| self.world.in_parts())
     }
 
     /// The modules this machine's history needs, each with the first frame it runs in: those of the scripts the world
@@ -7434,7 +7457,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Nor above a change of who is a member that my world lacks below its import.
         let lacked = self.lacked_members.first().copied().into_iter().chain(self.told_members).min();
         // Nor from where my world misses something of the one I came into (regions, step 2).
-        let held_from = [self.module_holds().0, self.full_hold_from(), lacked, self.part_from];
+        let without = self.module_holds().0.into_iter().chain(self.without_a_script_from()).min();
+        let held_from = [without, self.full_hold_from(), lacked, self.part_from];
         let held_from = held_from.into_iter().flatten().min();
         let window_low = held_from.map_or(window_low, |h| window_low.min(h));
         // A record over a hole the source hasn't declared void waits: the swap of the re-run that brings the entry in
@@ -8102,6 +8126,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // The imported state was stepped by its sources with every module: nothing of mine below it is left.
         self.missing_from.clear();
         self.module_gone.clear();
+        self.went_without.clear();
         self.late_module_from = None;
         self.publish();
     }
@@ -9141,7 +9166,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
         if self.late_module_from.is_some_and(|a| self.rerun_base <= a) {
             self.late_module_from = None;
         }
-        self.missing_from.retain(|_, f| *f < self.rerun_base);
+        // But what the copy stepped without as well, since it can't be built, is lacking in all of it.
+        let gone = self.world.in_parts().then_some(&self.module_gone);
+        self.missing_from.retain(|m, f| *f < self.rerun_base || gone.is_some_and(|g| g.contains_key(m)));
     }
 
     fn end_late_module_hold(&mut self) {
@@ -9964,8 +9991,12 @@ impl<W: WorldModel> ReplicaImpl<W> {
                 {
                     runner.ask_for(asset, row, w.blobs());
                 }
-                if runner.wait_loaded(&module, &cancel).is_err() {
-                    return None;
+                match runner.wait_loaded(&module, &cancel) {
+                    Ok(()) => {}
+                    // In a world of parts it is stepped without, as the live one is: nothing of that is stated ([`Self::without_a_script_from`]). Else no late action went in here any more, and the player was sent to the others'
+                    // world over and over, which brings no module.
+                    Err(crate::logic::Waited::Failed(_)) if self.world.in_parts() => {}
+                    Err(_) => return None,
                 }
             }
         }
@@ -13741,8 +13772,9 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
     fn lacks_from_before(&self) -> bool {
         // A job that begins before it clears it as it starts. One that waits to begin there may still bring it in, and no other does.
         let lost = self.open_loss().is_some_and(|l| self.rerun_pending.is_none_or(|p| p > l));
-        let other = self.told_members.is_some() || self.module_holds().1.is_some();
-        self.world.in_parts() && (lost || self.lacks_an_action() || self.import_at.is_some() && other)
+        // Not for a script that can't be built here: the others' world brings none ([`Self::without_a_script_from`]).
+        self.world.in_parts()
+            && (lost || self.lacks_an_action() || self.import_at.is_some() && self.told_members.is_some())
     }
 
     fn let_loss_be(&mut self) -> bool {
@@ -14167,6 +14199,28 @@ impl<W: WorldModel> Replica for ReplicaImpl<W> {
 
     fn modules(&self) -> Vec<(Hash, Bytes)> {
         self.runner.as_ref().map_or_else(Vec::new, |r| r.modules())
+    }
+
+    fn without_a_script(&self) -> Option<(Frame, bool)> {
+        let from = self.without_a_script_from()?;
+        let runner = self.runner.as_deref()?;
+        let mut missed = self.modules_needed().into_iter().filter(|(m, at)| !self.is_accepted(m, *at));
+        Some((from, missed.any(|(m, _)| runner.build_failed(&m))))
+    }
+
+    fn scripts_not_built(&self) -> Vec<([u8; 32], Frame)> {
+        let Some(runner) = self.runner.as_deref().filter(|_| self.world.in_parts()) else { return Vec::new() };
+        let all = self.world.script_activations().into_iter();
+        all.filter(|(_, m, _)| runner.build_failed(m) && !runner.holds(m)).map(|(asset, _, at)| (asset, at)).collect()
+    }
+
+    fn goes_on_without_them(&mut self, on: bool) {
+        if self.goes_on_without && !on {
+            // What was stated without them stays so: it can't be taken back, and the frames after it rest on it. One that may still come held everything back all along.
+            let until = self.frame;
+            self.went_without.extend(self.module_gone.keys().map(|m| (*m, until)));
+        }
+        self.goes_on_without = on;
     }
 
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {

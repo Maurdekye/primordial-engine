@@ -1008,6 +1008,22 @@ impl World {
         Hash::of(AS_SAID, &b)
     }
 
+    /// Those of `cells` in which something else lies than in `was`, each by itself and not with smaller ones. Unlike [`Self::hash_of_each`] it doesn't matter whether a root was taken since. It costs all that
+    /// lies there, twice.
+    pub fn places_that_differ(
+        &self,
+        was: &World,
+        cells: impl IntoIterator<Item = pe_core::coords::CellKey>,
+    ) -> BTreeSet<pe_core::coords::CellKey> {
+        // Looked up once: for each place anew it took 160 us.
+        let (now, then) = (self.cubes(), was.cubes());
+        let differs = |c: &pe_core::coords::CellKey| {
+            let [a, b] = [&now, &then].map(|w| w.things_in(&[(*c, false)]));
+            a != b || a.iter().any(|x| self.hash_as_said(*x) != was.hash_as_said(*x))
+        };
+        cells.into_iter().filter(differs).collect()
+    }
+
     /// An object's leaf hash (6.3): `H("pe.obj" ‖ record)`. The cached one (6.4) if no write touched the object since
     /// the last [`World::refresh_tree_cache`], else computed from its rows.
     pub fn object_hash(&self, id: ObjectId) -> Option<Hash> {
@@ -1404,7 +1420,7 @@ impl World {
         after: &dyn Fn(Option<ObjectId>, usize) -> Vec<ObjectId>,
         held: &dyn Fn(ObjectId) -> Option<BodyState>,
     ) -> bool {
-        let mut round = self.last_tree.get().round;
+        let mut round = self.last_tree.get(self.digests).round;
         let mut found = KeptCheck::default();
         let [bodies, rows] = &mut round.bodies;
         found.go(
@@ -1419,12 +1435,12 @@ impl World {
         // A row left over, of a body that is gone or has none.
         let after = |at| self.store.rows_after(BodyState::ID, at).map(|(id, _)| id).take(ROUND).collect();
         found.go(rows, after, |id| held(id).is_some());
-        !self.last_tree.checked(|r| r.bodies = round.bodies, found)
+        !self.last_tree.checked(self.digests, |r| r.bodies = round.bodies, found)
     }
 
-    /// The places in the last tree by cell, with the frame of its state.
+    /// The places in the last tree by cell of a world like this one, with the frame of its state.
     pub(crate) fn places_of_tree(&self) -> Option<(Frame, crate::places::Places)> {
-        let last = self.last_tree.get().last?;
+        let last = self.last_tree.get(self.digests).last?;
         Some((last.store.frame(), last.tries.cells.as_ref()?.places().clone()))
     }
 
@@ -1521,6 +1537,10 @@ struct Tries {
 /// served to a joining player and the next root start from each other's. Any state may come next, an older one too: what
 /// differs is found by comparing the two, not from marks.
 ///
+/// There are two of them: one of worlds whose body rows were written for a root, with its digests, and one of worlds the running game wrote them in, with those of the
+/// last root they had, or none ([`World::digests`]). The same state differs in the row of every body between the two, resting ones too. From a single one, each root and
+/// then the running game's next question would hash everything there is. Which one a world begins from changes nothing but the work.
+///
 /// Tries made from the last ones are checked in a few places before they are used, going round ([`check`]), and so are the
 /// body rows taken from an earlier state ([`World::check_body_rows`]). Once one was wrong nothing is kept here any more and
 /// every trie is made anew from the rows: what went wrong once may again, and a wrong root takes its player out of step
@@ -1528,14 +1548,21 @@ struct Tries {
 #[derive(Clone, Default)]
 pub(crate) struct LastTree(Arc<std::sync::Mutex<Kept>>);
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Kept {
-    last: Option<Arc<KeptTrie>>,
-    round: Round,
+    /// As the running game writes the rows, and as a root needs them.
+    like: [One; 2],
     /// Since the last [`World::take_kept_check`].
     found: KeptCheck,
     /// A check found something wrong.
     off: bool,
+}
+
+/// What is kept for one kind of world. The checks of each go round by themselves: taking turns in one round, they might never look at some entries.
+#[derive(Clone, Default)]
+struct One {
+    last: Option<Arc<KeptTrie>>,
+    round: Round,
 }
 
 /// How many entries a check looks at of each kind.
@@ -1590,33 +1617,38 @@ impl LastTree {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn get(&self) -> Kept {
-        self.slot().clone()
+    /// What is kept for this kind of world. Where nothing is yet, the other kind's tries to begin from: whoever joins gets rows with digests, and their running game
+    /// goes on from those.
+    fn get(&self, digests: bool) -> One {
+        let kept = self.slot();
+        let (own, other) = (&kept.like[usize::from(digests)], &kept.like[usize::from(!digests)]);
+        One { last: own.last.as_ref().or(other.last.as_ref()).cloned(), round: own.round }
     }
 
-    fn keep(&self, to: KeptTrie) {
+    fn keep(&self, digests: bool, to: KeptTrie) {
         let to = Some(Arc::new(to));
         // What isn't kept is freed with the lock given back.
         let _freed = {
             let mut kept = self.slot();
-            if kept.off { to } else { std::mem::replace(&mut kept.last, to) }
+            if kept.off { to } else { std::mem::replace(&mut kept.like[usize::from(digests)].last, to) }
         };
     }
 
     fn forget(&self) {
-        let _freed = self.slot().last.take();
+        let _freed = self.slot().like.each_mut().map(|one| one.last.take());
     }
 
     /// A check went on (`round` notes where) and found this. Whether nothing is kept any more, on what this one found or one
     /// on another thread: then what was made from the last tries can't be trusted either.
-    fn checked(&self, round: impl FnOnce(&mut Round), found: KeptCheck) -> bool {
+    fn checked(&self, digests: bool, round: impl FnOnce(&mut Round), found: KeptCheck) -> bool {
         let (off, _freed) = {
             let mut kept = self.slot();
-            round(&mut kept.round);
+            round(&mut kept.like[usize::from(digests)].round);
             kept.found.compared += found.compared;
             kept.found.wrong += found.wrong;
             kept.off |= found.wrong > 0;
-            (kept.off, if kept.off { kept.last.take() } else { None })
+            let off = kept.off;
+            (off, kept.like.each_mut().map(|one| one.last.take_if(|_| off)))
         };
         off
     }
@@ -1715,7 +1747,9 @@ pub fn taken() -> u64 {
 fn tries_of(world: &World) -> Tries {
     #[cfg(any(test, feature = "test-util"))]
     TAKEN.with(|n| n.set(n.get() + 1));
-    let Kept { last, mut round, off, .. } = world.last_tree.get();
+    // In this order: if another thread's check switches it off in between, what is taken here isn't trusted.
+    let One { last, mut round } = world.last_tree.get(world.digests);
+    let off = !world.may_keep();
     // Nor from tries whose hashes say something else of a component than this world does.
     let described = |l: &KeptTrie| {
         let (had, has) = (l.store.registry(), world.store.registry());
@@ -1748,13 +1782,13 @@ fn tries_of(world: &World) -> Tries {
                 tables: std::array::from_fn(table),
             };
             let found = check(world, &tries, &mut round);
-            let off = world
-                .last_tree
-                .checked(|r| (r.objects, r.tables, r.cells) = (round.objects, round.tables, round.cells), found);
+            let noted = |r: &mut Round| (r.objects, r.tables, r.cells) = (round.objects, round.tables, round.cells);
+            let off = world.last_tree.checked(world.digests, noted, found);
             if off { tries_from_rows(world) } else { tries }
         }
     };
-    world.last_tree.keep(KeptTrie { store: world.store.clone(), tables: KeptTables::of(world), tries: tries.clone() });
+    let kept = KeptTrie { store: world.store.clone(), tables: KeptTables::of(world), tries: tries.clone() };
+    world.last_tree.keep(world.digests, kept);
     tries
 }
 
@@ -2624,11 +2658,11 @@ mod table_row_tests {
             assert!(clean.compared > 4 * 40 && clean.wrong == 0, "{clean:?}");
             assert_eq!(w.take_kept_check(), KeptCheck::default(), "each counted once");
 
-            let last = w.last_tree.get().last.expect("kept");
+            let last = w.last_tree.get(false).last.expect("kept");
             let mut tries = last.tries.clone();
             let trie = at.map_or(&mut tries.objects, |i: usize| &mut tries.tables[i]);
             *trie = Trie::with(trie.as_ref(), &[(if there { c } else { nobody }, to)]);
-            w.last_tree.keep(KeptTrie { store: last.store.clone(), tables: KeptTables::of(&w), tries });
+            w.last_tree.keep(false, KeptTrie { store: last.store.clone(), tables: KeptTables::of(&w), tries });
             let found = (0..100).find(|_| {
                 let root = w.root_hash(D);
                 let found = w.take_kept_check().wrong > 0;
@@ -2636,8 +2670,12 @@ mod table_row_tests {
                 found
             });
             assert!(found.is_some(), "{at:?}, {there}, {to:?}: not found");
-            assert!(w.last_tree.get().last.is_none() && !w.may_keep(), "no longer kept");
-            assert_eq!((w.clone().root_hash(D), w.last_tree.get().last.is_none()), (right, true), "nor after the next");
+            assert!(w.last_tree.get(false).last.is_none() && !w.may_keep(), "no longer kept");
+            assert_eq!(
+                (w.clone().root_hash(D), w.last_tree.get(false).last.is_none()),
+                (right, true),
+                "nor after the next"
+            );
             assert_eq!(w.take_kept_check(), KeptCheck::default(), "nothing kept, nothing to check");
         }
     }
