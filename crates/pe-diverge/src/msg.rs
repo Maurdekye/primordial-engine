@@ -13,7 +13,7 @@ use bytes::Bytes;
 use pe_seams::cubes::is_cube;
 use pe_seams::holding::{HeldRun, Holds};
 use pe_seams::presence::{Zone, read_cell, write_cell};
-use pe_seams::returning::{Kept, Reached};
+use pe_seams::returning::{Kept, Reached, Scripts};
 use pe_seams::{
     CellIs, CellKey, ChainHead, ChainId, CubeNode, DomainId, EntryRef, Frame, Hash, LeafKey, LineId, MemberKey, Near,
     Nibbles, Node, ObjectId, PhysicsImage, Placed, Pos, Record, SignedEntry, TreePath,
@@ -348,6 +348,12 @@ pub enum Msg {
         root: Hash,
         kept: Kept,
     },
+    /// (Regions) The sender's machine couldn't build these scripts that run, so it plays on in its own version, and nothing of the game goes from or to it. `at` names the line alone, and `root` is zero.
+    CantBuild {
+        at: Key,
+        root: Hash,
+        scripts: Scripts,
+    },
     /// (Regions, step 4) The sender has these real states of cells that were used without them, each with its hash and the domain's step it is of, and
     /// offers them, or says that it has got them by now from the one it is sent to ([`crate::apart`]). `root` is zero.
     Copies {
@@ -449,6 +455,15 @@ pub enum DecodeError {
 /// A place is never NaN.
 impl Eq for Msg {}
 
+/// Whether these bytes are a [`Msg::CantBuild`], without reading them.
+pub fn is_cant_build(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[VERSION, CANT_BUILD])
+}
+
+const CANT_BUILD: u8 = 39;
+/// The most bytes of a script's name in one: it is made of the names of its first two components.
+pub(crate) const MAX_SCRIPT_NAME: usize = 256;
+
 impl Msg {
     /// The key and root every message names.
     pub fn head(&self) -> (Key, Hash) {
@@ -485,6 +500,7 @@ impl Msg {
             | Msg::ApartReply { at, root, .. }
             | Msg::Copies { at, root, .. }
             | Msg::Stays { at, root, .. }
+            | Msg::CantBuild { at, root, .. }
             | Msg::Went { at, root, .. } => (*at, *root),
         }
     }
@@ -527,6 +543,7 @@ impl Msg {
             Msg::Went { .. } => 34,
             Msg::Copies { .. } => 37,
             Msg::Stays { .. } => 38,
+            Msg::CantBuild { .. } => CANT_BUILD,
         });
         put_at(&mut w, &at);
         w.extend_from_slice(&root.0);
@@ -792,6 +809,13 @@ impl Msg {
                 kept.against.iter().for_each(|m| w.extend_from_slice(&m.0));
                 put_count(&mut w, kept.cells.len())?;
                 kept.cells.iter().for_each(|c| write_cell(&mut w, c));
+            }
+            Msg::CantBuild { scripts, .. } => {
+                put_count(&mut w, scripts.len())?;
+                for (script, name) in scripts {
+                    w.extend_from_slice(script);
+                    put_bytes(&mut w, name.as_bytes());
+                }
             }
             Msg::Copies { got, copies, .. } => {
                 w.push(u8::from(*got));
@@ -1114,6 +1138,20 @@ impl Msg {
                 let against = against.collect::<Result<_, DecodeError>>()?;
                 let cells = (0..r.count(4)?).map(|_| r.cell()).collect::<Result<_, DecodeError>>()?;
                 Msg::Stays { at, root, kept: Kept { of: at.frame, parted, first, against, cells } }
+            }
+            CANT_BUILD => {
+                let n = r.count(36)?;
+                if n > MAX_ITEMS {
+                    return Err(DecodeError::TooMany);
+                }
+                let script = |r: &mut Reader| {
+                    let (script, name) = (r.hash()?.0, r.bytes(MAX_SCRIPT_NAME)?);
+                    // Players read it.
+                    let name = std::str::from_utf8(&name).ok().filter(|n| !n.chars().any(char::is_control));
+                    Ok((script, name.ok_or(DecodeError::Tag)?.to_owned()))
+                };
+                let scripts = (0..n).map(|_| script(&mut r)).collect::<Result<_, DecodeError>>()?;
+                Msg::CantBuild { at, root, scripts }
             }
             37 => {
                 let (got, n) = (r.flags(1)? == 1, r.count(73)?);
@@ -2403,6 +2441,11 @@ mod tests {
                     against: [MemberKey([6; 32]), MemberKey([7; 32])].into(),
                     cells: [CellKey { level: 1, c: [-3, 0, 2] }, CellKey { level: -4, c: [9; 3] }].into(),
                 },
+            },
+            Msg::CantBuild {
+                at: at(),
+                root: Hash::ZERO,
+                scripts: [([8; 32], "Door".into()), ([9; 32], String::new())].into(),
             },
             Msg::Went { at: at(), root: Hash::ZERO, went: None },
             Msg::Went { at: at(), root: Hash::ZERO, went: Some(vec![]) },

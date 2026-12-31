@@ -1543,6 +1543,18 @@ impl crate::net::Prebuild for JoinBuilds {
     }
 }
 
+/// Says so if the build thread ends by itself, however that comes: whoever waits for a build would wait for good.
+struct SaysItsEnd(ModuleInbox);
+
+impl Drop for SaysItsEnd {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            crate::err!("pe-app: the build service stopped, so this machine builds no script any more");
+            self.0.builds_nothing("the build service stopped".into());
+        }
+    }
+}
+
 pub fn spawn_attester(
     builder: Arc<Builder>,
     inbox: ModuleInbox,
@@ -1551,6 +1563,7 @@ pub fn spawn_attester(
     me: MemberKey,
 ) -> io::Result<BuildThread> {
     BuildThread::spawn("pe-attester", inbox.thread_stack(), move |flag| {
+        let _says = SaysItsEnd(inbox.clone());
         let mut attester = Attester::new(me);
         // The scripts this machine can't run, as last published: each change is logged.
         let mut not_running: Vec<(AssetId, Frame, String)> = Vec::new();

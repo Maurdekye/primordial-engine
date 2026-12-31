@@ -40,6 +40,9 @@ pub struct Version {
     pub removed: Vec<ObjectId>,
 }
 
+/// Scripts by their assets, each with what players call it: whoever hears of one may have a world that never had it.
+pub type Scripts = BTreeMap<[u8; 32], String>;
+
 /// A place as somebody kept it, from the domain's file or another member, in which time has stood still since: what
 /// [`crate::BuildPlace`] makes ([`crate::Sealed`]). All its cells were come to at the same frame.
 #[derive(Clone)]

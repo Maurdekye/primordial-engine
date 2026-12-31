@@ -2103,13 +2103,18 @@ begin anew from one frame F (`crate::stands`; the design is @engine-architect's,
   have, but only as a guess, in order; one that is in both lists is refused. `without`: those
   whose game hangs, each with the frame, the place and the id of their last action. The author's newest one counts, and it stands until they take it back, leave, or let
   go of their own part. **`TakenBack`:** something could settle after all. **`NotYet`:** the author can't say it yet.
+  **`Busy { from, why }`:** the author isn't through with what was done from `from` on, no later than the entry, and is at it. `why` 0: their machine still has to build a script that runs from there on. It is said once a minute for as long as it takes, and there
+  is no limit to that: a slow build has none (logic.md 6.2). Nobody signs `Still` while somebody's last such word is less than 150 s old, and it is a word like any other for whoever hangs.
+- **A build that failed** is no such case. As soon as the script's start is certain, that machine tells the others which scripts it couldn't build (pe-diverge's `CantBuild`, every 5 s, no signed entry), and from then on nothing of the game goes out or comes in there.
+  It plays on in a version of its own, and the others go on as if its line were cut. Its player can leave and join again, with that version saved first. Nobody can come in through it (`pe-app`'s `own_version`).
+  In that version it goes on without the script and settles, also if nobody else is there. That ends once the script is out and nobody it said so to is there: a script that isn't built here after that is waited for again.
 - **It counts at the end of the first frame at which everybody who is there has one that stands.** Whoever has let go of their own part and goes over to that of the others isn't waited for: there is nothing of theirs to wait for,
   and they may be stuck because nothing settles. Nor is whoever was let in over 60 s ago and hasn't signed yet where they are. **F is 5 s after that frame.** Mostly that frame is the last signature's; it may also be somebody's leaving. Then nobody's word is left, and up to F
   every new one is refused.
 - **Somebody who hangs** may be named 600 s after the author's word began to stand and after the last word of the one who hangs; their "not yet" counts for 900 s at most, and anew if the one before is over 120 s old. The others go on without them if all name the same last action, and are more than half of those who are there. Their part
   ends with F, and they go on with that of the others (`GoesOn`).
 - **Settling:** nothing before F is stated or compared, and what two tell each other counts from F (`Ends::since`). Whoever has signed settles
-  nothing until F. Whoever took it back, or says "not yet", settles only frames from 5 s after that entry on, since it may have been enough before that, unknown to them. Nobody's time stands still, and every action counts as before.
+  nothing until F. Whoever took it back, or says "not yet" or that they are at it, settles only frames from 5 s after that entry on, since it may have been enough before that, unknown to them. Nobody's time stands still, and every action counts as before.
 - **Whose version counts from F** (@world-chunks): of a place, that of whoever has been in it longest, of those who have it for certain; if everybody only guesses it, the same of those; of two who came in the
   same frame the lot names one. For them nothing in it is a guess any more, and it is an old copy for everybody else. Once their part ends, it goes by whoever is next. Where nobody is, the lot goes by what is in the place.
 - **Then everybody compares all of their places again,** as if they had never been told anything, and nothing that is said of a frame before F goes in. Of a thing that lies in two places, the one of whoever has been

@@ -171,6 +171,10 @@ pub trait MenuHost: Send {
     fn catch_up(&mut self) -> bool {
         false
     }
+    /// (Regions) Leave this player's own version and join the others again: `false` with no session manager.
+    fn join_again(&mut self) -> bool {
+        false
+    }
     /// My Domain's page now (crate::mydomain), `None` to show the plain page instead.
     fn my_domain(&self) -> Option<crate::mydomain::Page> {
         None
@@ -826,6 +830,7 @@ impl Menu {
                     access_status,
                     ranges: self.host.has_ranges(),
                     coming: view.as_ref().is_some_and(|v| v.coming),
+                    own_version: view.as_ref().and_then(|v| v.own_version.clone()),
                     home: self.host.in_home(),
                     in_safe: self.host.in_safe_courtyard(),
                     own_reach: self.host.own_reach(),
@@ -1087,6 +1092,8 @@ impl Menu {
                 self.host.start_scripts();
                 "The scripts are starting.".into()
             }
+            Action::JoinAgain if self.host.join_again() => "Your own version is saved first.".into(),
+            Action::JoinAgain => "That needs the in-game sessions".into(),
             Action::Open(w) => {
                 if self.host.open_shipped(w) {
                     format!("Opening the {}…", w.name().to_lowercase())
@@ -2663,6 +2670,9 @@ impl MenuHost for AppHost {
     fn catch_up(&mut self) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::CatchUp))
     }
+    fn join_again(&mut self) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAgain))
+    }
 
     fn quit(&mut self) {
         self.quit.request_from_app("the menu's Quit");
@@ -3046,6 +3056,7 @@ mod tests {
                 }),
                 ranges: true,
                 coming: false,
+                own_version: None,
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,

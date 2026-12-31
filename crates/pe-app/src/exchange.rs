@@ -237,6 +237,8 @@ pub struct Exchanging {
     looks: Option<HostTime>,
     /// Answers that wait until everybody's actions up to their frame are here, in the order they came.
     waits: Vec<Answer>,
+    /// The same for lists. What is the same is compared only once all is here: until then a re-run beside the game may put another world in this one's place (point 30).
+    later: Vec<ExchangeEvent>,
     /// [`Exchanging::take_given`].
     given: Vec<(MemberKey, Vec<CellKey>)>,
     /// [`Exchanging::take_stayed`].
@@ -301,6 +303,7 @@ impl Exchanging {
         }
         self.since.retain(|m, f| words.get(m).map(|w| *f = (*f).min(*w)).is_some());
         self.waits.clear();
+        self.later.clear();
         self.wanted.clear();
         self.shared.clear();
     }
@@ -369,7 +372,7 @@ impl Exchanging {
         if says {
             d.exchange().answer(t.line, n.now);
         }
-        for e in d.exchange().events() {
+        for e in self.due(t.horizon, d.exchange().events()) {
             let a = self.hear(n, e, &mut |of| r.walks().map(|w| w.as_stated(of)).unwrap_or_default());
             self.waits.extend(a);
         }
@@ -426,6 +429,15 @@ impl Exchanging {
                 Do::Fetch { of, cells } => d.cells().ask_far(t.line, of, &cells, n.now),
             }
         }
+    }
+
+    /// `new` and what waited, but for lists as of a frame after `horizon`: those wait on. All of one player in their order.
+    fn due(&mut self, horizon: Frame, new: Vec<ExchangeEvent>) -> Vec<ExchangeEvent> {
+        let all = std::mem::take(&mut self.later).into_iter().chain(new);
+        let waits = |e: &ExchangeEvent| matches!(e, ExchangeEvent::Says { says, .. } if says.at > horizon);
+        let (later, due) = all.partition(waits);
+        self.later = later;
+        due
     }
 
     /// What came goes into the world, once this player has all actions from before it: nobody else can tell which of them are in it already.
@@ -1153,6 +1165,24 @@ mod tests {
             let after = again.expect("she is asked again") - asked;
             assert!((after - next.as_secs_f64()).abs() <= 1.0, "as of {at}: {after} s");
         }
+    }
+
+    /// (Point 30) A list as of a frame up to which not everybody's actions are here waits whole, and is compared only once they are. Red if only the answer to it waits: what was the same by then
+    /// goes in though it isn't any more.
+    #[test]
+    fn a_list_is_compared_only_once_everything_up_to_it_is_here() {
+        let mut g = Game::new();
+        g.next(1.0);
+        g.next(2.0);
+        let says = SaysChanged { at: Frame(600), all: false, more: false, cells: vec![is(100, 1)] };
+        let list = ExchangeEvent::Says { from: ANA, says };
+        assert_eq!(g.x.due(Frame(599), vec![list.clone(), ExchangeEvent::Calls { by: BEN }]).len(), 1, "it waits");
+        assert!(g.x.due(Frame(599), Vec::new()).is_empty(), "and waits");
+        assert_eq!(g.x.due(Frame(600), Vec::new()).first(), Some(&list), "and is heard");
+        assert!(g.x.due(Frame(700), Vec::new()).is_empty(), "once");
+        assert!(g.x.due(Frame(599), vec![list]).is_empty());
+        g.x.goes_back(&BTreeMap::new());
+        assert!(g.x.due(Frame(700), Vec::new()).is_empty(), "it is of the world from before");
     }
 
     /// (`regions/101`) Ana's places were all in here up to frame 600, and then all begin anew from 700 on, each with another version. So she is asked for all there is; a list from before that is thrown away and

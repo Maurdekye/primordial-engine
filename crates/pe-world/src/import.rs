@@ -597,6 +597,7 @@ impl World {
         let mut base = self.clone();
         // The rows come from the target, not from this world's last cut.
         (base.motion_at, base.rows_of, base.brought_back) = (None, None, Arc::default());
+        base.digests = true;
         base.part = part;
         if let Some(entries) = &target_registry {
             let mut merged: BTreeMap<ComponentId, pe_sim::ComponentDesc> =

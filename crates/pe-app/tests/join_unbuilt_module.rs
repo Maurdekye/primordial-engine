@@ -124,10 +124,9 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
     }
 }
 
-/// (@engine-architect's condition on the activations' forward) The same commit, but B can't build: its build service's
-/// folder can't be made, so its builds fail and the lamp's module never comes. B's world differs from the others' from then on,
-/// and going over to theirs brings no module. So its player is told which script it is and what comes of it, and the
-/// session that agents read names it too.
+/// (`docs/spec/world-model.md` 3.5f) The same commit, but B can't build: its build service's folder can't be made, so its builds fail and the lamp's module never comes. B would play on in a version of
+/// its own from the first moment, so whoever is still coming in doesn't get in, and reads which script it is. Their game ends in order, and the others go on without them: the lamp blinks and settles.
+/// If B was in just before its build failed, it plays on in its own version instead, and reads that: the others go on all the same.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release only: a debug pe-app can't keep M1's world in real time")]
 fn a_joiner_that_can_t_build_the_module_is_told_so() {
@@ -149,17 +148,27 @@ fn a_joiner_that_can_t_build_the_module_is_told_so() {
     // B's build service can't make its folder (a file stands where it goes, beside B's identity), so B's builds fail
     // here while its build identity stays the session's: a toolchain missing would refuse B's join as another build.
     std::fs::write(dir.join("b.seed.b"), b"not a folder").expect("the blocking file");
-    let (mut b, _b_in, b_out) = start(&dir, "b", "unbuilt_agent", "parted", &["--join", &at]);
+    let (mut b, _b_in, b_out) = start(&dir, "b", "unbuilt_agent", "idle", &["--join", &at]);
     let admitted = line_containing(&b_out, ": admitted at frame ", until, &dir);
     publish(&dir, "admitted", &admitted);
-    line_with(&a_out, " joined the session.", until, &dir);
 
-    let parted = result(&dir, "parted", &mut [&mut a, &mut b, &mut c], until);
-    println!("B: {admitted}\nB's session at the end: {}", parted["session"]);
-    // With no build service there is no failed build either, only a script that never comes.
-    let told = line_containing(&b_out, "your world differs from the others'", until, &dir);
-    println!("B said: {told}");
-    assert!(told.contains("Blink"), "it names the script: {told}");
+    let told = line_containing(&b_out, "PC couldn't build the script \"Blink\"", until, &dir);
+    println!("B: {admitted}\nB said: {told}");
+    if told.contains("Couldn't join the session: ") {
+        let status = loop {
+            if let Some(status) = b.0.try_wait().expect("B's process") {
+                break status;
+            }
+            assert!(Instant::now() < until, "B never ended\n{}", logs(&dir));
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(status.success(), "B ended in order: {status}\n{}", logs(&dir));
+    } else {
+        assert!(told.contains("in your own version"), "it says what comes of it: {told}");
+    }
+    // The others go on: what C attached settled, and the lamp blinks at frames that are final.
+    let author = result(&dir, "author", &mut [&mut a, &mut c], until);
+    assert!(author["samples"].as_array().is_some_and(|all| all.len() >= SAMPLES), "the lamp blinks for C: {author}");
 }
 
 /// The agents (module docs). Run on its own, without `PE_DEMO_ROLE`, it does nothing.
@@ -175,7 +184,6 @@ fn unbuilt_agent() {
                 "idle" => json!({}),
                 "author" => author(&dir).await,
                 "observer" => observer().await,
-                "parted" => parted().await,
                 r => panic!("no role {r}"),
             }
         })
@@ -246,22 +254,6 @@ async fn observer() -> Value {
     let session = call(&c, "session_info", json!({})).await.expect("session_info");
     assert!(session.get("scripts_not_running").is_none(), "B ends with a script not running: {session}");
     json!({"lamp": lamp, "samples": samples, "session": session})
-}
-
-/// B without a build service: once all three are here, until its session names a script that doesn't run on it. Its session
-/// then.
-async fn parted() -> Value {
-    let c = connect().await;
-    let until = Instant::now() + Duration::from_secs(120);
-    loop {
-        let s = call(&c, "session_info", json!({})).await.expect("session_info");
-        let here = s["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["here"] == true).count());
-        if here == 3 && s["scripts_not_running"].as_array().is_some_and(|all| !all.is_empty()) {
-            return json!({"session": s});
-        }
-        assert!(Instant::now() < until, "B's session never named the script that it lacks: {s}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 }
 
 /// The Lamp's `Light.intensity` at distinct final frames from two frames after the first that shows its `Blink`, until

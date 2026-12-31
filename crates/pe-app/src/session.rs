@@ -1502,12 +1502,16 @@ pub fn start_builds(
 ) -> Option<(BuildThread, Arc<Builder>)> {
     let started = (|| -> Result<_, String> {
         let builder = join_builder(inbox.clone(), identity)?;
-        let thread = builds::spawn_attester(builder.clone(), inbox, ports.shared.clone(), ports.queue.clone(), me)
-            .map_err(|e| e.to_string())?;
+        let thread =
+            builds::spawn_attester(builder.clone(), inbox.clone(), ports.shared.clone(), ports.queue.clone(), me)
+                .map_err(|e| e.to_string())?;
         Ok((thread, builder))
     })();
     started
-        .map_err(|e| crate::err!("pe-app: the build service did not start, so this machine builds no script: {e}"))
+        .map_err(|e| {
+            crate::err!("pe-app: the build service did not start, so this machine builds no script: {e}");
+            inbox.builds_nothing(e);
+        })
         .ok()
 }
 
@@ -1534,6 +1538,11 @@ impl Running {
     /// (Regions) Whether something its player should have around them is still on its way.
     fn coming(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::coming)
+    }
+
+    /// (Regions) What its player reads as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    fn own_version(&self) -> Option<crate::own_version::Shown> {
+        self.sim.as_ref().and_then(SimThread::own_version)
     }
 
     /// Whether it is the home and changes made in it aren't being saved.
@@ -1885,6 +1894,8 @@ pub enum Want {
     /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
     /// ([`sim::SimThread::catch_up_now`]). Its outcome is told as a notice.
     CatchUp,
+    /// (Regions) The player leaves their own version and joins the others again ([`crate::own_version`]).
+    JoinAgain,
 }
 
 /// How a session ended ([`Want::Ended`]).
@@ -1963,6 +1974,8 @@ pub struct View {
     pub unlinked: crate::unlinked::Unlinked,
     /// (Regions) Whether something the player should have around them in the present domain is still on its way.
     pub coming: bool,
+    /// (Regions) What the player reads as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    pub own_version: Option<crate::own_version::Shown>,
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
@@ -2290,8 +2303,15 @@ fn manage(
             }
         }
         // What is about another domain, connected in the background, leaves it going.
-        let beside =
-            matches!(w, Want::Joined(_) | Want::Ended(..) | Want::CatchUp | Want::Connect(..) | Want::Disconnect(_));
+        let beside = matches!(
+            w,
+            Want::Joined(_)
+                | Want::Ended(..)
+                | Want::CatchUp
+                | Want::JoinAgain
+                | Want::Connect(..)
+                | Want::Disconnect(_)
+        );
         if !beside && again.take().is_some() {
             set_view(view, |v| v.step = None);
         }
@@ -2325,6 +2345,12 @@ fn manage(
             Want::CatchUp => {
                 if let Some(sim) = current.as_ref().and_then(|r| r.sim.as_ref()) {
                     sim.catch_up_now();
+                }
+                continue;
+            }
+            Want::JoinAgain => {
+                if let Some(sim) = current.as_ref().and_then(|r| r.sim.as_ref()) {
+                    sim.join_again();
                 }
                 continue;
             }
@@ -2447,6 +2473,7 @@ fn manage(
                 End::Removed(
                     crate::join::OwnEnd::Apart { to, .. }
                     | crate::join::OwnEnd::FarBehind { to, .. }
+                    | crate::join::OwnEnd::JoinsAgain { to, .. }
                     | crate::join::OwnEnd::ComesInAnew { to },
                 ) if let Some((at, pinned, invite)) = back_to(to, current.as_ref()) => {
                     let line = format!("{why} {}", crate::way_out::JOINS_AGAIN);
@@ -3293,6 +3320,10 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     let coming = current.is_some_and(Running::coming);
     if view.lock().unwrap_or_else(|e| e.into_inner()).coming != coming {
         set_view(view, |v| v.coming = coming);
+    }
+    let own_version = current.and_then(Running::own_version);
+    if view.lock().unwrap_or_else(|e| e.into_inner()).own_version != own_version {
+        set_view(view, |v| v.own_version = own_version);
     }
     // It lasts as long as it is true, the menu open or closed.
     kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));

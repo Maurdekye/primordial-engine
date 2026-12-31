@@ -3188,6 +3188,14 @@ impl NetHook for MemberHook {
         self.inviter_entry(world, agree, now).or_else(|| self.report(world, agree))
     }
 
+    fn is_apart(&mut self, apart: bool, agree: &dyn Agreement) {
+        let members = agree.present();
+        if let Some(i) = &mut self.inviter {
+            i.is_apart(apart, &members);
+        }
+        self.act(&members);
+    }
+
     fn leaving(&mut self, agree: &dyn Agreement) {
         let members = agree.present();
         if let Some(i) = &mut self.inviter {
