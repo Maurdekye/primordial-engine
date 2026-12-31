@@ -30,6 +30,20 @@ use crate::together;
 use crate::tree::table;
 use crate::world::World;
 
+/// How things go in ([`World::put_in`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Goes {
+    /// Their data goes on under the scripts' versions that run here ([`World::follow_versions`]). What the other world doesn't have of them doesn't exist.
+    In,
+    /// The same to the byte.
+    AsItIs,
+    /// The same as [`Goes::In`], back into the news from the world of an edit that was judged again. The news have only what is news: that others of a thing's parts are in the edit's world and
+    /// not in there doesn't mean that they are missing.
+    Back,
+    /// They are taken out: they are only not here any more.
+    Out,
+}
+
 impl World {
     /// The topmost object of the unit `x` belongs to.
     pub fn unit_of(&self, x: ObjectId) -> ObjectId {
@@ -165,12 +179,39 @@ impl World {
         ids.extend(self.arrival_objects());
         let mut part = self.bare();
         // To the byte: whoever is given it checks it against what is stated of this world, and moves it as they take it in.
-        part.put_in_as(self, &ids, false)?;
+        part.put_in_as(self, &ids, Goes::AsItIs, &|_| false)?;
         part.open_arrivals(whole);
         if let Some(since) = self.open.arrivals {
             part.mark_arrivals(since);
         }
         Ok(part)
+    }
+
+    /// These things alone, with what they hang on: what somebody says of them, for whoever puts it in and knows better of all the rest. So nothing is said to be missing from them, but for what this world
+    /// itself lacks of them.
+    pub(crate) fn only_news(&self, ids: &BTreeSet<ObjectId>) -> Result<World, ImportError> {
+        let mut all = ids.clone();
+        for x in ids {
+            let mut above = self.store.parent(*x);
+            while let Some(a) = above.filter(|a| all.insert(*a)) {
+                above = self.store.parent(a);
+            }
+        }
+        let mut w = self.bare();
+        w.put_in_as(self, &all, Goes::AsItIs, &|_| false)?;
+        w.alone = Arc::clone(&self.alone);
+        if self.open.sizes != w.open.sizes {
+            Arc::make_mut(&mut w.open).sizes = self.open.sizes.clone();
+        }
+        // Of its places that are a guess only those in which something of the answer lies: something else may be moved to the others by an edit.
+        let places = self.places();
+        let lies: BTreeSet<CellKey> = ids.iter().filter_map(|x| places.cell(*x)).collect();
+        if w.open.cells.keys().any(|c| !lies.contains(c)) {
+            let open = Arc::make_mut(&mut w.open);
+            open.cells.retain(|c, _| lies.contains(c));
+            open.visited.retain(|c| lies.contains(c));
+        }
+        Ok(w)
     }
 
     /// Gives this world `ids` as `from` has them, with every table row that names one: made, replaced, or taken out where
@@ -179,18 +220,93 @@ impl World {
     /// Every version of a script brings types of its own, and `from` may be from before one or have been read after it: that is no other world ([`Self::with_types_of`]). Refused, with this world unchanged, is
     /// one that has data of a type that isn't here.
     pub fn put_in(&mut self, from: &World, ids: &BTreeSet<ObjectId>) -> Result<(), ImportError> {
-        self.put_in_as(from, ids, true)
+        // With such a thing it would be a state that nobody can have. Whoever can go on without it asks first.
+        if !self.on_themselves(from, ids).is_empty() {
+            return Err(crate::import::mismatch());
+        }
+        self.put_in_as(from, ids, Goes::In, &|_| false)
     }
 
-    /// [`Self::put_in`], and with `follows` their data goes on under the scripts' versions that run here ([`Self::follow_versions`]).
-    fn put_in_as(&mut self, from: &World, ids: &BTreeSet<ObjectId>, follows: bool) -> Result<(), ImportError> {
-        let ids: Vec<ObjectId> = ids.iter().copied().collect();
+    /// [`Self::put_in`] of what a place of this machine's own came to as it woke. That was worked out from what lay here, so it isn't as somebody else has it ([`Self::was_put_in_since`]): whoever still says what lay
+    /// there before that, just as it was here, says nothing new.
+    pub fn put_in_woken(&mut self, from: &World, ids: &BTreeSet<ObjectId>) -> Result<(), ImportError> {
+        let had = Arc::clone(&self.old.put_in);
+        self.put_in(from, ids)?;
+        self.old.put_in = had;
+        Ok(())
+    }
+
+    /// Those of `ids` that would hang on themselves here with the others from `from`: here the table hangs on the lamp, and there the lamp hangs on the table, and only the lamp goes in. Whoever goes up
+    /// from one of them would never come to an end. They stay as they are here, and that is a guess from the frame on that this gives for each, until all of it comes at once: whoever puts something in
+    /// asks this before, leaves them out and marks them. It costs those that hang on something else there.
+    pub fn rings_with(&self, from: &World, ids: &BTreeSet<ObjectId>) -> BTreeMap<ObjectId, Frame> {
+        let since = |x: ObjectId| (x, self.row_as_of(x).unwrap_or(Frame(0)));
+        self.on_themselves(from, ids).into_iter().map(since).collect()
+    }
+
+    fn on_themselves(&self, from: &World, ids: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+        let (here, there) = (&self.store, &from.store);
+        let hangs_elsewhere = |x: &ObjectId| there.parent(*x).is_some_and(|p| here.parent(*x) != Some(p));
+        let others: Vec<ObjectId> = ids.iter().copied().filter(|x| here.exists(*x) && hangs_elsewhere(x)).collect();
+        let mut out = BTreeSet::new();
+        loop {
+            let had = out.len();
+            for &x in &others {
+                let goes_in = |y: &ObjectId| ids.contains(y) && !out.contains(y);
+                let up = |y: ObjectId| if goes_in(&y) { there.parent(y) } else { here.parent(y) };
+                let (mut seen, mut at) = (BTreeSet::new(), up(x));
+                while let Some(y) = at.filter(|y| *y != x && seen.insert(*y)) {
+                    at = up(y);
+                }
+                if at != Some(x) || out.contains(&x) {
+                    continue;
+                }
+                out.insert(x);
+                // Nor does what it hangs on here go, or it would hang on nothing.
+                let mut on = here.parent(x);
+                while let Some(y) = on.filter(|y| !ids.contains(y) || out.contains(y) || !there.exists(*y)) {
+                    if ids.contains(&y) {
+                        out.insert(y);
+                    }
+                    on = here.parent(y);
+                }
+            }
+            // One that stays as it is can close another.
+            if out.len() == had {
+                return out;
+            }
+        }
+    }
+
+    /// [`Self::put_in`] for a world in which an edit is judged again, and back: only what concerns it goes in. What `is_known` elsewhere and lay in the same places as a guess stays a reason why those
+    /// are one, though it isn't in here ([`crate::far`]). What would hang on itself stays out, and is what this gives.
+    pub(crate) fn put_in_for_an_edit(
+        &mut self,
+        from: &World,
+        ids: &BTreeSet<ObjectId>,
+        goes: Goes,
+        is_known: &dyn Fn(&ObjectId) -> bool,
+    ) -> Result<BTreeSet<ObjectId>, ImportError> {
+        let rings = self.on_themselves(from, ids);
+        self.put_in_as(from, &ids.difference(&rings).copied().collect(), goes, is_known)?;
+        Ok(rings)
+    }
+
+    /// [`Self::put_in`], as `goes` says. `is_known`: [`Self::put_in_for_an_edit`].
+    fn put_in_as(
+        &mut self,
+        from: &World,
+        ids: &BTreeSet<ObjectId>,
+        goes: Goes,
+        is_known: &dyn Fn(&ObjectId) -> bool,
+    ) -> Result<(), ImportError> {
         let other = from.with_types_of(self)?;
         let from = other.as_ref().unwrap_or(from);
+        let ids: Vec<ObjectId> = ids.iter().copied().collect();
         let mut w = self.clone();
         w.copy_objects_from(from, &ids)?;
         w.copy_table_rows_from(from, &ids)?;
-        if follows {
+        if goes != Goes::AsItIs {
             w.follow_versions(&ids);
         }
         // Nothing was made or deleted: the guests' counts are the world's, whatever of it is here (7.8a).
@@ -208,9 +324,11 @@ impl World {
             let cells: BTreeSet<_> = ids.iter().filter_map(|&x| places.cell(x)).collect();
             let marked = from.open.cells.iter().filter(|(c, _)| cells.contains(c)).map(|(&c, &since)| (c, since));
             let marked = marked.collect();
-            // Without all that lay in it nothing here would say what it waits for.
-            let left_out = from.open.been.iter().filter(|(x, _)| !things.contains_key(x)).flat_map(|(_, b)| &b.cells);
-            let left_out: BTreeSet<_> = left_out.copied().collect();
+            // Without all that lay in it nothing here would say what it waits for. What this world knows to have lain there already does.
+            let had = |x: &ObjectId, c: &CellKey| w.open.been.get(x).is_some_and(|b| b.cells.contains(c));
+            let left_out = from.open.been.iter().filter(|(x, _)| !things.contains_key(x) && !is_known(x));
+            let left_out: BTreeSet<_> =
+                left_out.flat_map(|(x, b)| b.cells.iter().filter(|c| !had(x, c))).copied().collect();
             let visited = from.open.visited.intersection(&cells).filter(|c| !left_out.contains(c)).copied().collect();
             let away = from.open.away.iter().filter(|x| things.contains_key(x)).copied().collect();
             let been = |x: &ObjectId| {
@@ -232,7 +350,7 @@ impl World {
         }
         let late = from.old.late.iter().filter(|x| from.open.things.contains_key(x) && ids.binary_search(x).is_ok());
         w.were_changed_late(late.copied());
-        w.follow_alone(self, from, &ids);
+        w.follow_alone(self, from, &ids, goes);
         // What came just as it is here changes nothing: all that became of it was worked out here all the same.
         let other: Vec<ObjectId> = ids.iter().copied().filter(|x| !self.same_but_digest(&w, *x)).collect();
         w.were_put_in(&other);
@@ -326,7 +444,7 @@ impl World {
     /// After `ids` were taken from `from` into `was`, which made this: which things are here alone now. A thing is whole where
     /// it has as many parts as it had there. Of two who have it alone nobody knows better: how large it is is a guess if it is one for
     /// either, or if they disagree, and then it is the larger of the two (@chunks-reviewer). It costs `ids`.
-    fn follow_alone(&mut self, was: &World, from: &World, ids: &[ObjectId]) {
+    fn follow_alone(&mut self, was: &World, from: &World, ids: &[ObjectId], goes: Goes) {
         let (had, there) = (was.places(), from.places());
         let thing = |p: &Places, x: ObjectId| p.home(x).and_then(|h| h.thing);
         let things: BTreeSet<ObjectId> =
@@ -350,20 +468,25 @@ impl World {
                 }
                 Some(here.max(there))
             } else if let Some(&level) = from.alone.get(&t) {
-                // Whoever has all of it knows better.
-                (!(whole_before && now.parts(t) >= had.parts(t))).then_some(level)
+                // Whoever has all of it knows better, also where parts of it went because `from` says there are none.
+                let is_whole = || !self.lacks_some_of(was, t, ids) && !self.lacks_some_of(from, t, &[]);
+                (!(whole_before && is_whole())).then_some(level)
+            } else if there.parts(t) > 0 && goes == Goes::Back {
+                known
             } else if there.parts(t) > 0 {
-                there.level_here(t).filter(|_| now.parts(t) < there.parts(t))
+                there.level_here(t).filter(|_| now.parts(t) < there.parts(t) && self.lacks_some_of(from, t, &[]))
             } else {
-                // Parts of it were taken out here, and what is left hangs above something.
-                known.or_else(|| had.level_here(t).filter(|_| now.parts(t) < had.parts(t)))
+                // Parts of it were taken out here, and what is left hangs above something. Or `from` says that there are none, and only of those: then they aren't missing.
+                let but = if goes == Goes::Out { &[] } else { ids };
+                let lacks = || now.parts(t) < had.parts(t) && self.lacks_some_of(was, t, but);
+                known.or_else(|| had.level_here(t).filter(|_| lacks()))
             };
             // Whether that is a guess is what it is where the level comes from.
             let size = match () {
                 () if level.is_none() => None,
                 () if both.is_some() => sizes.get(&t).or(from.open.sizes.get(&t)).copied(),
                 () if from.alone.contains_key(&t) => from.open.sizes.get(&t).copied(),
-                () if there.parts(t) > 0 => None,
+                () if there.parts(t) > 0 && goes != Goes::Back => None,
                 () => sizes.get(&t).copied(),
             };
             match level {
@@ -382,6 +505,15 @@ impl World {
             self.alone = Arc::new(alone);
         }
         self.guess_sizes(guessed, self.store.frame());
+    }
+
+    /// Whether something isn't here that is part of `t` in `other`, but for `but`, in order. What hangs elsewhere here, or was deleted here, isn't missing: without it `t` is as large as what is here
+    /// of it, for everybody.
+    fn lacks_some_of(&self, other: &World, t: ObjectId, but: &[ObjectId]) -> bool {
+        let s = &other.store;
+        let missing = |x: &ObjectId| matches!(self.find(*x), crate::here::Found::NotHere | crate::here::Found::Never);
+        let missing = |x: &ObjectId| missing(x) && but.binary_search(x).is_err();
+        s.unrecorded(|| s.subtree(t).into_iter().any(|x| crate::places::thing_of(s, x) == Some(t) && missing(&x)))
     }
 
     /// Takes the units of `ids` out, with every table row that names one, and the marks of those that are gone. An object above something that stays stays too, and so
@@ -404,7 +536,10 @@ impl World {
         let mark = self.arrival_objects();
         let mark_goes = ids.iter().any(|&x| s.exists(x) && mark.contains(&self.unit_of(x)));
         let bare = self.bare();
-        self.put_in(&bare, &go)?;
+        // Nor does that say that somebody else has it otherwise: as a place wakes, what lay in it goes, and what it came to comes in.
+        let had = Arc::clone(&self.old.put_in);
+        self.put_in_as(&bare, &go, Goes::Out, &|_| false)?;
+        self.old.put_in = had;
         if mark_goes {
             self.open_arrivals(&BTreeSet::new());
         }

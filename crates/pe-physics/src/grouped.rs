@@ -182,6 +182,12 @@ impl SavedGroup {
         })
     }
 
+    /// Whether any member goes on as soon as time runs for it: it was awake, or stood still ([`PhysicsWorld::stand_where`]), which counts as [`Self::asleep`]. By whether it has a state of motion at all, not by how fast it
+    /// was: what was made in the air where nobody is has one with a speed of zero, and what fell asleep has none.
+    pub fn goes_on(&self) -> bool {
+        self.group.image.bodies.iter().any(|b| b.state.is_some())
+    }
+
     /// The group's image.
     pub fn group(&self) -> &BodyGroup {
         &self.group

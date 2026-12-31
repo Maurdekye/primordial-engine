@@ -751,7 +751,7 @@ mod tests {
         // A little above the box.
         let there = [0, 1].map(|n| {
             let centres = pe_seams::presence::Centres::of(at(16.3 + 2.0 * n as f64), pe_seams::presence::ORDINARY);
-            let stands = Input::Present { centres: centres.expect("a place"), jumps: false };
+            let stands = Input::Present { centres: centres.expect("a place"), jumps: false, angle: None };
             EntryBuilder::new(&keys, n).next(Class::Input, Frame(0), Bytes::from(stands.encode()))
         });
         let made = |with_hand: bool| {

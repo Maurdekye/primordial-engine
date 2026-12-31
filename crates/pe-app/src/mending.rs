@@ -43,12 +43,16 @@ pub struct Mend {
     found: BTreeMap<CellKey, Hash>,
     /// Some cubes weren't looked at any more, or the other couldn't say.
     pub partly: bool,
+    /// Where nothing differs in what is looked at now, all there is comes next: the other may have something where this machine has nothing.
+    then_all: bool,
+    /// With what it began, for two who are both everywhere.
+    all: Option<BTreeSet<CellKey>>,
 }
 
 /// The eight cubes in `c`.
 fn eight(c: &CellKey) -> impl Iterator<Item = CellKey> + use<> {
-    let (level, c) = (c.level - 1, c.c);
-    (0..8i128).map(move |n| CellKey { level, c: [2 * c[0] + (n & 1), 2 * c[1] + (n >> 1 & 1), 2 * c[2] + (n >> 2)] })
+    let c = *c;
+    (0..8).filter_map(move |n| pe_seams::cubes::cube_at(&c, n))
 }
 
 impl Mend {
@@ -58,12 +62,28 @@ impl Mend {
         let tops: BTreeSet<CellKey> = zone.on(level).into_iter().map(up).collect();
         let alone = linked.iter().map(|&cell| CellAsk { cell, within: false, have: None });
         let open = tops.into_iter().map(|cell| CellAsk { cell, within: true, have: None }).chain(alone).collect();
-        Mend { other, zone, linked, open, found: BTreeMap::new(), partly: false }
+        Mend { other, zone, linked, open, found: BTreeMap::new(), partly: false, all: None, then_all: false }
+    }
+
+    /// Looks for them everywhere, for two who are both everywhere. It begins with the large cubes around those in which this machine has anything, `tops`, and not with the one that
+    /// holds everything: that is far above them, and each level is a question of its own.
+    pub fn everywhere(other: MemberKey, tops: impl IntoIterator<Item = CellKey>) -> Mend {
+        let up = |c: CellKey| CellKey { level: c.level + UP, c: c.c.map(|v| v >> UP) };
+        Mend::through(other, tops.into_iter().map(up).collect())
+    }
+
+    fn through(other: MemberKey, tops: BTreeSet<CellKey>) -> Mend {
+        let open = tops.iter().map(|&cell| CellAsk { cell, within: true, have: None }).collect();
+        let (zone, all) = (Zone::all(), Some(tops));
+        Mend { other, zone, linked: Vec::new(), open, found: BTreeMap::new(), partly: false, all, then_all: true }
     }
 
     /// The same from its beginning.
     pub fn anew(&self, level: i32) -> Mend {
-        Mend::new(self.other, self.zone.clone(), level, self.linked.clone())
+        match &self.all {
+            Some(tops) => Mend::through(self.other, tops.clone()),
+            None => Mend::new(self.other, self.zone.clone(), level, self.linked.clone()),
+        }
     }
 
     /// What to ask the other for, all of one frame; empty once the search is over.
@@ -113,6 +133,11 @@ impl Mend {
             next.sort_by_key(|a| (!by_link(a), std::cmp::Reverse(a.cell.level), a.cell, a.within));
             next.truncate(if self.found.len() > FOUND { 0 } else { MOST });
             self.partly = true;
+        }
+        if next.is_empty() && self.found.is_empty() && std::mem::take(&mut self.then_all) {
+            // Not as the one cube that holds everything: that is how somebody asks for the whole domain.
+            let largest = eight(&pe_seams::cubes::EVERYTHING);
+            next.extend(largest.map(|cell| CellAsk { cell, within: true, have: None }));
         }
         self.open = next;
     }
@@ -263,6 +288,36 @@ mod tests {
         }
         assert!(both, "it came to it from above while it had no answer");
         assert_eq!(m.found().keys().copied().collect::<Vec<_>>(), [near]);
+    }
+
+    /// Two who are everywhere differ far from each other, and one has something where the other has nothing: both are found, the second only once nothing else differs. Red without the last look at
+    /// all there is.
+    #[test]
+    fn what_differs_anywhere_is_found_between_two_who_are_everywhere() {
+        let hash = |world: &BTreeMap<CellKey, u8>, ask: &CellAsk| {
+            let lies_in = |c: &CellKey| ask.within && pe_seams::cubes::octant_of(&ask.cell, c).is_some();
+            let mut h = pe_seams::Hasher::new("mending.test");
+            for (c, v) in world.iter().filter(|(c, _)| **c == ask.cell || lies_in(c)) {
+                h.write(&c.level.to_le_bytes()).write(&c.c[0].to_le_bytes()).write_u8(*v);
+            }
+            h.finish()
+        };
+        let mine: BTreeMap<CellKey, u8> = [-90_000, 3, 70_000].map(|x| (cell(ORDINARY, x), 1)).into();
+        let top = pe_world::walk::ALL_FROM - 1;
+        let tops = || mine.keys().map(|c| CellKey { level: top, c: c.c.map(|v| v >> (top - c.level)) });
+        for (x, v, most) in [(70_000, 2, 20), (-5_000_000_000, 1, 90)] {
+            let mut theirs = mine.clone();
+            theirs.insert(cell(ORDINARY, x), v);
+            let mut m = Mend::everywhere(MemberKey([2; 32]), tops());
+            let mut rounds = 0;
+            while !m.is_over() {
+                rounds += 1;
+                assert!(rounds < most && m.asks() != [CellAsk::ALL], "{x}: {:?}", m.asks());
+                let said: Vec<Says> = m.asks().iter().map(|a| Says::Here(hash(&theirs, a))).collect();
+                m.heard(&said, &|a| hash(&mine, a));
+            }
+            assert_eq!(m.found().keys().copied().collect::<Vec<_>>(), [cell(ORDINARY, x)]);
+        }
     }
 
     /// Two cells differ among many, one of them in the other's cube: both are found, and nothing else, with a few dozen hashes asked

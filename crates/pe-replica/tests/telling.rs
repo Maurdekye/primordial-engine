@@ -470,7 +470,7 @@ impl Net {
             names: Default::default(),
         };
         for (p, b) in b.iter_mut().enumerate() {
-            let here = Input::Present { centres: stand(net.stands[p]), jumps: false };
+            let here = Input::Present { centres: stand(net.stands[p]), jumps: false, angle: None };
             net.add(&b.next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
         }
         net
@@ -1013,7 +1013,7 @@ fn whatever_runs_into_something_that_may_be_gone_is_a_guess() {
     let mut one = Machine::of(w, keys.key(0), false);
     one.r.hold_everything();
     for (p, site) in [(0, 1), (1, 6)] {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         one.source.add(b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
     }
     one.to(10);
@@ -1036,7 +1036,7 @@ fn whatever_runs_into_something_that_may_be_gone_is_a_guess() {
 
 /// What player `p` signs once they are at `site`, in one jump.
 fn goes_to(b: &mut EntryBuilder, f: u64, site: u128) -> SignedEntry {
-    let here = Input::Present { centres: stand(site), jumps: true };
+    let here = Input::Present { centres: stand(site), jumps: true, angle: None };
     b.next(Class::Input, Frame(f), Bytes::from(here.encode()))
 }
 
@@ -1051,7 +1051,7 @@ fn whoever_just_came_is_told_of_what_somebody_handles_once() {
     one.r.hold_everything();
     one.r.places_load_within(3_600);
     for (p, site) in [(0, 1), (1, 6)] {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         one.source.add(b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
     }
     one.source.add(goes_to(&mut b[1], 100, 1));
@@ -1107,7 +1107,7 @@ fn comes_to_a_copy_and_throws(impulse: [f32; 3]) {
     let mut one = Machine::of(w, keys.key(0), false);
     one.r.hold_everything();
     for (p, site) in [(0, 1), (1, 4)] {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         one.source.add(b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
     }
     one.to(99);
@@ -1146,7 +1146,7 @@ fn with_a_crate(keys: &TestKeys, crate_: ObjectId, b: &mut [EntryBuilder; PLAYER
     let mut one = Machine::of(w, keys.key(0), false);
     one.r.hold_everything();
     for (p, site) in [(0, 1), (1, 4), (2, 7)] {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         one.source.add(b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
     }
     one
@@ -1228,7 +1228,7 @@ fn two_where_a_silent_one_was_have_it_as_the_later_word_says() {
     for words in [[60, 90], [90, 60], [90, 90]] {
         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
         let stands = [(0, 1), (1, 4), (2, 7)].map(|(p, site)| {
-            let here = Input::Present { centres: stand(site), jumps: false };
+            let here = Input::Present { centres: stand(site), jumps: false, angle: None };
             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
         });
         let go = [0, 2].map(|p| goes_to(&mut b[p], 100, 3));
@@ -1528,7 +1528,7 @@ fn a_place_that_is_a_guess_by_itself_counts_for_whoever_has_it_alone() {
     for (what, site, own, (first, then), (without, with)) in games {
         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
         let stands = [(0, 1), (1, first), (2, 7)].map(|(p, site)| {
-            let here = Input::Present { centres: stand(site), jumps: false };
+            let here = Input::Present { centres: stand(site), jumps: false, angle: None };
             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
         });
         let w = genesis(&keys, false);
@@ -1583,7 +1583,7 @@ fn an_answer_with_an_older_guess_leaves_what_was_decided_here() {
     for certain in [false, true] {
         let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
         let stands = [(0, 1), (1, 7), (2, 7)].map(|(p, site)| {
-            let here = Input::Present { centres: stand(site), jumps: false };
+            let here = Input::Present { centres: stand(site), jumps: false, angle: None };
             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
         });
         let nothing = |p: usize, at: u64| {
@@ -1834,7 +1834,7 @@ fn whoever_walks_away_from_a_guess_leaves_it_one() {
     let mut one = Machine::of(genesis(&keys, false), keys.key(0), false);
     one.r.hold_everything();
     let signs = |b: &mut EntryBuilder, f: u64, site: u128, jumps: bool| {
-        let here = Input::Present { centres: stand(site), jumps };
+        let here = Input::Present { centres: stand(site), jumps, angle: None };
         b.next(Class::Input, Frame(f), Bytes::from(here.encode()))
     };
     one.source.add(signs(&mut b[0], SIGNED, 1, false));
@@ -2708,7 +2708,7 @@ fn since_when_a_place_stands_still_comes_with_it_in_a_home_that_was_played_befor
         let mut all = [Machine::of(world, keys.key(0), false), Machine::of(later, keys.key(1), false)];
         // All three: whoever has never said where they are is everywhere, and then time runs at site 7 too.
         let signs = [(0, 1), (1, 4), (2, 1)].map(|(p, site): (usize, u128)| {
-            let here = Input::Present { centres: stand(site), jumps: false };
+            let here = Input::Present { centres: stand(site), jumps: false, angle: None };
             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
         });
         for m in &mut all {
@@ -2778,7 +2778,7 @@ fn whoever_walks_in_keeps_what_is_theirs_whatever_an_answer_says() {
             w
         };
         let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-            let here = Input::Present { centres: stand(site), jumps: false };
+            let here = Input::Present { centres: stand(site), jumps: false, angle: None };
             b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
         }));
         entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
@@ -2833,7 +2833,7 @@ fn an_old_copy_that_is_pushed_stays_one() {
     let keys = TestKeys::new(5, PLAYERS as u32);
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
     }));
     entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
@@ -2869,7 +2869,7 @@ fn the_same_answer_again_undoes_nothing() {
     let keys = TestKeys::new(5, PLAYERS as u32);
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
     }));
     entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
@@ -2915,7 +2915,7 @@ fn what_an_older_answer_put_in_since_is_put_right_by_a_later_one() {
     let keys = TestKeys::new(5, PLAYERS as u32);
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
     }));
     let tower = [0, 1, 2, 3].map(|n| brick(3, n));
@@ -2956,7 +2956,7 @@ fn nobody_is_told_from_an_old_copy() {
     let keys = TestKeys::new(5, PLAYERS as u32);
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let mut entries = Vec::from([(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         b[p].next(Class::Input, Frame(SIGNED), Bytes::from(here.encode()))
     }));
     entries.push(push(&mut b[1], 20, brick(3, 1), [60.0, 5.0, 10.0]));
@@ -3345,7 +3345,7 @@ fn comes_back(how: OutThere) -> bool {
         | OutThere::NotThere { .. }
         | OutThere::NotThereBeside => {
             let goes = |b: &mut EntryBuilder, f: u64, site: u128| {
-                let there = Input::Present { centres: stand(site), jumps: false };
+                let there = Input::Present { centres: stand(site), jumps: false, angle: None };
                 b.next(Class::Input, Frame(f), Bytes::from(there.encode()))
             };
             if how != OutThere::StoppedAndNobodyLeft {
@@ -3626,7 +3626,7 @@ fn with_a_gap(
     if comes {
         // What came into somebody's range just now they are told.
         net.parts.iter_mut().for_each(|m| m.r.places_load_within(1_000));
-        let there = Input::Present { centres: stand(4), jumps: false };
+        let there = Input::Present { centres: stand(4), jumps: false, angle: None };
         net.add(&b[1].next(Class::Input, Frame(255), Bytes::from(there.encode())));
     }
     net
@@ -3776,7 +3776,7 @@ fn what_somebody_says_later_who_is_there_counts_too() {
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let mut net =
         with_a_gap(&keys, &mut b, genesis(&keys, false), &[(back, 95.38, loose()), (front, 95.9, loose())], true);
-    let there = Input::Present { centres: stand(4), jumps: false };
+    let there = Input::Present { centres: stand(4), jumps: false, angle: None };
     net.add(&b[2].next(Class::Input, Frame(255), Bytes::from(there.encode())));
     net.add(&push(&mut b[0], 10, back, [2.0 * DENSITY * 0.125 * 2.0, 0.0, 0.0]));
     go_on(&mut net, (1, 240), true);
@@ -4635,7 +4635,7 @@ fn a_wall_that_becomes_a_thing_of_its_own_is_told() {
         assert_eq!([HOUSE, WALL].map(level), [SITE + 1; 2], "a part lies where its thing does");
         let cells = vec![pos(middle(2), 0.5, 4.0).cell(SITE).expect("a cell")];
         net.add(&b[2].next(Class::Input, Frame(100), Bytes::from(Input::Linked { cells }.encode())));
-        let goes = Input::Present { centres: stand(3), jumps: true };
+        let goes = Input::Present { centres: stand(3), jumps: true, angle: None };
         net.add(&b[1].next(Class::Input, Frame(200), Bytes::from(goes.encode())));
         let row = Row::of(&free(body_kind::DYNAMIC, DENSITY));
         let id = Target::Existing(oid(WALL));
@@ -4730,7 +4730,7 @@ fn what_two_things_slide_on_is_told_once() {
     for x in boxes {
         net.add(&push(&mut b[0], 200, x, [9.0, 0.0, 0.0]));
     }
-    let walks = Input::Present { centres: stand(3), jumps: false };
+    let walks = Input::Present { centres: stand(3), jumps: false, angle: None };
     net.add(&b[1].next(Class::Input, Frame(205), Bytes::from(walks.encode())));
     let mut quiet = 0;
     for f in 1..=320 {
@@ -5666,7 +5666,7 @@ fn what_a_state_before_an_edit_costs() {
         }
         let mut b = EntryBuilder::new(&keys, 0);
         let mut m = Machine::of(w, keys.key(0), false);
-        let here = Input::Present { centres: stand(1), jumps: false };
+        let here = Input::Present { centres: stand(1), jumps: false, angle: None };
         m.source.add(b.next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
         m.to(400);
         let x = oid(1_000_000);
@@ -5713,7 +5713,7 @@ fn what_a_deleted_group_costs() {
         }
         let mut b = EntryBuilder::new(&keys, 0);
         let mut m = Machine::of(w, keys.key(0), false);
-        let here = Input::Present { centres: stand(1), jumps: false };
+        let here = Input::Present { centres: stand(1), jumps: false, angle: None };
         m.source.add(b.next(Class::Input, Frame(SIGNED), Bytes::from(here.encode())));
         m.to(600);
         let time = |m: &mut Machine, from: u64| {
@@ -5864,7 +5864,7 @@ fn whoever_came_to_a_place_a_moment_ago_does_not_count_as_having_it() {
         let mut net = Net::at(genesis(&keys, false), [false; 2], 2, &keys, &mut b, [2, 5, 6]);
         net.parts.iter_mut().for_each(|m| m.r.places_load_within(60));
         let top = brick(3, HIGH - 1);
-        let walks = Input::Present { centres: stand(4), jumps: false };
+        let walks = Input::Present { centres: stand(4), jumps: false, angle: None };
         net.add(&b[1].next(Class::Input, Frame(200), Bytes::from(walks.encode())));
         net.add(&edit(&mut b[1], 220, vec![put(top, 5, 3.0)]));
         let mut quiet = 0;
@@ -6260,7 +6260,7 @@ fn what_is_done_in_the_frame_in_which_somebody_comes_goes_to_them() {
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let mut net = Net::new(genesis(&keys, false), [false; 2], 2, &keys, &mut b);
     let (zero, two) = (keys.key(0), keys.key(2));
-    let comes = Input::Present { centres: stand(4), jumps: true };
+    let comes = Input::Present { centres: stand(4), jumps: true, angle: None };
     let comes = b[0].next(Class::Input, Frame(60), Bytes::from(comes.encode()));
     let body = RigidBody { friction: 0.9, ..free(body_kind::DYNAMIC, DENSITY) };
     let one = &mut net.parts[1];
@@ -6304,7 +6304,7 @@ fn whoever_walks_to_another_place_has_it_as_everybody_there_has_it() {
     let mut all = vec![push(&mut b[2], 5, near, [-40.0, 0.0, 0.0])];
     // When they go, when most of it is there, and when the rest is.
     let (walks, most, rest) = (301, 306, 500);
-    let goes = Input::Present { centres: stand(4), jumps: true };
+    let goes = Input::Present { centres: stand(4), jumps: true, angle: None };
     // Out over the border while the cells are on their way.
     all.push(push(&mut b[1], 290, brick(5, HIGH - 1), [90.0, 25.0, -20.0]));
     all.push(b[0].next(Class::Input, Frame(walks), Bytes::from(goes.encode())));
@@ -6395,7 +6395,7 @@ fn a_wall_that_falls_towards_a_border_between_eight_players() {
     own.set_here(here_at(1, &[4]));
     let mut m = Machine::of(own, keys.key(0), false);
     for p in 0..8 {
-        let at = Input::Present { centres: stand(if p < 4 { 1 } else { 4 }), jumps: false };
+        let at = Input::Present { centres: stand(if p < 4 { 1 } else { 4 }), jumps: false, angle: None };
         m.source.add(EntryBuilder::new(&keys, p).next(Class::Input, Frame(SIGNED), Bytes::from(at.encode())));
     }
     let (mut tells, mut hashes, mut states, mut most, mut last) = (0u64, 0u64, 0u64, 0u64, 0);
@@ -7348,7 +7348,7 @@ mod scripts {
                     100 => d.brings_the_doors_cell(0, f),
                     140 => d.lock(150, SHUT),
                     190 => {
-                        let goes = Input::Present { centres: stand(8), jumps: true };
+                        let goes = Input::Present { centres: stand(8), jumps: true, angle: None };
                         d.net.add(&d.b[2].next(Class::Input, Frame(200), Bytes::from(goes.encode())));
                     }
                     240 => d.does(250, button, OPENS, 1.0),
@@ -7437,7 +7437,7 @@ mod scripts {
             d.net.lie = Some((0, [TRUE, WRONG]));
             // They walk to where player 2 is, who has both, and are given what they lack there.
             let (walks, given_at, comes) = (301, 320, 340);
-            let goes = Input::Present { centres: stand(3), jumps: true };
+            let goes = Input::Present { centres: stand(3), jumps: true, angle: None };
             let goes = d.b[0].next(Class::Input, Frame(walks), Bytes::from(goes.encode()));
             d.net.add(&goes);
             d.does(given_at + 1, button, TELLS_ONLY, TRUE);
@@ -7525,7 +7525,7 @@ mod leaning {
         let mut net = Net::among(Machine::new(w.clone(), false), parts, [0, 1, 2].map(first).to_vec(), 2, keys, &mut b);
         (net.guesses, net.too_far) = (true, true);
         let mut goes = |net: &mut Net, p: usize, f: u64, site: u128| {
-            let goes = Input::Present { centres: stand(site), jumps: true };
+            let goes = Input::Present { centres: stand(site), jumps: true, angle: None };
             net.add(&b[p].next(Class::Input, Frame(f), Bytes::from(goes.encode())));
             net.stands[p] = site;
         };

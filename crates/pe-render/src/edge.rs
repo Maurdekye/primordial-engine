@@ -3,7 +3,7 @@
 //!
 //! A thing is in range while it lies in the player's cell of its size or in one of the few next to that on every side. So
 //! with two of them, nothing closer than two cells is ever dropped, wherever the borders lie, and by there a light or sound
-//! is out. Nothing here is agreed on: it is only what this player sees and hears.
+//! is out. And it is out where its thing gets too small to be drawn, by the domain's angle. Nothing here is agreed on: it is only what this player sees and hears.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub struct Edge {
     /// The cell of the thing each light and sound is a part of. One that isn't here is at full strength everywhere, so a
     /// mistake costs a fade and silences nothing.
     pub cells: Arc<BTreeMap<ObjectId, CellKey>>,
+    /// How far from the player each of them is out, m, since its thing isn't drawn from about there on.
+    pub ends: Arc<BTreeMap<ObjectId, f32>>,
     /// The objects that came into the world or left it because their place was loaded or dropped, each for long enough that
     /// a view with the change is drawn meanwhile. One that is in the view came, one that isn't has left.
     pub with_place: Arc<BTreeSet<ObjectId>>,
@@ -33,7 +35,14 @@ pub struct Edge {
 
 impl Default for Edge {
     fn default() -> Self {
-        Edge { is_one: false, me: Pos::ORIGIN, around: 2, cells: Arc::default(), with_place: Arc::default() }
+        Edge {
+            is_one: false,
+            me: Pos::ORIGIN,
+            around: 2,
+            cells: Arc::default(),
+            ends: Arc::default(),
+            with_place: Arc::default(),
+        }
     }
 }
 
@@ -45,13 +54,15 @@ impl Edge {
             me: p.me,
             around: p.around,
             cells: p.cells.clone(),
+            ends: p.ends.clone(),
             with_place: p.with_place.clone(),
         })
     }
 
     /// How strong the light or sound of object `id` at `at` is, 0 to 1.
     pub fn strength(&self, id: ObjectId, at: Pos) -> f32 {
-        self.cells.get(&id).map_or(1.0, |cell| strength(self.me, self.around, at, *cell))
+        let by_cells = self.cells.get(&id).map_or(1.0, |cell| strength(self.me, self.around, at, *cell));
+        by_cells.min(self.ends.get(&id).map_or(1.0, |end| before(self.me, at, *end)))
     }
 
     /// Dims `lights` by it, and leaves out those that are out. A sun lies in a cell of the largest size, so it stays; one
@@ -90,6 +101,16 @@ pub fn strength(me: Pos, around: u32, at: Pos, cell: CellKey) -> f32 {
     (1.0 - x * x * (3.0 - 2.0 * x)) as f32
 }
 
+/// How strong one is that is out `end` metres from the player: full up to three quarters of that.
+fn before(me: Pos, at: Pos, end: f32) -> f32 {
+    if end.is_infinite() {
+        return 1.0;
+    }
+    let far = (at - me).length() as f32;
+    let x = if end > 0.0 { (4.0 * far / end - 3.0).clamp(0.0, 1.0) } else { 1.0 };
+    1.0 - x * x * (3.0 - 2.0 * x)
+}
+
 /// The corner of the chunk `p` is in.
 fn chunk_corner(p: Pos) -> Pos {
     Pos::at_chunk(p.chunk_index()).expect("a position's own chunk")
@@ -109,6 +130,21 @@ mod tests {
     /// Of a thing at `p` with cells of 32 m.
     fn cell(p: Pos) -> CellKey {
         p.cell(-5).unwrap()
+    }
+
+    /// Where its thing gets too small to be drawn it is out, however many cells are here; one without an end isn't. Red with the cells alone.
+    #[test]
+    fn it_is_out_where_its_thing_is_no_longer_drawn() {
+        let (me, id) = (at([5.0, 1.0, -7.0]), ObjectId::from_u128(1));
+        let mut e = Edge { around: 1 << 20, me, ..Edge::default() };
+        let far = |e: &Edge, d: f64| e.strength(id, me.checked_add(Offset([0.0, d, 0.0])).unwrap());
+        e.cells = Arc::new([(id, cell(me))].into());
+        e.ends = Arc::new([(id, 50.0)].into());
+        assert_eq!([0.0, 37.0, 50.0, 80.0].map(|d| far(&e, d)), [1.0, 1.0, 0.0, 0.0]);
+        let steps: Vec<f32> = (0..=600).map(|d| far(&e, f64::from(d) * 0.1)).collect();
+        assert!(steps.windows(2).all(|w| w[1] <= w[0] && w[0] - w[1] < 0.02), "it steps or rises");
+        e.ends = Arc::new([(id, f32::INFINITY)].into());
+        assert_eq!(far(&e, 5_000.0), 1.0);
     }
 
     #[test]

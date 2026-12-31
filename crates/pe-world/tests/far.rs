@@ -1,12 +1,13 @@
 //! What others say of the places they are in goes in, and the edits since are judged again on it (`pe_world::far`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use pe_core::coords::{CellKey, MAX_LEVEL};
 use pe_core::{Frame, MemberKey, ObjectId, Offset, Pos};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
-use pe_seams::{Class, SignedEntry};
+use pe_seams::{Class, DomainId, SignedEntry};
 use pe_sim::Transform;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
 use pe_world::far::{Again, Edit, Edits};
@@ -15,6 +16,7 @@ use pe_world::stage_part::Others;
 use pe_world::test_util::give_range;
 use pe_world::{BlobStore, GENESIS, World, perm};
 
+const D: DomainId = DomainId(0);
 const CART: u128 = 10;
 const BOX: u128 = 11;
 const TABLE: u128 = 20;
@@ -547,5 +549,623 @@ fn a_word_from_before_many_were_deleted_looks_each_up_a_few_times() {
     }
     for (things, looked) in costs {
         assert!(looked <= 20 * things as u64, "{things} things: {looked} looked up");
+    }
+}
+
+/// The same world twice: in one each edit that is judged again gets only what concerns it, in the other all edits since a word are judged, each with everything.
+struct Two([World; 2]);
+
+impl Two {
+    fn happens(&mut self, f: u64, e: &SignedEntry) {
+        self.0.iter_mut().for_each(|w| _ = happens(w, f, e));
+        // As each step does it.
+        self.0.iter_mut().for_each(World::follow_open);
+        self.is_one(&format!("after the edit at {f}"));
+    }
+
+    fn is_one(&self, when: &str) {
+        let [a, b] = &self.0;
+        // Everybody has everything here, so nothing can be missing from anything. Red with what an edit made and judged again didn't taken for missing.
+        assert_eq!([a, b].map(|w| w.alone().len()), [0, 0], "{when}: {:?} {:?}", a.alone(), b.alone());
+        assert_eq!(a.store().state_hash(), b.store().state_hash(), "{when}: what is there");
+        assert_eq!(a.root_hash(D), b.root_hash(D), "{when}: all of it");
+    }
+
+    /// `who` says how these are as of `f`. What becomes of it in the first world.
+    fn hears(&mut self, came: &World, ids: &[u128], who: MemberKey, f: u64) -> Again {
+        self.hears_with(came, ids, who, f, &[]).0
+    }
+
+    /// The same where these run here. And how many things each world put into those of its edits and back.
+    fn hears_with(&mut self, came: &World, ids: &[u128], who: MemberKey, f: u64, runs: &[u128]) -> (Again, [u64; 2]) {
+        let when = format!("the word as of {f}");
+        let runs = |x: ObjectId| runs.iter().any(|&r| oid(r) == x);
+        let mut given = [0; 2];
+        let mut stay = BTreeSet::new();
+        let mut all = self.0.iter_mut().enumerate().map(|(n, w)| {
+            let newer = |x: &ObjectId| !runs(*x) && w.counts_instead(*x, &who, Frame(f), came);
+            let newer: BTreeSet<ObjectId> = ids.iter().map(|&x| oid(x)).filter(newer).collect();
+            let from = pe_world::far::given();
+            let a = match n {
+                0 => w.judge_again(came, newer.clone(), Frame(f), &Edits::new(), &runs),
+                _ => w.judge_again_on_everything(came, newer.clone(), Frame(f), &runs),
+            };
+            given[n] = pe_world::far::given() - from;
+            let a = a.expect("the same registry");
+            let rings = w.rings_with(&a.world, &a.ids);
+            let ids = a.ids.iter().copied().filter(|x| !rings.contains_key(x)).collect();
+            w.put_in(&a.world, &ids).expect("the same registry");
+            w.has_edits(Arc::clone(&a.edits));
+            w.rows_are_as_of(newer.into_iter().filter(|x| !rings.contains_key(x)), who, Frame(f), came);
+            stay.extend(rings.keys().copied());
+            rings.into_iter().for_each(|(x, since)| w.mark_open(w.with_all_below([x]), since));
+            w.follow_open();
+            a
+        });
+        let (a, b) = (all.next().expect("one"), all.next().expect("two"));
+        drop(all);
+        assert_eq!((&a.ids, &a.edited, a.differed), (&b.ids, &b.edited, b.differed), "{when}");
+        assert_eq!((a.back_to, &a.ours), (b.back_to, &b.ours), "{when}: what runs here");
+        // What would hang on itself stays, whatever became of it.
+        for x in a.ids.difference(&stay) {
+            assert!(a.world.same_object(&b.world, *x), "{when}: {x:?}");
+        }
+        self.is_one(&when);
+        (a, given)
+    }
+}
+
+/// The first two kilometres are here, not only the cart: something deleted there can be brought back.
+fn all_is_here(w: &mut World) {
+    let of = w.places().cell(oid(CART)).expect("a cell");
+    let mut here = Here::only_from(MAX_LEVEL + 1);
+    for level in of.level..of.level + 6 {
+        for x in 0..64 {
+            let known = Known { state: CellState::Whole { since: Frame(10) }, within: true };
+            here.set(CellKey { level, c: [x, 0, 0] }, known);
+        }
+    }
+    w.set_here(here);
+}
+
+fn is_there(w: &World, id: u128) -> bool {
+    w.store().exists(oid(id))
+}
+
+/// These and all that hangs below them in one of the two, or did when it was deleted there.
+fn all_of(worlds: &[&World], tops: &[u128]) -> Vec<u128> {
+    let mut out: BTreeSet<ObjectId> = tops.iter().map(|&x| oid(x)).collect();
+    loop {
+        let had = out.len();
+        for w in worlds {
+            out.extend(w.with_all_below(out.iter().copied()));
+            let went = |x: &u128| w.tombstone(oid(*x)).and_then(|t| t.parent).is_some_and(|p| out.contains(&p));
+            let went: Vec<u128> = (1..100).filter(went).collect();
+            out.extend(went.into_iter().map(oid));
+        }
+        if out.len() == had {
+            return out.into_iter().map(|x| x.to_u128()).collect();
+        }
+    }
+}
+
+fn makes(w: &mut World, keys: &TestKeys, id: u128, on: Option<u128>, x: f64) {
+    w.create(oid(id), on.map(oid), keys.key(0), GENESIS).expect("made");
+    let t = match on {
+        Some(_) => Transform::local([x, 0.0, 0.0]),
+        None => Transform::at(at(x)),
+    };
+    w.insert(oid(id), t).expect("placed");
+}
+
+fn does(b: &mut EntryBuilder, f: u64, ops: Vec<Op>) -> SignedEntry {
+    let actor = Actor::Person;
+    let t = Transaction { inline: vec![], actor, label: None, preconditions: vec![], ops, blobs: vec![] };
+    b.next(Class::Edit, Frame(f), Bytes::from(t.encode()))
+}
+
+/// (Isolation Invariance) 40 towers fall far away, each by an edit on two of its boxes, and somebody's word on all of the boxes comes. Each edit gets what concerns it and not all that is news, so
+/// four times the boxes cost no more for each edit. Nor if it makes, copies or hangs something on the group that all of a home hangs on, also not as a guess, which marks all that hangs there. It comes
+/// to the same as with everything in each. Red with everything in each: things times edits, which was a second of standing still.
+#[test]
+fn an_edit_gets_only_the_news_that_concern_it() {
+    const EDITS: u64 = 40;
+    const HOME: u128 = 50;
+    let keys = TestKeys::new(3, 2);
+    for what in ["deletes and moves", "makes", "copies", "hangs"] {
+        for guess in [false, true] {
+            let mut costs = Vec::new();
+            for things in [100u128, 400] {
+                let mut b = EntryBuilder::new(&keys, 0);
+                let mut w = world(&keys);
+                makes(&mut w, &keys, HOME, None, 0.0);
+                let all: Vec<u128> = (1_000..1_000 + things).collect();
+                // As many again that nobody touches.
+                let on_it = all.iter().copied().chain(5_000..5_000 + things);
+                on_it.for_each(|x| makes(&mut w, &keys, x, Some(HOME), 900.0 + 0.01 * (x - 1_000) as f64));
+                let mut came = w.clone();
+                for &x in &all {
+                    let t = Transform::local([700.0 + 0.01 * (x - 1_000) as f64, 0.0, 0.0]);
+                    came.insert(oid(x), t).expect("it fell");
+                }
+                w.settle_apart_anew();
+                let mut two = Two([w.clone(), w]);
+                for k in 0..EDITS {
+                    let id = |n: u128| Target::Existing(oid(1_000 + 2 * u128::from(k) + n));
+                    let home = Target::Existing(oid(HOME));
+                    let t = Transform::local([800.0, 0.0, 0.0]);
+                    let bytes = bytemuck::bytes_of(&t).to_vec();
+                    let row = Row { component: pe_sim::ComponentId::TRANSFORM, instance: 0, bytes };
+                    let mut ops = match what {
+                        "makes" => vec![Op::Create { new: 0, parent: home, index: None, rows: vec![row] }],
+                        "copies" => {
+                            let of = pe_world::edit::copied_mark(&[oid(1_000 + 2 * u128::from(k))]);
+                            vec![Op::Copy { source: id(0), new: 0, parent: home, index: None, size: 1, of }]
+                        }
+                        "hangs" => vec![Op::Reparent { id: id(0), parent: home, index: None, keep_world: true }],
+                        _ => vec![Op::Delete { id: id(0) }, Op::SetRow { id: id(1), row }],
+                    };
+                    if guess {
+                        // The cart is an old copy.
+                        ops.push(hangs(TABLE, CART));
+                    }
+                    two.happens(60 + k, &does(&mut b, 60 + k, ops));
+                }
+                assert_eq!(two.0[0].open().things.contains_key(&oid(TABLE)), guess, "{what}");
+                let (_, given) = two.hears_with(&came, &all, keys.key(1), 50, &[]);
+                println!("{what}, a guess: {guess}, {things} things: {given:?} put in and back");
+                costs.push(given[0]);
+            }
+            assert_eq!(costs[0], costs[1], "{what}, a guess: {guess}");
+            assert!(costs[0] <= 16 * EDITS, "{what}, a guess: {guess}: {costs:?}");
+        }
+    }
+}
+
+/// What had nothing to do with an edit when it came does once somebody else says more: the first says where a box lies, the second that it hangs on the cart which the edit moved. Red with what
+/// an edit didn't get forgotten.
+#[test]
+fn what_an_edit_didn_t_get_goes_in_once_it_matters() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    let mut two = Two([start.clone(), start.clone()]);
+    // The edit hangs the box on 30.
+    two.happens(100, &edit(&mut b, 100, hangs(BOX, 30)));
+    let mut first = start.clone();
+    first.insert(oid(TABLE), Transform::at(at(3.0))).expect("moved");
+    let a = two.hears(&first, &[TABLE], keys.key(1), 90);
+    assert_eq!(a.judged, 0, "it has nothing to do with the table");
+    // Somebody else has 30 on the table.
+    let mut second = start.clone();
+    assert!(second.reparent_for_test(oid(30), Some(oid(TABLE))), "hung");
+    second.insert(oid(30), Transform::local([2.0, 0.0, 0.0])).expect("placed");
+    let a = two.hears(&second, &[30], keys.key(2), 95);
+    assert_eq!(a.judged, 1);
+    assert_eq!(x_of(&two.0[0], BOX), 1_000.0, "it stays where it was in the world");
+    let t = two.0[0].store().get::<Transform>(oid(BOX)).copied().expect("it is here");
+    assert_eq!(t.pos[0], 995.0, "by where the table is as the first one said");
+}
+
+/// Words as of 100 and 120, and edits at 90, 110 and 130 on the same box: the edit at 90 gets neither, that at 110 the first, and that at 130 both, each as the edits before it left it. Red with
+/// one list for all edits.
+#[test]
+fn each_edit_gets_what_was_said_as_of_its_frame_or_before() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let start = world(&keys);
+    let mut two = Two([start.clone(), start.clone()]);
+    for (f, op) in [(90, moves(TABLE, 1.0)), (110, hangs(TABLE, CART)), (130, off(TABLE))] {
+        two.happens(f, &edit(&mut b, f, op));
+    }
+    let mut real = start;
+    real.insert(oid(TABLE), Transform::at(at(1.0))).expect("moved");
+    real.insert(oid(CART), Transform::at(at(1_100.0))).expect("moved");
+    let a = two.hears(&real, &[CART, BOX], keys.key(1), 100);
+    assert_eq!(a.judged, 2, "not the one at 90");
+    assert!(real.reparent_for_test(oid(TABLE), Some(oid(CART))), "hung");
+    real.insert(oid(TABLE), Transform::local([-1_099.0, 0.0, 0.0])).expect("placed");
+    real.insert(oid(CART), Transform::at(at(1_200.0))).expect("moved");
+    let a = two.hears(&real, &[CART, BOX, TABLE], keys.key(1), 120);
+    assert_eq!(a.judged, 1);
+    assert_eq!(x_of(&two.0[0], TABLE), 101.0);
+}
+
+/// A model was deleted, and only the news say that a lamp had been hung on it before and went as well. Then somebody brings it back: the lamp comes with it. Red with only what is noted as asked for.
+#[test]
+fn what_went_with_it_by_the_news_comes_back_with_it() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    makes(&mut start, &keys, 31, None, 6.0);
+    all_is_here(&mut start);
+    let gone = edit(&mut b, 100, Op::Delete { id: Target::Existing(oid(30)) });
+    let mut two = Two([start.clone(), start.clone()]);
+    two.happens(100, &gone);
+    two.happens(140, &edit(&mut b, 140, Op::Undelete { id: oid(30) }));
+    let mut real = start;
+    assert!(real.reparent_for_test(oid(31), Some(oid(30))), "hung");
+    real.insert(oid(31), Transform::local([1.0, 0.0, 0.0])).expect("placed");
+    let _ = real.apply_edit(Frame(100), &gone);
+    assert!(!is_there(&real, 30) && !is_there(&real, 31));
+    let a = two.hears(&real, &[31], keys.key(1), 120);
+    assert_eq!(a.judged, 1);
+    assert!(is_there(&two.0[0], 30) && is_there(&two.0[0], 31));
+}
+
+/// Somebody takes the cart, a copy here, off what it hung on, so what they made of it is a guess. By the news alone a lamp hangs on it: that is one as well. Red with only what the edit wrote taken from
+/// its world.
+#[test]
+fn what_hangs_by_the_news_on_what_became_a_guess_is_one() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 31, None, 6.0);
+    let mut two = Two([start.clone(), start.clone()]);
+    two.happens(100, &edit(&mut b, 100, hangs(TABLE, CART)));
+    two.happens(110, &edit(&mut b, 110, moves(TABLE, 4.0)));
+    let mut came = start;
+    assert!(came.reparent_for_test(oid(31), Some(oid(TABLE))), "hung");
+    came.insert(oid(31), Transform::local([1.0, 0.0, 0.0])).expect("placed");
+    let a = two.hears(&came, &[31], keys.key(1), 90);
+    assert_eq!(a.judged, 2);
+    let open = &two.0[0].open().things;
+    assert!(open.contains_key(&oid(TABLE)) && open.contains_key(&oid(31)), "{open:?}");
+}
+
+/// A script gets a new version, and one thing with its data is only in the news: its data goes on under that version as well. Red with a script's edit judged only if something it named is news.
+#[test]
+fn a_script_s_new_version_takes_over_what_only_the_news_have() {
+    use pe_sim::{ComponentDesc, FieldDesc, FieldKind};
+    use pe_world::edit::AssetTarget;
+    use pe_world::script::{pack_source, script_component_id, tag_desc};
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let source = |n: u8| -> Bytes { pack_source(&[("src/lib.rs", &[b'/', b'/', n][..])]).expect("packs").into() };
+    let v = |s: &Bytes| pe_core::Hash(pe_world::BlobRef::of(s).hash);
+    let lamp = |s: &Bytes| {
+        let on = vec![FieldDesc::new("on", FieldKind::U32, 0, 1)];
+        ComponentDesc::new(script_component_id(&v(s), "Lamp", on.clone()).expect("an id"), "Lamp", on).expect("fits")
+    };
+    let commit = |b: &mut EntryBuilder, f, to, base, s: &Bytes| {
+        let h = pe_core::Hash([1; 32]);
+        let op = Op::commit_script(to, base, s.clone(), h, h, h, f).as_local();
+        does(b, f, vec![Op::Register { components: vec![tag_desc(&v(s)), lamp(s)], modes: vec![] }, op])
+    };
+    let (one, two_) = (source(b'1'), source(b'2'));
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 31, None, 6.0);
+    let done = start.apply_edit(Frame(1), &commit(&mut b, 1, AssetTarget::New(0), None, &one));
+    let (asset, version) =
+        start.modules().iter().next().map(|(a, m)| (*a, m.version)).unwrap_or_else(|| panic!("{done:?}"));
+    let mut two = Two([start.clone(), start.clone()]);
+    two.happens(100, &commit(&mut b, 100, AssetTarget::Existing(asset), Some(version), &two_));
+    let mut came = start;
+    let row = Row { component: lamp(&one).id(), instance: 0, bytes: 1u32.to_le_bytes().to_vec() };
+    let done = came.apply_edit(Frame(80), &does(&mut b, 80, vec![Op::SetRow { id: Target::Existing(oid(31)), row }]));
+    assert!(came.store().get_raw(lamp(&one).id(), oid(31)).is_some(), "{done:?}");
+    let a = two.hears(&came, &[31], keys.key(1), 90);
+    assert_eq!(a.judged, 1);
+    assert_eq!(two.0[0].store().get_raw(lamp(&two_).id(), oid(31)), Some(&1u32.to_le_bytes()[..]));
+}
+
+/// The table hangs on a lamp here, and by what somebody says of the lamp alone, that hangs on the table. Both can't be: whoever puts it in hears which one, and it isn't put in. With both of them, it goes
+/// in. Red if it goes in alone: then each hangs on the other, and whoever goes up from one of them never comes to an end.
+#[test]
+fn nothing_comes_to_hang_on_itself() {
+    let keys = TestKeys::new(3, 4);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    let (mut w, mut came) = (start.clone(), start);
+    assert!(w.reparent_for_test(oid(TABLE), Some(oid(30))) && came.reparent_for_test(oid(30), Some(oid(TABLE))));
+    let up = |w: &World| [TABLE, 30].map(|x| w.store().parent(oid(x)));
+    assert_eq!(w.rings_with(&came, &[oid(30)].into()).into_keys().collect::<Vec<_>>(), [oid(30)]);
+    assert!(w.put_in(&came, &[oid(30)].into()).is_err());
+    assert_eq!(up(&w), [Some(oid(30)), None]);
+    assert!(w.rings_with(&came, &[oid(30), oid(TABLE)].into()).is_empty());
+    w.put_in(&came, &[oid(30), oid(TABLE)].into()).expect("the same registry");
+    assert_eq!(up(&w), [None, Some(oid(TABLE))]);
+}
+
+/// A place is a guess only for two things that were in it, and one of them goes in anew. Whoever knows the other as well still knows all that the place waits for; whoever doesn't, no more. Red with that
+/// asked only of where it comes from.
+#[test]
+fn a_place_goes_on_waiting_for_what_is_known_to_have_lain_there() {
+    let keys = TestKeys::new(3, 4);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    let cell = start.places().cell(oid(30)).expect("a cell");
+    assert_eq!(start.places().cell(oid(TABLE)), Some(cell));
+    let mut both = start.clone();
+    both.mark_open([oid(30), oid(TABLE)], Frame(50));
+    assert!(both.open().visited.contains(&cell));
+    let is_only_for_them = |mut w: World| {
+        w.put_in(&both, &[oid(TABLE)].into()).expect("the same registry");
+        assert!(w.open().cells.contains_key(&cell));
+        w.open().visited.contains(&cell)
+    };
+    assert!(is_only_for_them(both.clone()));
+    assert!(!is_only_for_them(start));
+}
+
+/// Players say where things are again and again, and the edits since don't keep every such answer: only what no newer one has. Red if they all stay.
+#[test]
+fn what_an_edit_didn_t_get_doesn_t_pile_up() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    makes(&mut start, &keys, 31, None, 6.0);
+    let mut two = Two([start.clone(), start.clone()]);
+    two.happens(100, &edit(&mut b, 100, moves(TABLE, 1.0)));
+    two.happens(110, &edit(&mut b, 110, moves(30, 7.0)));
+    let left = |w: &World| -> Vec<usize> { w.edits_from(Frame(0)).map(Edit::left_out).collect() };
+    let mut came = start;
+    for n in 0..20u64 {
+        for x in [30, 31] {
+            came.insert(oid(x), Transform::at(at(10.0 + (n + x as u64) as f64))).expect("moved");
+        }
+        two.hears(&came, &[30, 31], keys.key(1), 60 + n);
+        assert_eq!(left(&two.0[0]), [1, 1], "after {} answers", n + 1);
+    }
+    // This one has only 31, so what the last one said of 30 stays.
+    two.hears(&came, &[31], keys.key(1), 90);
+    assert_eq!(left(&two.0[0])[0], 2);
+}
+
+/// Two things with a shape come with the news, and with them an edit's own is one too many for that place: it is refused, though they have nothing to do with it. Red with each edit getting only what
+/// concerns it also close to a limit.
+#[test]
+fn close_to_a_limit_an_edit_gets_everything() {
+    use pe_world::components::{Collider, Limits, ids, shape_kind};
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 5.0);
+    start.set_limits(oid(30), Limits { max_shapes: 2 }).expect("its limits");
+    let t = Transform::at(at(5.0));
+    let place = Row { component: pe_sim::ComponentId::TRANSFORM, instance: 0, bytes: bytemuck::bytes_of(&t).to_vec() };
+    let solid = Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() };
+    let solid = Row { component: ids::COLLIDER, instance: 0, bytes: bytemuck::bytes_of(&solid).to_vec() };
+    let make = |b: &mut EntryBuilder, f| {
+        let rows = vec![place.clone(), solid.clone()];
+        does(b, f, vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }])
+    };
+    let shapes = |w: &World| w.store().count(ids::COLLIDER);
+    let mut came = start.clone();
+    for f in [70, 80] {
+        let done = came.apply_edit(Frame(f), &make(&mut b, f));
+        assert_eq!(shapes(&came) as u64, (f - 60) / 10, "{done:?}");
+    }
+    let mut two = Two([start.clone(), start]);
+    two.happens(100, &make(&mut b, 100));
+    assert_eq!(shapes(&two.0[0]), 1);
+    let news: Vec<u128> = came.made_since(&two.0[0]).iter().map(|x| x.to_u128()).collect();
+    assert_eq!(news.len(), 2);
+    two.hears(&came, &news, keys.key(1), 90);
+    assert_eq!(shapes(&two.0[0]), 2, "the third is refused");
+}
+
+/// Somebody deletes a thing, and somebody else hangs the table on it: that fails, as it is gone. By the news its place is a guess, since something else there is, so nobody knows whether it was gone, and what
+/// became of the table is a guess as well. Red without the marks of the places in which an edit's things lie or lay.
+#[test]
+fn whether_a_place_is_a_guess_comes_with_the_news_too() {
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    makes(&mut start, &keys, 30, None, 100.0);
+    makes(&mut start, &keys, 31, None, 100.0);
+    let cell = start.places().cell(oid(30)).expect("a cell");
+    assert_eq!(start.places().cell(oid(31)), Some(cell));
+    let mut two = Two([start.clone(), start.clone()]);
+    two.happens(100, &edit(&mut b, 100, Op::Delete { id: Target::Existing(oid(30)) }));
+    two.happens(110, &edit(&mut b, 110, hangs(TABLE, 30)));
+    assert!(!two.0[0].open().things.contains_key(&oid(TABLE)));
+    let mut came = start;
+    came.insert(oid(TABLE), Transform::at(at(1.0))).expect("moved");
+    came.open_cells([cell].into(), Frame(80));
+    two.hears(&came, &[31, TABLE], keys.key(1), 90);
+    assert!(two.0[0].open().things.contains_key(&oid(TABLE)), "{:?}", two.0[0].open());
+}
+
+/// Somebody copies a large wall onto a house, and then it turns out that the wall was deleted before, so there was nothing to copy. The house itself is no news. It is as small as for everybody else then: in a
+/// world in which that copy was never made. Red with a part that the news say doesn't exist taken for one that isn't here.
+#[test]
+fn a_house_is_small_again_without_the_wall_that_was_never_copied() {
+    use pe_world::components::{Collider, shape_kind};
+    const WALL: u128 = 31;
+    let keys = TestKeys::new(3, 4);
+    let mut b = EntryBuilder::new(&keys, 0);
+    let mut start = world(&keys);
+    for (id, x, size) in [(30, 100.0, 0.25), (WALL, 300.0, 64.0)] {
+        makes(&mut start, &keys, id, None, x);
+        let shape = Collider { kind: shape_kind::BOX, size: [size; 3], ..Collider::default() };
+        start.insert(oid(id), shape).expect("a shape");
+    }
+    let small = start.places().cell(oid(30)).expect("a cell");
+    let mut two = Two([start.clone(), start.clone()]);
+    let (of, id) = (pe_world::edit::copied_mark(&[oid(WALL)]), |x| Target::Existing(oid(x)));
+    two.happens(
+        100,
+        &edit(&mut b, 100, Op::Copy { source: id(WALL), new: 0, parent: id(30), index: None, size: 1, of }),
+    );
+    assert_ne!(two.0[0].places().cell(oid(30)), Some(small), "it tests nothing");
+    let mut came = start;
+    let mut other = EntryBuilder::new(&keys, 0);
+    happens(&mut came, 80, &edit(&mut other, 80, Op::Delete { id: id(WALL) }));
+    assert!(!came.store().exists(oid(WALL)));
+    // How the house was later, so that nobody says it again for the edit.
+    two.hears(&came, &[30], keys.key(1), 110);
+    let a = two.hears(&came, &[WALL], keys.key(1), 90);
+    assert!(a.differed == 1 && !a.ids.contains(&oid(30)), "it tests nothing: {:?}", a.ids);
+    for w in &two.0 {
+        assert_eq!((w.alone().len(), w.places().cell(oid(30))), (0, Some(small)));
+        assert_eq!(w.root_hash(D), came.root_hash(D));
+    }
+}
+
+/// All kinds of edits on things that hang on each other, and words on some of them, as of any frame and in any order, with edits in between: each edit with only what concerns it comes to the same
+/// as all of them with everything. Red with any of the ways to find what concerns an edit left out.
+#[test]
+fn only_what_concerns_each_edit_comes_to_the_same_as_everything() {
+    let keys = TestKeys::new(3, 4);
+    let mut seed = 11u64;
+    let mut roll = move |n: u64| {
+        // xorshift: the same numbers on every machine.
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    use pe_world::components::{Collider, ids, shape_kind};
+    const THINGS: [u128; 9] = [CART, BOX, TABLE, 30, 31, 32, 33, 34, 35];
+    let shape = |n: u64| Collider { kind: shape_kind::BOX, size: [0.25 * (1 << n) as f32; 3], ..Collider::default() };
+    let (mut judged, mut differed, mut words, mut again) = (0, 0, 0, 0);
+    // Things that are certain only in the one, and only in the other, after each word.
+    let mut certain = [0; 2];
+    for _ in 0..400 {
+        let mut b = EntryBuilder::new(&keys, 0);
+        let mut start = world(&keys);
+        if roll(2) == 0 {
+            all_is_here(&mut start);
+        }
+        for id in 30..36 {
+            let on = (roll(2) == 0).then(|| THINGS[roll(u64::try_from(id - 27).expect("few")) as usize]);
+            makes(&mut start, &keys, id, on, roll(50) as f64);
+            // What has a shape is one thing with all that hangs below it.
+            if roll(2) == 0 {
+                start.insert(oid(id), shape(roll(6))).expect("a shape");
+            }
+        }
+        // What this machine works out itself: no word counts for it, and if an edit comes out differently for one of them, all of it has to be stepped again.
+        let runs: Vec<u128> = (0..roll(3)).map(|_| THINGS[roll(9) as usize]).collect();
+        let mut two = Two([start.clone(), start.clone()]);
+        let mut real = start;
+        let mut said: Vec<(u64, World)> = Vec::new();
+        for f in (10u64..150).step_by(5) {
+            // Others move, hang and take off things, and this world doesn't know of it.
+            for _ in 0..roll(3) {
+                let x = oid(THINGS[roll(9) as usize]);
+                if !real.store().exists(x) {
+                    continue;
+                }
+                let on = oid(THINGS[roll(9) as usize]);
+                if roll(3) == 0 && real.store().exists(on) && !real.with_all_below([x]).contains(&on) {
+                    // What lies a kilometre out can't hang on anything without being moved.
+                    let _ = real.reparent_for_test(x, Some(on));
+                }
+                let to = roll(400) as f64;
+                let t = match real.store().parent(x) {
+                    Some(_) => Transform::local([to, 0.0, 0.0]),
+                    None => Transform::at(at(to)),
+                };
+                real.insert(x, t).expect("moved");
+                if roll(6) == 0 {
+                    real.insert(x, shape(roll(6))).expect("another shape");
+                }
+            }
+            said.push((f, real.clone()));
+            let [x, on] = [(); 2].map(|()| THINGS[roll(9) as usize]);
+            let some = Target::Existing(oid(x));
+            let t = Transform::local([roll(9) as f64, 0.0, 0.0]);
+            let local =
+                Row { component: pe_sim::ComponentId::TRANSFORM, instance: 0, bytes: bytemuck::bytes_of(&t).to_vec() };
+            let op = match roll(11) {
+                0 | 1 => off(x),
+                2 | 3 => hangs(x, on),
+                4 => Op::Delete { id: some },
+                5 | 6 => Op::Undelete { id: oid(x) },
+                7 => Op::Create { new: 0, parent: some, index: None, rows: vec![local] },
+                8 => {
+                    let of = two.0[0].copied_with(oid(x), 100);
+                    let (size, of) = (of.len() as u32, pe_world::edit::copied_mark(&of));
+                    Op::Copy { source: some, new: 0, parent: Target::Existing(oid(on)), index: None, size, of }
+                }
+                9 => {
+                    let bytes = bytemuck::bytes_of(&shape(roll(6))).to_vec();
+                    Op::SetRow { id: some, row: Row { component: ids::COLLIDER, instance: 0, bytes } }
+                }
+                _ => Op::SetRow { id: some, row: local },
+            };
+            let e = edit(&mut b, f, op);
+            let _ = real.apply_edit(Frame(f), &e);
+            two.happens(f, &e);
+            for _ in 0..roll(3) {
+                let (at, came) = &said[roll(said.len() as u64) as usize];
+                // All of one thing: what hangs together lies in one place, and whoever says something of that says all of it.
+                let mut top = oid(THINGS[roll(9) as usize]);
+                while let Some(up) = came.store().parent(top) {
+                    top = up;
+                }
+                let of_it = all_of(&[came], &[top.to_u128()]);
+                let who = keys.key(1 + roll(3) as usize);
+                let (a, _) = two.hears_with(came, &of_it, who, *at, &runs);
+                (judged, differed, words) = (judged + a.judged, differed + a.differed, words + 1);
+                again += usize::from(a.back_to.is_some());
+                let [one, all] = [0, 1].map(|n| &two.0[n].open().things);
+                certain[0] += all.keys().filter(|x| !one.contains_key(x)).count();
+                certain[1] += one.keys().filter(|x| !all.contains_key(x)).count();
+            }
+        }
+    }
+    println!(
+        "{words} words, {judged} edits judged again, {differed} came out differently, {again} for what runs here; certain in one of the two alone: {certain:?}"
+    );
+    // The numbers are always the same. The one thing that is certain only where each edit gets what concerns it (7 words long) was known before the word, too, and the word leaves nothing open: the other
+    // world brings back from an old state of an edit that it lay elsewhere then. What is a guess only there is asked for once more. Red with 23 there: what would hang on itself in an edit's world and
+    // stayed out came back from it as it was before the word.
+    assert!(certain[0] <= 7 && certain[1] <= 9, "{certain:?}");
+    assert!(differed > 2_000 && again > 50, "it tests little: {words} words, {judged}, {differed}, {again}");
+}
+
+/// (Point 30, @chunks-reviewer) What a first list costs that says "the same" of all there is, at 1,000 and at 4,000 crates at rest: the first hash of each named place is taken on the game's own thread, and the world is kept.
+/// All are compared only if every one has another digest as its frame is stepped again.
+#[test]
+#[ignore = "a measurement: cargo test --release -p pe-world --test far what_a_list_costs -- --ignored --nocapture"]
+fn what_a_list_costs_that_says_the_same_of_everything() {
+    use pe_world::components::{BodyState, Collider, RigidBody};
+    for (n, apart) in [(1_000, 1.0), (4_000, 1.0), (4_000, 20.0)] {
+        let keys = TestKeys::new(3, 1);
+        let mut w = World::new(1, BlobStore::default());
+        w.register_folders();
+        give_range(&mut w);
+        for i in 0..n {
+            let id = oid(1_000 + i);
+            let spot = Offset([(i % 64) as f64 * apart, 0.5, (i / 64) as f64 * apart]);
+            w.create(id, None, keys.key(0), GENESIS).expect("made");
+            w.insert(id, Transform::at(Pos::ORIGIN.checked_add(spot).expect("in range"))).expect("placed");
+            w.insert(id, RigidBody::DYNAMIC_DEFAULT).expect("a body");
+            w.insert(id, Collider::default()).expect("a shape");
+            w.insert(id, BodyState::default()).expect("a state");
+        }
+        w.refresh_tree_cache();
+        let places = w.places();
+        let cells: BTreeSet<CellKey> = (0..n).filter_map(|i| places.cell(oid(1_000 + i))).collect();
+        let time = |f: &dyn Fn()| {
+            let mut all: Vec<f64> = (0..21)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            all.sort_by(f64::total_cmp);
+            (all[10], all[20])
+        };
+        let first = time(&|| drop(std::hint::black_box(w.hash_of_each(&cells))));
+        let was = w.clone();
+        let second = time(&|| drop(std::hint::black_box(w.places_that_differ(&was, cells.iter().copied()))));
+        let cloned = time(&|| drop(std::hint::black_box(w.clone())));
+        println!(
+            "{n} crates {apart} m apart in {} places: the first hash {:.2} ms (most {:.2}), all compared {:.2} ms (most {:.2}), kept in {:.3} ms",
+            cells.len(),
+            first.0,
+            first.1,
+            second.0,
+            second.1,
+            cloned.0
+        );
     }
 }

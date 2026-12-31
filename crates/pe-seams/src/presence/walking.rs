@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-use pe_core::coords::{CellKey, MAX_LEVEL, Pos};
+use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL, Pos};
 
 use super::way::Way;
 use super::{Centres, Had, Kind, Presences, Range, Reach, Stay, Trail, Undone};
@@ -19,20 +19,38 @@ use crate::cubes::{EVERYTHING, is_cube};
 use crate::ids::{Frame, Hash, MemberKey, ObjectId};
 
 /// The most cells on every side of a [`Zone`]: two more than the widest range, which is as many as anybody keeps.
-pub const MOST_ZONE: u8 = Reach::MOST + 2;
+pub const MOST_ZONE: u32 = Reach::MOST + 2;
 
 /// How many ends that became known late are remembered ([`Trail::undoes`]).
 const MOST_UNDONE: usize = 64;
 
-/// All cells near one place: on every level from the smallest up, those at most `cells` from the one at the middle.
+/// The [`Zone::cells`] of one that has every cell there is.
+const EVERY: u32 = u32::MAX;
+
+/// All cells near one place: on every level from the smallest up, those at most `cells` from the one at the middle. Or all there are ([`Zone::all`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Zone {
     pub centres: Centres,
-    pub cells: u8,
+    pub cells: u32,
 }
 
 impl Zone {
+    /// Every cell there is: what two are compared in who are both everywhere.
+    pub fn all() -> Zone {
+        Zone {
+            centres: Centres::of(Pos::ORIGIN, MIN_LEVEL).expect("the origin is in every level's cells"),
+            cells: EVERY,
+        }
+    }
+
+    pub fn is_all(&self) -> bool {
+        self.cells == EVERY
+    }
+
     pub fn holds(&self, cell: &CellKey) -> bool {
+        if self.is_all() {
+            return true;
+        }
         let n = i128::from(self.cells);
         self.centres.at(cell.level).is_some_and(|c| (0..3).all(|a| (c.c[a] - cell.c[a]).abs() <= n))
     }
@@ -43,7 +61,7 @@ impl Zone {
 
     /// Whether any cell of the zone is `cube` or lies in it, on whatever level.
     pub fn meets(&self, cube: &CellKey) -> bool {
-        if cube.level > MAX_LEVEL {
+        if cube.level > MAX_LEVEL || self.is_all() {
             return true;
         }
         let n = i128::from(self.cells);
@@ -54,33 +72,33 @@ impl Zone {
         })
     }
 
-    /// The lowest and the highest coordinates on `level`; `None` below its smallest.
+    /// The lowest and the highest coordinates on `level`; `None` below its smallest, and for one that has every cell.
     pub fn span(&self, level: i32) -> Option<([i128; 3], [i128; 3])> {
-        let (c, n) = (self.centres.at(level)?.c, i128::from(self.cells));
+        let (c, n) = (self.centres.at(level).filter(|_| !self.is_all())?.c, i128::from(self.cells));
         Some((c.map(|x| x - n), c.map(|x| x + n)))
     }
 
-    /// Its cells on `level`; none below its smallest.
+    /// Its cells on `level`; none below its smallest, and for one that has every cell.
     pub fn on(&self, level: i32) -> Vec<CellKey> {
-        let Some(c) = self.centres.at(level).map(|c| c.c) else { return Vec::new() };
+        let Some(c) = self.centres.at(level).filter(|_| !self.is_all()).map(|c| c.c) else { return Vec::new() };
         let n = i128::from(self.cells);
         let one = |a: usize| c[a] - n..=c[a] + n;
         let all = one(0).flat_map(|x| one(1).flat_map(move |y| one(2).map(move |z| CellKey { level, c: [x, y, z] })));
         all.filter(is_cube).collect()
     }
 
-    /// The centres' bytes ‖ `cells u8`.
+    /// The centres' bytes ‖ `cells`, a varint.
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.centres.encode(out);
-        out.push(self.cells);
+        super::write_varint(out, self.cells.into());
     }
 
     /// Reads [`Self::encode`]'s bytes from the front of `b`; `None` for anything else, and for a zone wider than anybody needs.
     pub fn decode(b: &mut &[u8]) -> Option<Zone> {
         let centres = Centres::decode(b)?;
-        let (&cells, rest) = b.split_first()?;
-        *b = rest;
-        (cells <= MOST_ZONE).then_some(Zone { centres, cells })
+        let cells = u32::try_from(super::read_varint(b)?).ok()?;
+        let zone = Zone { centres, cells };
+        (cells <= MOST_ZONE || zone == Zone::all()).then_some(zone)
     }
 }
 
@@ -263,6 +281,8 @@ pub trait Sees {
     fn alone(&self) -> &[(CellKey, bool)] {
         &[]
     }
+    /// A look went into more cubes than it ever should, and names the rest whole, from this one on. That is a fault, and the log is to say so.
+    fn too_many(&self, _: &CellKey) {}
 }
 
 /// The links of this machine's player and what was given up, for the log.
@@ -482,6 +502,17 @@ pub trait Walks {
     fn left_out(&self) -> u64 {
         0
     }
+    /// Whatever others sent of far places is gone, but for what they only said, and the frames since are stepped again without it. How many answers that were. With `really` false they stay, and the
+    /// frames are only stepped again. For tests alone.
+    #[doc(hidden)]
+    fn loses_what_came(&mut self, really: bool) -> usize {
+        let _ = really;
+        0
+    }
+    /// Nobody gives these places, which aren't as somebody's "the same" had them: they stay as they are here, and aren't asked for any more.
+    fn stay_as_they_are(&mut self, cells: &BTreeSet<CellKey>) {
+        let _ = cells;
+    }
     /// What came since the last call and differs from what is here without anything saying which counts.
     fn take_ties(&mut self) -> Vec<crate::far::Tie> {
         Vec::new()
@@ -516,7 +547,7 @@ impl Had {
     fn is_near(&self, (cube, within): (&CellKey, bool), beside: u128, told: Option<&Range>, by: Frame) -> bool {
         let is_told = |level, a, x| told.and_then(|t| t.along(level, a, x)).is_some_and(|since| since <= by);
         let Had::Zone(z) = self else {
-            return !told.is_some_and(|t| matches!(t.0, Kind::Everywhere(since) if since <= by));
+            return !told.is_some_and(|t| matches!(t.0, Kind::Everywhere(since, _) if since <= by));
         };
         let (n, top) = (i128::from(z.cells), cube.level.min(MAX_LEVEL));
         let from = if within { z.floor() } else { cube.level };
@@ -711,9 +742,9 @@ impl Trail {
     pub(super) fn others_near(
         &self,
         of: (&CellKey, bool),
-        beside: u8,
+        beside: u32,
         these: &[MemberKey],
-        (told, had): (Option<&Range>, u8),
+        (told, had): (Option<&Range>, u32),
         (from, to): (Frame, Frame),
     ) -> bool {
         let (cell, within) = of;
@@ -768,9 +799,9 @@ impl Trail {
     pub(super) fn others_near_one_by_one(
         &self,
         of: (&CellKey, bool),
-        beside: u8,
+        beside: u32,
         these: &[MemberKey],
-        (told, had): (Option<&Range>, u8),
+        (told, had): (Option<&Range>, u32),
         (from, to): (Frame, Frame),
     ) -> bool {
         let cube = of.0;
@@ -803,7 +834,7 @@ impl Trail {
     }
 
     /// Whether `who` had `cell` from `from` to `to` without a break, or had it at most `beside` cells from theirs.
-    pub(super) fn had_all_along(&self, who: &MemberKey, cell: &CellKey, beside: u8, time: (Frame, Frame)) -> bool {
+    pub(super) fn had_all_along(&self, who: &MemberKey, cell: &CellKey, beside: u32, time: (Frame, Frame)) -> bool {
         let all = self.stays.get(who).and_then(|way| way.all_along(cell, beside.into(), time));
         all.unwrap_or_else(|| self.had_all_along_one_by_one(who, cell, beside, time))
     }
@@ -813,7 +844,7 @@ impl Trail {
         &self,
         who: &MemberKey,
         cell: &CellKey,
-        beside: u8,
+        beside: u32,
         (from, to): (Frame, Frame),
     ) -> bool {
         let stays = self.stays.get(who).map_or(&[][..], |way| way);
@@ -881,7 +912,8 @@ mod tests {
         let mut b = Vec::new();
         zone.encode(&mut b);
         assert_eq!(Zone::decode(&mut &b[..]), Some(zone));
-        *b.last_mut().expect("bytes") = MOST_ZONE + 1;
+        b.pop();
+        super::super::write_varint(&mut b, i128::from(MOST_ZONE) + 1);
         assert_eq!(Zone::decode(&mut &b[..]), None);
     }
 
@@ -1005,7 +1037,7 @@ mod tests {
                 n % of
             };
             let mut t = Trail::new(60, Frame(0), Presences::default());
-            t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(1 + dice(2) as u8), members: vec![] });
+            t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(1 + dice(2) as u32), members: vec![] });
             let mut now = 0;
             for turn in 0..12u64 {
                 now += dice(200);

@@ -145,10 +145,23 @@ pub trait Here {
         let noted = self.noted(from)?;
         Some(Box::new(|| Some(noted)))
     }
-    /// Of somebody whose notes nobody gives: all where they were present or linked, by their signed actions. It has to name more than
-    /// there was, never less.
+    /// Of somebody whose notes nobody gives: all where they were present or linked, by their signed actions ([`Noted::passed`], [`Noted::everywhere`]). It has to name more than
+    /// there was, never less. What they may have done there it doesn't say ([`Self::did_without_notes`]).
     fn where_they_were(&self, whose: &Whose, from: Frame) -> Noted;
-    /// The same with what they did elsewhere, for whatever stands for their notes: an edit counts from any distance. For whoever asks only where they were that is too dear.
+    /// Which of `cells` they were in or linked to, each from when on first, by their signed actions: also of somebody who was everywhere, of whom there is no list.
+    fn was_in(&self, whose: &Whose, from: Frame, cells: &BTreeSet<CellKey>) -> BTreeMap<CellKey, Frame> {
+        let were = self.where_they_were(whose, from);
+        let mut out: BTreeMap<CellKey, Frame> = BTreeMap::new();
+        let boxes = cells.iter().flat_map(|c| were.boxes.times(c).chain(were.passed.times(c)).map(move |s| (*c, s)));
+        for (c, s) in were.present.iter().filter(|(c, _)| cells.contains(c)).copied().chain(boxes) {
+            out.entry(c).and_modify(|f| *f = s.from.min(*f)).or_insert(s.from);
+        }
+        if let Some(first) = were.everywhere.iter().map(|s| s.from).min() {
+            cells.iter().for_each(|c| _ = out.entry(*c).and_modify(|f| *f = first.min(*f)).or_insert(first));
+        }
+        out
+    }
+    /// The same with where they may have done something, there or elsewhere, for whatever stands for their notes: an edit counts from any distance. For whoever asks only where they were that is too dear.
     fn did_without_notes(&self, whose: &Whose, from: Frame) -> Noted {
         self.where_they_were(whose, from)
     }
@@ -724,11 +737,16 @@ fn sums(n: &Noted) -> String {
     }
     let some = n.now.values().filter(|is| **is != nothing).count();
     let Hash(hash) = h.finish();
+    let guessed: Vec<String> = n.guessed.iter().map(|(what, n)| format!("{what} {n}")).collect();
+    let guessed =
+        if guessed.is_empty() { String::new() } else { format!(", as nobody gave them: {}", guessed.join(", ")) };
     format!(
-        "since {}, up to {}, present {}, happened {}, moving {}, groups {}, scripts {}, searched {}, started {}, lacks {}, {some} of {} places not empty, {:02x}{:02x}{:02x}{:02x}",
+        "since {}, up to {}, present {} and {} in {} boxes, happened {}, moving {}, groups {}, scripts {}, searched {}, started {}, lacks {}, {some} of {} places not empty, {:02x}{:02x}{:02x}{:02x}{guessed}",
         n.since.0,
         n.reaches.0,
         n.present.len(),
+        n.boxes.count().saturating_add(n.passed.count()),
+        n.boxes.len() + n.passed.len(),
         n.happened.len(),
         n.moving.len(),
         n.groups.len(),
@@ -790,13 +808,15 @@ fn not_waited_for(cells: &[CellKey], why: &str) -> String {
 
 /// For the log: what it costs that `w`'s history can't be placed here. All where their player was counts as theirs then, whatever they did there, and what they had right may be worked out once more, or lost.
 fn goes_without(w: &Whose, from: Frame, which: &str, here: &dyn Here) -> String {
-    let cells: BTreeSet<CellKey> = here.where_they_were(w, from).present.iter().map(|(c, _)| *c).collect();
-    let first: Vec<String> = cells.iter().take(3).map(|c| format!("level {} at {:?}", c.level, c.c)).collect();
+    let were = here.where_they_were(w, from);
+    let cells = were.present.len() as u64 + were.passed.count();
+    let first = were.present.iter().map(|(c, _)| *c).chain(were.passed.cells()).take(3);
+    let first: Vec<String> = first.map(|c| format!("level {} at {:?}", c.level, c.c)).collect();
+    let everywhere = if were.everywhere.is_empty() { "" } else { ", and everywhere for a while" };
     let old = if w.old.is_some() { " (of a game that has ended)" } else { "" };
     format!(
-        "a return goes on without the notes of {}{old}, since they name what can't be placed here: {which}. The {} places where they were count as theirs: {}",
+        "a return goes on without the notes of {}{old}, since they name what can't be placed here: {which}. They were in up to {cells} places{everywhere}, and what they may have done something in counts as theirs: {}",
         player(&w.who),
-        cells.len(),
         first.join(", ")
     )
 }
@@ -1729,7 +1749,6 @@ impl Course {
     /// The same for what is named in `groups`.
     fn add_named<'a>(job: &mut Job, r: Frame, groups: impl Iterator<Item = &'a Reached>, here: &dyn Here) -> bool {
         let mut more = false;
-        let mut were: Option<BTreeSet<CellKey>> = None;
         for g in groups {
             let mine = |c: &CellKey| !job.fetch.contains(c) && (here.works_out(c) || job.work.contains_key(c));
             if g.reached.iter().chain(&g.disputed).any(mine) {
@@ -1738,10 +1757,9 @@ impl Course {
                 let mut new: Vec<CellKey> = g.disputed.iter().filter(is_new).copied().collect();
                 // Whoever lacks the place of an edit learns only here where it did something.
                 if job.without.is_empty() && !new.is_empty() {
-                    let were = were.get_or_insert_with(|| {
-                        let of = |w: &Whose| here.where_they_were(w, apart).present.into_iter().map(|(c, _)| c);
-                        about.clone().flat_map(of).collect()
-                    });
+                    let named: BTreeSet<CellKey> = new.iter().copied().collect();
+                    let were: BTreeSet<CellKey> =
+                        about.clone().flat_map(|w| here.was_in(w, apart, &named).into_keys()).collect();
                     let had = |c: &CellKey| about.clone().any(|w| here.had(&w.who, c, r).is_some_and(|f| f >= apart));
                     new.retain(|c| were.contains(c) || had(c));
                 }
@@ -2886,13 +2904,18 @@ impl Course {
             self.counts.unasked_secs += (long as f64 / self.cfg.hz) as u64;
         }
         job.others_have = others.iter().flat_map(|g| &g.began).any(|(_, since)| *since <= job.parted);
+        let begun = std::time::Instant::now();
         let mut both = self.share_out(&mut job, [&ours, &theirs], done, here);
+        let took = begun.elapsed().as_secs_f64();
+        if took > 0.1 {
+            self.said.push(format!("the places of both sides were sorted in {took:.2} s"));
+        }
         if let Some(done) = done {
             // What is empty there and was here isn't fetched: the notes of whoever put their world together with somebody's begin only then, so all places in which they were count, ten thousand empty ones for
             // each player (case 40; the cure is @chunks-reviewer's).
             let did = idle_but_for(&ours.noted);
-            let empty = self.empty_there(done, &from, r, here);
-            let empty = empty.into_iter().filter(|c| job.fetch.contains(c) && !did.contains(c)).collect();
+            let fetch = job.fetch.iter().filter(|c| !did.contains(c)).copied().collect();
+            let empty = self.empty_there(done, &from, r, &fetch, here);
             for c in here.empty_as_of(&empty, r) {
                 job.fetch.remove(&c);
                 job.disputed.remove(&c);
@@ -2992,15 +3015,28 @@ impl Course {
 
     /// The places in which nothing lies on the side of `g`, and nothing happened since before `r`. Each of those whose world is no mixture says so only of the places in which they were as of that frame, by their
     /// signed actions, and nobody who was there says otherwise: whoever wasn't may have an old copy without what somebody of their side has put there (@chunks-reviewer).
-    fn empty_there(&self, g: &Group, by: &BTreeSet<MemberKey>, r: Frame, here: &dyn Here) -> BTreeSet<CellKey> {
+    ///
+    /// Only of `cells` is that asked.
+    fn empty_there(
+        &self,
+        g: &Group,
+        by: &BTreeSet<MemberKey>,
+        r: Frame,
+        cells: &BTreeSet<CellKey>,
+        here: &dyn Here,
+    ) -> BTreeSet<CellKey> {
         let nothing = Noted::nothing();
         let (mut empty, mut other): (BTreeSet<CellKey>, BTreeSet<CellKey>) = Default::default();
         for w in g.who.iter().filter(|w| w.old.is_none() && by.contains(&w.who)) {
             let Some(Got::Here(given)) = self.sources.get(w).map(|s| &s.got) else { continue };
             let did = idle_but_for(&given.noted);
-            let there = here.where_they_were(w, r).present.into_iter().filter(|(_, s)| s.from <= r);
-            for (c, _) in there {
-                let is = given.noted.since <= r && given.noted.now.get(&c) == Some(&nothing) && !did.contains(&c);
+            for (c, _) in here.was_in(w, r, cells).into_iter().filter(|(_, from)| *from <= r) {
+                let says = given.noted.says(&c);
+                // Whoever was everywhere was in all others as well, and says nothing of those.
+                if says.is_none() && !given.noted.everywhere.is_empty() {
+                    continue;
+                }
+                let is = given.noted.since <= r && says == Some(nothing) && !did.contains(&c);
                 let of = if is { &mut empty } else { &mut other };
                 of.insert(c);
             }
@@ -3054,8 +3090,8 @@ impl Course {
         let Some(all) = by_when_they_begin(job, sides).filter(|_| !job.others_have) else { return BTreeSet::new() };
         let r = job.as_of.unwrap_or(Frame(u64::MAX));
         let were = |w: &Whose| -> (Whose, BTreeSet<CellKey>) {
-            let there = here.where_they_were(w, job.parted).present.into_iter();
-            (*w, there.filter(|(_, s)| s.from <= r).map(|(c, _)| c).collect())
+            let there = here.was_in(w, job.parted, both).into_iter();
+            (*w, there.filter(|(_, from)| *from <= r).map(|(c, _)| c).collect())
         };
         let were: Vec<(Whose, BTreeSet<CellKey>)> = all.iter().map(were).collect();
         let is_mine = |cells: &BTreeSet<CellKey>| {
@@ -3077,8 +3113,8 @@ impl Course {
         let of = |(w, side): (&Whose, Side)| {
             // Up to the parting everybody has the same.
             let mut first = here.came_to(&w.who, both, Frame(job.parted.0.saturating_sub(1)));
-            for (c, s) in here.where_they_were(w, job.parted).present.into_iter().filter(|(_, s)| s.from <= r) {
-                first.entry(c).and_modify(|f| *f = s.from.min(*f)).or_insert(s.from);
+            for (c, from) in here.was_in(w, job.parted, both).into_iter().filter(|(_, from)| *from <= r) {
+                first.entry(c).and_modify(|f| *f = from.min(*f)).or_insert(from);
             }
             ((side != job.stays, w.who), first)
         };
@@ -3345,11 +3381,12 @@ fn begun_late(groups: &mut [Group], at: usize, here: &dyn Here) {
             late.chain(gone.into_iter().map(|who| (Whose { old: None, who }, first, Noted::NEVER))).collect();
         let is_late = of.iter().any(|(_, since)| *since != Noted::NEVER) && !names.is_empty();
         g.late = is_late.then_some((first, whose));
-        let known: BTreeSet<CellKey> = g.noted.now.keys().filter(|c| empty.contains(c)).copied().collect();
+        let own = Noted { boxes: g.noted.boxes.clone(), now: g.noted.now.clone(), ..Noted::default() };
+        let own = Noted { unsaid: g.noted.unsaid.clone(), ..own };
         names.into_iter().for_each(|(w, from, until)| {
             let mut there = first_there_before(here.did_without_notes(&w, from), until);
             // What only the others name they may have left something in.
-            let counts = |c: &CellKey| !known.contains(c);
+            let counts = |c: &CellKey| own.says(c).is_none() || !empty.has(c);
             there.present.retain(|(c, _)| counts(c));
             there.moving.retain(|(c, _)| counts(c));
             there.happened.retain(|(c, ..)| counts(c));
@@ -3361,22 +3398,35 @@ fn begun_late(groups: &mut [Group], at: usize, here: &dyn Here) {
 
 /// The places in which nothing lies on any side that names them, and nothing happened as far as was noted. One of these sides has noted all since they parted at `first`, so there was nothing then either, for all of
 /// them. If somebody of a side whose notes begin later put something there before that, it is gone, and counts where it lies now. By the notes alone, so all machines find the same.
-fn empty_since(groups: &[Group], began: &[(Whose, Frame)], first: Frame) -> BTreeSet<CellKey> {
+fn empty_since(groups: &[Group], began: &[(Whose, Frame)], first: Frame) -> EmptySince {
     let nothing = Noted::nothing();
-    let (mut whole, mut other): (BTreeSet<CellKey>, BTreeSet<CellKey>) = Default::default();
+    let mut out = EmptySince::default();
     for g in groups {
-        let has_all = began.iter().any(|(w, since)| *since <= first && g.who.contains(w));
-        other.extend(idle_but_for(&g.noted));
-        for (c, h) in &g.noted.now {
-            match *h == nothing {
-                false => _ = other.insert(*c),
-                true if has_all => _ = whole.insert(*c),
-                true => {}
-            }
+        let n = &g.noted;
+        out.other.extend(idle_but_for(n));
+        out.other.extend(n.now.iter().filter(|(_, h)| **h != nothing).map(|(c, _)| *c));
+        if began.iter().any(|(w, since)| *since <= first && g.who.contains(w)) {
+            let (boxes, unsaid) = (n.boxes.clone(), n.unsaid.clone());
+            let now = n.now.iter().filter(|(_, h)| **h == nothing).map(|(c, h)| (*c, *h)).collect();
+            out.whole.push(Noted { boxes, unsaid, now, ..Noted::default() });
         }
     }
-    whole.retain(|c| !other.contains(c));
-    whole
+    out
+}
+
+/// [`empty_since`]: asked for one place at a time, as there is no list of all empty ones ([`Noted::boxes`]).
+#[derive(Default)]
+struct EmptySince {
+    /// What is empty by the notes of each side that has all since then.
+    whole: Vec<Noted>,
+    /// Where anybody says otherwise.
+    other: BTreeSet<CellKey>,
+}
+
+impl EmptySince {
+    fn has(&self, c: &CellKey) -> bool {
+        !self.other.contains(c) && self.whole.iter().any(|n| n.says(c).is_some())
+    }
 }
 
 /// Where something happened, or lay or moved for a while, or that somebody began without its real state.
@@ -3389,6 +3439,9 @@ fn idle_but_for(n: &Noted) -> BTreeSet<CellKey> {
 /// What is said of the places in which somebody was before `until`, by when they were there first.
 fn first_there_before(mut n: Noted, until: Frame) -> Noted {
     n.present.retain(|(_, s)| s.from < until);
+    n.boxes.retain_before(until);
+    n.passed.retain_before(until);
+    n.everywhere.retain(|s| s.from < until);
     n.moving.retain(|(_, s)| s.from < until);
     n.happened.retain(|(_, f, _)| *f < until);
     n.changed.retain(|c| c.from < until);
@@ -3424,8 +3477,11 @@ fn how_new(groups: &mut [Group], r: Frame, here: &dyn Here) {
             had_last(&who, c, r, &|who, c, r| here.had(who, c, r)).into_iter().for_each(|f| later(*c, f));
         }
         // Where they were since, for whoever couldn't hear them.
-        for (c, s) in g.noted.present.iter().filter(|(c, _)| began.contains(c) && !g.noted.started.contains_key(c)) {
-            later(*c, Frame(s.to.map_or(r, |to| to.min(r)).0.saturating_sub(1)));
+        let present = g.noted.present.iter().filter(|(c, _)| others.contains(c)).copied();
+        let (boxes, passed) = (&g.noted.boxes, &g.noted.passed);
+        let boxes = others.iter().flat_map(|c| boxes.times(c).chain(passed.times(c)).map(move |s| (*c, s)));
+        for (c, s) in present.chain(boxes) {
+            later(c, Frame(s.to.map_or(r, |to| to.min(r)).0.saturating_sub(1)));
         }
         let step = |f: Frame| here.steps_before().saturating_add(f.0);
         g.noted.real = last.into_iter().map(|(c, f)| (c, HowNew::kept(step(f)))).collect();

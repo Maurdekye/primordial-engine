@@ -7,15 +7,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
-use pe_seams::noted::Noted;
+use pe_seams::noted::{Noted, Span};
 use pe_seams::presence::{Centres, ORDINARY};
 use pe_seams::returning::Returns;
 use pe_seams::statement::{OpenParts, Silent};
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::told::Said;
 use pe_seams::{
-    Admit, Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset, Outcome, Pos,
-    Replica, SignedEntry, SimRate,
+    Admit, CellKey, Class, DomainId, EntryRef, EntrySource, Frame, Hash, HostTime, MemberKey, ObjectId, Offset,
+    Outcome, Pos, Replica, SignedEntry, SimRate,
 };
 use pe_sim::{Component, Transform};
 use pe_world::components::{Access, Collider, Light, RigidBody, shape_kind};
@@ -164,7 +164,11 @@ impl Game {
         let r = if cap == u64::MAX { r } else { r.with_reruns().with_swaps(15) };
         let [by, other] = [0, 1].map(|n| EntryBuilder::new(keys, n));
         let mut g = Game { r, source: Source::default(), by, other, away: keys.key(1), me: keys.key(0) };
-        let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+        let stands = |x| Input::Present {
+            centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"),
+            jumps: false,
+            angle: None,
+        };
         // From 96 to 192 m, so somebody is everywhere.
         g.add(2, stands(144.0));
         g.source.add(g.other.next(Class::Input, Frame(2), Bytes::from(stands(x).encode())));
@@ -543,7 +547,8 @@ fn the_visit_of_somebody_who_is_let_in_again_is_in_the_world_once_what_came_late
         late: None,
     };
     g.add(AGAIN + 1, Input::Gone(said));
-    let stands = Input::Present { centres: Centres::of(pos(48.0, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        Input::Present { centres: Centres::of(pos(48.0, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     g.source.add(g.other.next(Class::Input, Frame(AGAIN + 2), Bytes::from(stands.encode())));
     g.r.advance(Frame(FALLS_SILENT + 1), &mut g.source);
     assert!(g.r.rerun_status().job.is_some() && since(&g) == 0, "it is stepped beside: else it tests nothing");
@@ -745,8 +750,11 @@ fn an_end_that_only_the_world_before_a_late_leaving_had_is_gone_with_it() {
             g.source.add(g.other.next(Class::Protocol, Frame(SECOND), leaves.clone()));
             g.add(SECOND + 5, gone(away, SECOND, SECOND - 5, None));
             admit(&mut g, SECOND + 30);
-            let stands =
-                Input::Present { centres: Centres::of(pos(48.0, 1.0), ORDINARY).expect("a place"), jumps: false };
+            let stands = Input::Present {
+                centres: Centres::of(pos(48.0, 1.0), ORDINARY).expect("a place"),
+                jumps: false,
+                angle: None,
+            };
             g.source.add(g.other.next(Class::Input, Frame(SECOND + 32), Bytes::from(stands.encode())));
             let mut started = 0;
             match late {
@@ -893,7 +901,9 @@ fn whoever_missed_nobody_until_later_says_so_while_something_is_stepped_again() 
     let noted = gives(&g, 30).expect("it can say");
     assert_eq!((noted.since, noted.reaches), (apart, reaches));
     assert!(gives(&g, reaches.0 + 1).is_none(), "from there on it isn't known yet");
-    let before = |n: &Noted| n.present.iter().chain(&n.moving).filter(|(_, s)| s.from < apart).count();
+    let early = |n: &Noted| n.boxes.cells().any(|c| n.boxes.times(&c).any(|s| s.from < apart));
+    let before =
+        |n: &Noted| n.present.iter().chain(&n.moving).filter(|(_, s)| s.from < apart).count() + usize::from(early(n));
     assert_eq!((before(&noted), noted.happened.iter().filter(|h| h.1 < apart).count()), (0, 0));
     g.r.set_budget(Duration::from_secs(60));
     g.to(92);
@@ -939,8 +949,8 @@ fn what_happens_meanwhile_is_written_down_from_where_they_were_last_heard() {
     assert_eq!(earlier.to_bytes(), noted.to_bytes());
     assert!([SLIDES, FLIES, HIT].iter().all(|x| noted.changed.iter().any(|c| c.id == oid(*x))));
     assert!(noted.changed.iter().all(|c| ![INSIDE, FAR].map(oid).contains(&c.id)), "those rest");
-    let level = noted.present.iter().map(|(c, _)| c.level).min().expect("I'm somewhere");
-    let present = |x: f64| noted.present.iter().any(|(c, _)| Some(*c) == pos(x, 1.0).cell(level));
+    let level = noted.boxes.cells().map(|c| c.level).min().expect("I'm somewhere");
+    let present = |x: f64| pos(x, 1.0).cell(level).is_some_and(|c| noted.boxes.holds(&c));
     assert!(present(144.0) && !present(48.0), "where I am, and not where they are");
     // They are heard again, but what both did isn't worked out yet.
     g.r.go_on_without(&[]);
@@ -954,7 +964,7 @@ fn what_happens_meanwhile_is_written_down_from_where_they_were_last_heard() {
     assert!(g.r.past().is_none() && g.r.apart().is_none());
     // (@chunks-reviewer) What was noted of that time has gone. Somebody else who was away then as well has to hear that, and not that nothing was
     // done: now, and once somebody falls silent again. Red with nothing said of it, and with only the notes since the second time.
-    assert_eq!((mine(&g).since, mine(&g).present), (Noted::NEVER, vec![]));
+    assert_eq!((mine(&g).since, mine(&g).present, mine(&g).boxes.len()), (Noted::NEVER, vec![], 0));
     assert_eq!(mine(&g).reaches, g.r.frame());
     // The same if it is put together beside the game: whoever has a return in already answers somebody whose return is still to come (`l45-1221d`, @physics-2).
     let beside = Returns::gives_noted(&g.r, Frame(0), &[g.me].into()).and_then(|n| n()).expect("it can say");
@@ -964,7 +974,48 @@ fn what_happens_meanwhile_is_written_down_from_where_they_were_last_heard() {
     g.r.go_on_without(&[again]);
     g.to(101);
     let noted = mine(&g);
-    assert!(noted.since == Frame(80) && !noted.present.is_empty(), "{noted:?}");
+    assert!(noted.since == Frame(80) && !noted.boxes.is_empty(), "{noted:?}");
+}
+
+/// Whoever noted it was somewhere with a range of 2, 4 or 8 cells, stood there or walked, and pushed something: of each place that they were in, the notes say what the list of all of them would, and nothing of any other.
+/// They name the few in which something lies or happened. Red with a place left out in which something lies, or something happened that left nothing, and with one named that is empty.
+#[test]
+fn notes_in_boxes_say_of_each_place_what_the_list_says() {
+    for cells in [1, 2, 4, 8] {
+        let keys = TestKeys::new(41, 2);
+        let mut w = genesis(&keys, false);
+        w.set_sim_range(cells).expect("a range");
+        let mut g = Game::of(&keys, w, 48.0, u64::MAX);
+        g.to(60);
+        g.r.go_on_without(&[g.silent(40, FROM - 1)]);
+        g.to(61);
+        for (f, x) in [(80, 146.0), (100, 149.0), (120, 153.0), (140, 158.0)] {
+            let centres = Centres::of(pos(x, 1.0), ORDINARY).expect("a place");
+            g.add(f, Input::Present { centres, jumps: false, angle: None });
+        }
+        g.add(90, Input::Push { object: oid(FAR), impulse: [0.0, 40.0, 0.0], at: None });
+        g.to(150);
+        let me: BTreeSet<MemberKey> = [g.me].into();
+        let noted = g.r.noted(Frame(FROM), &me).expect("written down");
+        let there: BTreeSet<CellKey> = noted.boxes.cells().collect();
+        let mut present: Vec<(CellKey, Span)> =
+            there.iter().flat_map(|c| noted.boxes.times(c).map(move |s| (*c, s))).collect();
+        present.extend(&noted.present);
+        let (boxes, now) = (noted.boxes.clone(), BTreeMap::new());
+        let mut list = Noted { present, boxes: Default::default(), unsaid: BTreeSet::new(), now, ..noted.clone() };
+        g.r.hash_noted(&me, &mut list).expect("a world");
+        assert!(there.len() > 60 && there.iter().all(|c| list.now.contains_key(c)), "{cells} cells: {}", there.len());
+        for (c, h) in &list.now {
+            assert_eq!(noted.says(c), Some(*h), "{cells} cells: {c:?}");
+        }
+        assert!(noted.now.keys().all(|c| list.now.contains_key(c)), "{cells} cells: no others");
+        let some = list.now.values().filter(|h| **h != Noted::nothing()).count();
+        assert_eq!((noted.now.len(), noted.unsaid.len()), (some, 0), "{cells} cells: only what isn't empty is named");
+        println!("{cells} cells: {} places in {} boxes, {some} named", there.len(), boxes.len());
+        // And the same once it is sent.
+        let sent = Noted::from_bytes(&noted.to_bytes().expect("in range")).expect("it can be read");
+        assert_eq!((&sent.boxes, &sent.now), (&noted.boxes, &noted.now));
+    }
 }
 
 /// (@chunks-reviewer) A thing without a body leaves no trail. What is done to it is written down all the same, once for several frames in

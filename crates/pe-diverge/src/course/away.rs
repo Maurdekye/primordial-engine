@@ -256,6 +256,11 @@ impl Here for There {
         self.log.ask(move |h| h.where_they_were(&whose, from))
     }
 
+    fn was_in(&self, whose: &Whose, from: Frame, cells: &BTreeSet<CellKey>) -> BTreeMap<CellKey, Frame> {
+        let (whose, cells) = (*whose, cells.clone());
+        self.log.ask(move |h| h.was_in(&whose, from, &cells))
+    }
+
     fn is_awaited(&self, cell: &CellKey) -> bool {
         let cell = *cell;
         self.log.ask(move |h| h.is_awaited(&cell))

@@ -238,7 +238,7 @@ fn small_things_are_no_obstacle_where_not_everybody_has_them() {
         let came = [w, part].map(|w| {
             let (mut s, mut b, mut other) = (Source::default(), builder(1), builder(0));
             let centres = Going { at: spot, speed: 0.0, scale: 1.0 }.signs(None, Frame(2), 60).expect("a place");
-            let here = Input::Present { centres, jumps: false };
+            let here = Input::Present { centres, jumps: false, angle: None };
             s.add(input(&mut b, 2, &here));
             s.add(input(&mut other, 2, &here));
             s.add(input(&mut b, 20, &anew(Some(place))));

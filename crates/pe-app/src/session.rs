@@ -116,8 +116,8 @@ pub struct Spec {
     pub display_delay: Duration,
     /// The world's input delay an opened session records (`--input-delay`, frames); a joiner takes the record's.
     pub input_delay: u8,
-    /// (Regions) How far things are there in a world other than a home that this machine opens (`--range`, for tests), in
-    /// cells; 0 for all of it. `None`: as in any new domain ([`crate::genesis::new_range`]). A joiner has it with the world.
+    /// (Regions) How small something may look in a world other than a home that this machine opens (`--range`, for tests, which says it in cells), thousandths of a degree; 0 for no
+    /// limit. `None`: as in any new domain ([`crate::genesis::new_range`]). A joiner has it with the world.
     pub range: Option<u32>,
     /// `--check-replay`: the first session only (D5).
     pub check_replay: bool,
@@ -821,7 +821,7 @@ pub fn start_with(
                             let n = s.invited.len();
                             crate::err!("home: domain.toml invites {n} players; a domain holds {most} with its owner");
                         }
-                        if s.range > 0 && !crate::genesis::states_parts() {
+                        if s.angle.is_some() && !crate::genesis::states_parts() {
                             crate::err!(
                                 "home: it has a range, but this game states no parts: nobody can join (PE_REGIONS=0 turned regions off)"
                             );
@@ -1502,12 +1502,16 @@ pub fn start_builds(
 ) -> Option<(BuildThread, Arc<Builder>)> {
     let started = (|| -> Result<_, String> {
         let builder = join_builder(inbox.clone(), identity)?;
-        let thread = builds::spawn_attester(builder.clone(), inbox, ports.shared.clone(), ports.queue.clone(), me)
-            .map_err(|e| e.to_string())?;
+        let thread =
+            builds::spawn_attester(builder.clone(), inbox.clone(), ports.shared.clone(), ports.queue.clone(), me)
+                .map_err(|e| e.to_string())?;
         Ok((thread, builder))
     })();
     started
-        .map_err(|e| crate::err!("pe-app: the build service did not start, so this machine builds no script: {e}"))
+        .map_err(|e| {
+            crate::err!("pe-app: the build service did not start, so this machine builds no script: {e}");
+            inbox.builds_nothing(e);
+        })
         .ok()
 }
 
@@ -1534,6 +1538,11 @@ impl Running {
     /// (Regions) Whether something its player should have around them is still on its way.
     fn coming(&self) -> bool {
         self.sim.as_ref().is_some_and(SimThread::coming)
+    }
+
+    /// (Regions) What its player reads as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    fn own_version(&self) -> Option<crate::own_version::Shown> {
+        self.sim.as_ref().and_then(SimThread::own_version)
     }
 
     /// Whether it is the home and changes made in it aren't being saved.
@@ -1885,6 +1894,8 @@ pub enum Want {
     /// (The slow member's jump) The player pressed "catch up": the present session takes the others' world now
     /// ([`sim::SimThread::catch_up_now`]). Its outcome is told as a notice.
     CatchUp,
+    /// (Regions) The player leaves their own version and joins the others again ([`crate::own_version`]).
+    JoinAgain,
 }
 
 /// How a session ended ([`Want::Ended`]).
@@ -1963,6 +1974,8 @@ pub struct View {
     pub unlinked: crate::unlinked::Unlinked,
     /// (Regions) Whether something the player should have around them in the present domain is still on its way.
     pub coming: bool,
+    /// (Regions) What the player reads as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    pub own_version: Option<crate::own_version::Shown>,
     /// How far the present domain's tower game is from working buttons, on the machine that opened it; `None` in any
     /// other world, and for a joiner.
     pub install: Option<crate::tower::Install>,
@@ -2290,8 +2303,15 @@ fn manage(
             }
         }
         // What is about another domain, connected in the background, leaves it going.
-        let beside =
-            matches!(w, Want::Joined(_) | Want::Ended(..) | Want::CatchUp | Want::Connect(..) | Want::Disconnect(_));
+        let beside = matches!(
+            w,
+            Want::Joined(_)
+                | Want::Ended(..)
+                | Want::CatchUp
+                | Want::JoinAgain
+                | Want::Connect(..)
+                | Want::Disconnect(_)
+        );
         if !beside && again.take().is_some() {
             set_view(view, |v| v.step = None);
         }
@@ -2325,6 +2345,12 @@ fn manage(
             Want::CatchUp => {
                 if let Some(sim) = current.as_ref().and_then(|r| r.sim.as_ref()) {
                     sim.catch_up_now();
+                }
+                continue;
+            }
+            Want::JoinAgain => {
+                if let Some(sim) = current.as_ref().and_then(|r| r.sim.as_ref()) {
+                    sim.join_again();
                 }
                 continue;
             }
@@ -2447,6 +2473,7 @@ fn manage(
                 End::Removed(
                     crate::join::OwnEnd::Apart { to, .. }
                     | crate::join::OwnEnd::FarBehind { to, .. }
+                    | crate::join::OwnEnd::JoinsAgain { to, .. }
                     | crate::join::OwnEnd::ComesInAnew { to },
                 ) if let Some((at, pinned, invite)) = back_to(to, current.as_ref()) => {
                     let line = format!("{why} {}", crate::way_out::JOINS_AGAIN);
@@ -3294,6 +3321,10 @@ fn show_behind(view: &Mutex<View>, kept: &Kept, current: Option<&Running>, away:
     if view.lock().unwrap_or_else(|e| e.into_inner()).coming != coming {
         set_view(view, |v| v.coming = coming);
     }
+    let own_version = current.and_then(Running::own_version);
+    if view.lock().unwrap_or_else(|e| e.into_inner()).own_version != own_version {
+        set_view(view, |v| v.own_version = own_version);
+    }
     // It lasts as long as it is true, the menu open or closed.
     kept.status.set_warning("home unsaved", current.is_some_and(Running::unsaved).then_some(HOME_UNSAVED));
     let install = current.and_then(Running::install);
@@ -3867,26 +3898,26 @@ mod behind_gate {
 
 /// What a domain that this machine opens starts with, set by world logic at genesis: how far things are there, and in a home, a saved
 /// version of one and safe mode's courtyard who may join and the invited list (the Private item). Every one has a range (the user: every
-/// domain has regions) while a new one's isn't 0, which it only is in a game without regions.
+/// domain has regions) while a new one's has, which it only hasn't in a game without regions.
 ///
 /// `home`: the settings of a home or a version of it. `asked`: `--range`, for a world that is no home.
 fn opens_with(
     home: Option<&crate::home::Settings>,
     safe: bool,
     asked: Option<u32>,
-    new: u32,
+    new: Option<u32>,
 ) -> Option<pe_world::preset::HomeAccess> {
     if let Some(s) = home {
-        // Its own range, which a home has got as it was read.
-        return Some(s.access());
+        // One from before there was an angle has no limit.
+        return Some(pe_world::preset::HomeAccess { angle: s.angle.or(new.map(|_| 0)), ..s.access() });
     }
     if safe {
         // Invite only, as a new home is.
-        return Some(crate::home::Settings::default().with_range(new).access());
+        return Some(pe_world::preset::HomeAccess { angle: new, ..crate::home::Settings::default().access() });
     }
     // The planes, the tower, the shipped domains, and the built-ins, which are nobody's home.
-    let range = asked.unwrap_or(new);
-    (range > 0).then(|| pe_world::preset::HomeAccess { range, only_range: true, ..Default::default() })
+    let angle = asked.or(new);
+    angle.map(|_| pe_world::preset::HomeAccess { angle, only_range: true, ..Default::default() })
 }
 
 #[cfg(test)]
@@ -4168,26 +4199,27 @@ mod tests {
     }
 
     /// (Regions; the user: every domain has them) Whatever a game with regions opens has a range: a home and a version of it, also one saved
-    /// before there was any, safe mode's courtyard, the built-ins, and every other world. Who may join is as before in each. In a game without regions
+    /// before there was any, which has no limit, safe mode's courtyard, the built-ins, and every other world. Who may join is as before in each. In a game without regions
     /// only `--range` gives one. Red as it was: safe mode and the built-ins opened whole.
     #[test]
     fn whatever_opens_has_a_range() {
         use pe_world::components::Who;
-        let near = 2;
-        let saved = |text: &str| crate::home::Settings::decode(text).with_range(near);
-        for (text, range) in [("", near), ("range = 0", near), ("range = 4", 4), ("range = 8", 8)] {
-            let a = opens_with(Some(&saved(text)), false, None, near).expect("a home's");
-            assert_eq!((a.range, a.only_range), (range, false), "{text:?}");
+        let new = Some(1_000);
+        let saved = |text: &str| crate::home::Settings::decode(text);
+        for (text, angle) in [("", 0), ("angle = 0", 0), ("angle = 250", 250), ("range = 4", 1_000), ("range = 8", 0)] {
+            let a = opens_with(Some(&saved(text)), false, None, new).expect("a home's");
+            assert_eq!((a.angle, a.only_range), (Some(angle), false), "{text:?}");
         }
-        let safe = opens_with(None, true, None, near).expect("safe mode's");
-        assert_eq!((safe.range, safe.who, safe.only_range), (near, Who::Invited, false));
-        for (asked, range) in [(None, near), (Some(1), 1)] {
-            let a = opens_with(None, false, asked, near).expect("the built-ins', and any other world's");
-            assert_eq!((a.range, a.only_range), (range, true));
+        let safe = opens_with(None, true, None, new).expect("safe mode's");
+        assert_eq!((safe.angle, safe.who, safe.only_range), (new, Who::Invited, false));
+        for (asked, angle) in [(None, new), (Some(4_366), Some(4_366)), (Some(0), Some(0))] {
+            let a = opens_with(None, false, asked, new).expect("the built-ins', and any other world's");
+            assert_eq!((a.angle, a.only_range), (angle, true));
         }
-        assert_eq!(opens_with(None, true, None, 0).expect("safe mode's").range, 0, "without regions");
-        assert_eq!(opens_with(None, false, None, 0), None, "without regions");
-        assert_eq!(opens_with(None, false, Some(2), 0).map(|a| a.range), Some(2));
+        assert_eq!(opens_with(Some(&saved("")), false, None, None).expect("a home's").angle, None, "without regions");
+        assert_eq!(opens_with(None, true, None, None).expect("safe mode's").angle, None, "without regions");
+        assert_eq!(opens_with(None, false, None, None), None, "without regions");
+        assert_eq!(opens_with(None, false, Some(2_000), None).map(|a| a.angle), Some(Some(2_000)));
     }
 
     /// A saved version opens as a session of its own: the domain's lasting id, its own name, Private, not the home. What is

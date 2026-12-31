@@ -193,7 +193,9 @@ impl<W: WorldModel> ReplicaImpl<W> {
             at > Frame(0)
                 || (self.horizon.is_none_or(|h| *f <= h) || f.0.saturating_add(old) <= self.frame.0) && stays(f)
         };
-        let mut whole = self.given_frames().filter(may).peekable();
+        // Nor one of a world that lacks what a script did: whoever starts takes all of it for certain.
+        let without = self.without_a_script_from();
+        let mut whole = self.given_frames().filter(may).filter(|f| without.is_none_or(|w| *f <= w)).peekable();
         let newest = whole.peek().copied();
         let is = match at {
             Frame(0) => newest,
@@ -272,7 +274,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
     /// (@engine-architect: a returning player saw nothing of the others for 26 s). Whoever asks for no frame in particular waits for the next one.
     fn cant_tell_from(&self, at: Frame) -> bool {
         let lost = || self.lacks_an_action() || self.open_loss().is_some_and(|l| l < at);
-        at > Frame(0) && (lost() || self.sig_heads.range(at..).any(|(_, s)| s.part.is_some()))
+        let without = || self.without_a_script_from().is_some_and(|w| w < at);
+        at > Frame(0) && (lost() || without() || self.sig_heads.range(at..).any(|(_, s)| s.part.is_some()))
     }
 
     /// [`Replica::start_in_part`].

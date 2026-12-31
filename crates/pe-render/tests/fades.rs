@@ -240,7 +240,14 @@ fn a_view_of_a_part_of_the_world_fades_what_goes() {
         let mut picture = |f: u64, ids: &[u128], gone: &[u128]| {
             let now = HostTime(f as i64 * 16_666_667);
             let with_place = Arc::new(gone.iter().map(|&n| ObjectId::from_u128(n)).collect());
-            let places = ViewPlaces { me: Pos::ORIGIN, ranged: true, around: 2, cells: Arc::default(), with_place };
+            let places = ViewPlaces {
+                ends: Default::default(),
+                me: Pos::ORIGIN,
+                ranged: true,
+                around: 2,
+                cells: Arc::default(),
+                with_place,
+            };
             let mut v = FrameView::clone(&view(f, now, ids.iter().map(|&n| object(n, 0.0)).collect()));
             v.places = in_part.then_some(places);
             let v = Arc::new(v);

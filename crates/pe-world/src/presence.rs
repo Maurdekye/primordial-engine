@@ -11,7 +11,9 @@ use pe_core::coords::CellKey;
 use pe_core::{EntryRef, Frame, Hash, MemberKey};
 use pe_seams::Reason;
 use pe_seams::cubes::is_cube;
-use pe_seams::presence::{Centres, Event, MOST_LINKS, Presences, Reach, read_cell, write_cell};
+use pe_seams::presence::{
+    Centres, Event, MOST_LINKS, Presences, Reach, read_cell, read_varint, write_cell, write_varint,
+};
 use pe_seams::statement::{Asked, Ending, Ends, Parted, Word, Words};
 
 use crate::agreed::{Agreed, Answer, Said};
@@ -284,23 +286,23 @@ pub enum Started {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
     /// All cells of one level in a box, `size` of them along each axis from `lowest` on, empty.
-    Empty { lowest: CellKey, size: [u8; 3] },
+    Empty { lowest: CellKey, size: [u32; 3] },
     /// One, as it was in the newest copy that anybody in the session has.
     Copy { cell: CellKey, copy: Copied },
 }
 
 /// The most of them one entry names, and the most cells along a side of a box.
 pub const MOST_STARTS: usize = 64;
-pub const WIDEST: u8 = 2 * Reach::MOST + 1;
+pub const WIDEST: u32 = 2 * Reach::MOST + 1;
 
 impl Start {
-    /// `0 ‖ the lowest cell ‖ size u8 x 3`, or `1 ‖ the cell ‖ its hash 32 ‖ its step u64`.
+    /// `0 ‖ the lowest cell ‖ its size, three varints`, or `1 ‖ the cell ‖ its hash 32 ‖ its step u64`.
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             Start::Empty { lowest, size } => {
                 out.push(0);
                 write_cell(out, lowest);
-                out.extend(size);
+                size.iter().for_each(|n| write_varint(out, (*n).into()));
             }
             Start::Copy { cell, copy } => {
                 out.push(1);
@@ -313,7 +315,9 @@ impl Start {
     fn decode(b: &mut &[u8]) -> Option<Start> {
         Some(match byte_of(b)? {
             0 => {
-                let (lowest, size) = (read_cell(b)?, [byte_of(b)?, byte_of(b)?, byte_of(b)?]);
+                let lowest = read_cell(b)?;
+                let mut side = || u32::try_from(read_varint(b)?).ok();
+                let size = [side()?, side()?, side()?];
                 let last = CellKey { c: std::array::from_fn(|a| lowest.c[a] + i128::from(size[a]) - 1), ..lowest };
                 if size.iter().any(|n| !(1..=WIDEST).contains(n)) || !is_cube(&last) {
                     return None;
@@ -398,8 +402,8 @@ impl Start {
         // Along each axis what lies before the cell and what lies after it; the next axis goes on with the slice between.
         let (mut from, mut wide) = (*lowest, *size);
         for a in 0..3 {
-            let at = (cell.c[a] - from.c[a]) as u8;
-            let mut part = |shift: u8, n: u8| {
+            let at = (cell.c[a] - from.c[a]) as u32;
+            let mut part = |shift: u32, n: u32| {
                 if n > 0 {
                     let (mut lowest, mut size) = (from, wide);
                     lowest.c[a] += i128::from(shift);
@@ -1185,7 +1189,7 @@ pub fn stands_in(e: &pe_seams::Entry) -> Option<Centres> {
 pub fn stands_by(e: &pe_seams::Entry) -> Option<(Centres, bool)> {
     match e.class {
         pe_seams::Class::Input => match crate::Input::decode(&e.payload)? {
-            crate::Input::Present { centres, jumps } => Some((centres, jumps)),
+            crate::Input::Present { centres, jumps, .. } => Some((centres, jumps)),
             _ => None,
         },
         _ => None,
@@ -1197,7 +1201,7 @@ pub fn event_of(e: &pe_seams::Entry) -> Option<Event> {
     let who = e.author;
     match e.class {
         pe_seams::Class::Input => match crate::Input::decode(&e.payload)? {
-            crate::Input::Present { centres, jumps } => Some(Event::Signed { who, centres, jumps }),
+            crate::Input::Present { centres, jumps, .. } => Some(Event::Signed { who, centres, jumps }),
             crate::Input::Linked { cells } => Some(Event::Linked { who, cells }),
             crate::Input::GoesOn => Some(Event::GoesOn { who }),
             _ => None,
@@ -1217,7 +1221,7 @@ impl World {
             Reach::Everything => {
                 Presences::of_everything(self.members.keys().copied().filter(|m| *m != MemberKey::LOGIC))
             }
-            Reach::Cells(_) => self.present.at.clone(),
+            Reach::All | Reach::Cells(_) => self.present.at.clone(),
         }
     }
 
@@ -1246,7 +1250,7 @@ impl World {
 
     /// The cells of which [`Self::began`] says something: boxes of one level, from the lowest cell on so many along each axis. A
     /// cell can be in several.
-    pub fn starts(&self) -> impl Iterator<Item = (CellKey, [u8; 3])> + '_ {
+    pub fn starts(&self) -> impl Iterator<Item = (CellKey, [u32; 3])> + '_ {
         self.present.started.values().map(|(_, s)| match s {
             Start::Empty { lowest, size } => (*lowest, *size),
             Start::Copy { cell, .. } => (*cell, [1; 3]),
@@ -1570,13 +1574,20 @@ impl World {
         Ok(())
     }
 
-    /// The setting as it stands at the frame's end, after everything that was signed in it.
+    /// The setting as it stands at the frame's end, after everything that was signed in it. A longer range grows by a cell each full second, up to [`Reach::MOST`] cells and then to all
+    /// there is. That follows from the frame and from what the table has, so everybody has the same, also whoever joins or comes back in between.
     pub(crate) fn end_frame_presence(&mut self, frame: Frame) {
         // Mostly there is none.
         self.present.write_known(frame, self.rate.hz());
         self.end_frame_standing(frame);
-        let reach = self.sim_range();
-        if reach != self.present.at.reach() {
+        let is = self.present.at.reach();
+        let reach = is.towards(self.sim_range());
+        let grows = match (is, reach) {
+            (Reach::Cells(n), Reach::Cells(m)) => n < m,
+            (Reach::Cells(_), Reach::All) => true,
+            _ => false,
+        };
+        if reach != is && (!grows || frame.0.is_multiple_of(self.rate.hz().into())) {
             let members: Vec<MemberKey> = self.members.keys().copied().filter(|m| *m != MemberKey::LOGIC).collect();
             self.present.at.set_reach(reach, members, frame);
             self.note_bodies();
@@ -1626,6 +1637,53 @@ mod tests {
         w
     }
 
+    /// Where the range gets longer, it does so by a cell each second, the same for whoever has the table as it was somewhere in between; at the end everybody is everywhere, and has what they had
+    /// since they had it. A shorter one counts at once, and until somebody says where they are they stay everywhere. Red with all of it at once, with it counted from the frame of the
+    /// edit, and with a place that somebody had taken for one they have just come to.
+    #[test]
+    fn a_longer_range_grows() {
+        let mut w = world();
+        w.create(pe_core::ObjectId::from_u128(77), None, MemberKey::LOGIC, crate::GENESIS).unwrap();
+        w.set_access(pe_core::ObjectId::from_u128(77), crate::components::Access::default()).unwrap();
+        let hz = u64::from(w.rate.hz());
+        w.set_sim_range(2).unwrap();
+        let here = Centres::of(Pos::ORIGIN, ORDINARY).unwrap();
+        for n in [1, 2] {
+            w.present.at.sign(who(n), here.clone(), false, Frame(5), w.rate.hz()).unwrap();
+        }
+        w.set_angle(crate::components::SimRange::default()).unwrap();
+        let mut joined: Option<World> = None;
+        for f in 10..=9 * hz {
+            w.end_frame_presence(Frame(f));
+            if let Some(j) = &mut joined {
+                j.end_frame_presence(Frame(f));
+                assert_eq!(j.present.at, w.present.at, "at {f}");
+            }
+            if f == 3 * hz + 7 {
+                joined = Some(w.clone());
+            }
+            let seconds = (f / hz) as u32;
+            let want = if seconds > 6 { Reach::All } else { Reach::Cells(2 + seconds) };
+            assert_eq!(w.present.at.reach(), want, "at {f}");
+        }
+        let r = w.present.at.range(&who(1)).unwrap();
+        assert!(r.is_everywhere());
+        assert_eq!([0, 2, 3, 8, 9, 5_000].map(|x| r.since(&cell([x, 0, 0]))), {
+            let at = |second: u64| Some(Frame(second * hz));
+            [Some(Frame(5)), Some(Frame(5)), at(1), at(6), at(7), at(7)]
+        });
+        let rows = w.present.at.entries();
+        let rows: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        assert_eq!(Presences::from_entries(&rows).as_ref(), Some(&w.present.at), "written and read");
+        w.set_sim_range(2).unwrap();
+        w.end_frame_presence(Frame(9 * hz + 1));
+        assert_eq!(w.present.at.reach(), Reach::NEAR);
+        assert!(w.present.at.range(&who(1)).unwrap().is_everywhere());
+        w.present.at.sign(who(1), here, false, Frame(9 * hz + 5), w.rate.hz()).unwrap();
+        let r = w.present.at.range(&who(1)).unwrap();
+        assert_eq!([2, 3].map(|x| r.since(&cell([x, 0, 0]))), [Some(Frame(5)), None]);
+    }
+
     /// Every kind of entry comes back from its bytes, and nothing else is one.
     #[test]
     fn an_entry_is_written_one_way() {
@@ -1650,7 +1708,8 @@ mod tests {
             Start::Copy { cell: cell([4, 4, 4]), copy: copy(1, 60) },
         ];
         let all = [
-            Input::Present { centres: Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), jumps: true },
+            Input::Present { centres: Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), jumps: true, angle: None },
+            Input::Present { centres: Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), jumps: false, angle: Some(500) },
             Input::Gone(gone),
             Input::Started(Started::From(start)),
             Input::Started(Started::Here { cell: cell([1, 2, 3]), copy: copy(2, 5), shared: Frame(4), bytes: BYTES }),
@@ -1682,7 +1741,8 @@ mod tests {
     #[test]
     fn presence_comes_first_in_its_frame() {
         use pe_seams::test_util::{EntryBuilder, TestKeys};
-        let present = Input::Present { centres: Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), jumps: false };
+        let present =
+            Input::Present { centres: Centres::of(Pos::ORIGIN, ORDINARY).unwrap(), jumps: false, angle: None };
         let mut by = EntryBuilder::new(&TestKeys::new(1, 1), 0);
         let mut of = |i: &Input| input_phase(&by.next(pe_seams::Class::Input, Frame(4), i.encode().into()));
         assert_eq!(of(&present), 0);
@@ -1919,7 +1979,7 @@ mod tests {
 
     fn cells_started(w: &World) -> usize {
         let size = |s: &Start| match s {
-            Start::Empty { size, .. } => size.iter().map(|n| usize::from(*n)).product(),
+            Start::Empty { size, .. } => size.iter().map(|n| *n as usize).product(),
             Start::Copy { .. } => 1,
         };
         w.present.started.values().map(|(_, s)| size(s)).sum()

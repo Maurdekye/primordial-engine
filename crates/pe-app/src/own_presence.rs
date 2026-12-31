@@ -42,7 +42,7 @@ impl OwnLinks {
     ) -> Option<Vec<CellKey>> {
         #[cfg(test)]
         let want = self.by_hand.clone().unwrap_or(want);
-        if all.reach() == Reach::Everything || all.range(&me).is_none() {
+        if !matches!(all.reach(), Reach::Cells(_)) || all.range(&me).is_none() {
             self.sent = None;
             return None;
         }
@@ -74,7 +74,8 @@ impl OwnPresence {
         (stamp, now): (Frame, Frame),
         hz: u32,
     ) -> Option<(Centres, bool)> {
-        if all.reach() == Reach::Everything {
+        // Where everybody is everywhere, whoever has said once that they are there is done.
+        if all.reach() == Reach::Everything || all.reach() == Reach::All && all.known(&me) {
             *self = OwnPresence::default();
             return None;
         }

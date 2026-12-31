@@ -7,8 +7,8 @@
 //! Not from here: how new what this side has is of the cells that the other one began without their real state ([`Noted::real`]). That
 //! follows from who had them last.
 
-use pe_core::coords::{CellKey, MAX_LEVEL};
-use pe_seams::noted::{Change, Common, HowNew, Noted, Span};
+use pe_core::coords::{CellKey, MAX_LEVEL, cell_size};
+use pe_seams::noted::{Boxes, Boxing, Change, Common, HowNew, Noted, Span};
 use pe_seams::presence::Presences;
 use pe_seams::{Class, Hasher};
 use pe_world::World;
@@ -149,7 +149,7 @@ impl<W: WorldModel> ReplicaImpl<W> {
 
     /// [`Noted::now`] of `out`, by this world as it is and by what the rest of `out` names. `None` without a world of places.
     pub fn hash_noted(&self, side: &BTreeSet<MemberKey>, out: &mut Noted) -> Option<()> {
-        hash_noted(self.world.pe_world()?, side, out);
+        hash_noted(self.world.pe_world()?, side, &[], out);
         Some(())
     }
 
@@ -198,16 +198,28 @@ impl NotesOf {
         let mut written: Vec<(ObjectId, Span)> = Vec::new();
         let everywhere = [i64::MIN + 1, i64::MAX].map(|c| Pos::at_chunk([c; 3]).expect("in range"));
         let mut last: Option<&FrameNotes> = None;
+        // Who was everywhere, and since when.
+        let mut every: Holds<MemberKey> = Holds::new();
+        // Of whoever has a range, in boxes as they come: for ten minutes on foot it is a million places.
+        let (mut boxes, mut left) = (Boxing::default(), Vec::new());
+        let everywhere_at = |p: &Presences| -> BTreeMap<MemberKey, Frame> {
+            let all = p.ranges().filter(|(m, r)| side.contains(*m) && r.is_everywhere());
+            all.map(|(m, r)| (*m, r.signed_at().max(apart))).collect()
+        };
         for (f, n) in notes.frames(apart, self.frame) {
             // Whoever left somewhere in the first frame of all was there as the two parted. The other side never heard that, and time ran on
             // there for it: so it isn't the same on both, though nobody did anything there.
             if let Some(were) = n.were.as_ref().filter(|_| last.is_none()) {
-                present.now(f, (were, side, apart), |c, s| out.present.push((c, s)));
+                present.now(f, (were, side, apart), |c, s| left.push((c, s)));
+                boxes.add(&mut left);
+                every.now(f, everywhere_at(were), |_, s| out.everywhere.push(s));
             }
             if last.is_none_or(|l| l.presences != n.presences) {
                 // Whoever left a cell in this frame may have been there for it.
                 let end = f.next();
-                present.now(end, (&n.presences, side, apart), |c, s| out.present.push((c, s)));
+                present.now(end, (&n.presences, side, apart), |c, s| left.push((c, s)));
+                boxes.add(&mut left);
+                every.now(end, everywhere_at(&n.presences), |_, s| out.everywhere.push(s));
             }
             if last.is_none_or(|l| !Arc::ptr_eq(&l.awake, &n.awake)) {
                 let since = |k: &CellKey| (*k, f);
@@ -227,14 +239,16 @@ impl NotesOf {
             out.reads.extend(n.hung.iter().map(|&(c, x)| (c, x, Span::new(apart, Some(f.next())))));
         }
         written.extend(wrote.rest());
-        out.present.extend(present.rest());
+        boxes.add(&mut present.rest().collect());
+        out.boxes = boxes.done();
+        out.everywhere.extend(every.rest().map(|(_, s)| s));
+        out.everywhere.sort_unstable();
+        out.everywhere.dedup();
         out.moving.extend(moving.rest());
         out.groups.extend(groups.rest());
         out.scripts.extend(ran.rest().map(|((c, id), s)| (c, id, s)));
         out.reads.extend(read.rest().map(|((c, x), s)| (c, x, s)));
         out.searched.extend(looked.rest().map(|(c, s)| (c, everywhere[0], everywhere[1], s)));
-
-        self.hangs(apart, &mut out);
 
         for t in notes.trails(apart, self.frame) {
             // Beyond the end of the space there is nothing.
@@ -256,7 +270,18 @@ impl NotesOf {
         // A place that came in since has all there is, with what came into it before.
         let missing = out.happened.iter().map(|h| h.0).filter(|c| !world.here().is_all() && !world.here().has(c));
         out.lacks = missing.collect();
-        hash_noted(world, side, &mut out);
+        out.beside = beside(world, &out.changed);
+        if !out.everywhere.is_empty() {
+            // Of any other cell it says that nothing lies there or went on ([`Noted::everywhere`]). So one that this machine lacks, or has only a guess of, has to be named.
+            let mut named = out.went_on();
+            named.extend(world.open().cells.keys().chain(world.here().coming().iter()));
+            named.extend(&out.beside);
+            for s in &out.everywhere {
+                out.present.extend(named.iter().map(|c| (*c, *s)));
+            }
+        }
+        self.hangs(apart, &mut out);
+        hash_noted(world, side, &self.before, &mut out);
         Some(out)
     }
 
@@ -269,7 +294,8 @@ impl NotesOf {
             return;
         }
         let ran = out.present.iter().map(|(c, _)| *c).chain(out.groups.iter().flat_map(|(g, _)| g.iter().copied()));
-        let ran: BTreeSet<CellKey> = ran.collect();
+        let mut ran: BTreeSet<CellKey> = ran.collect();
+        ran.extend(held_in(world, &out.boxes));
         let places = world.places();
         let all = world.things_in(&ran.into_iter().map(|c| (c, false)).collect::<Vec<_>>());
         let mut hangs: BTreeSet<(CellKey, ObjectId)> = BTreeSet::new();
@@ -286,9 +312,41 @@ impl NotesOf {
     }
 }
 
+/// The cells of `boxes` in which something lies. It costs the cubes around them that hold anything.
+pub(super) fn held_in(world: &World, boxes: &Boxes) -> Vec<CellKey> {
+    if boxes.is_empty() { Vec::new() } else { world.cells_held(&|c| boxes.meets(c), &|c| boxes.holds(c)) }
+}
+
+/// [`Noted::beside`]: the cells in which something lies and out of which it may reach to one of `changed`, or touch what is there. It costs these and what lies there.
+fn beside(world: &World, changed: &[Change]) -> BTreeSet<CellKey> {
+    // Many of them are one thing's way, and near each other.
+    let near = |p: Pos| p.cell(FINEST).map(|c| c.c);
+    // What lies nowhere has the whole space for its way, and touches nothing.
+    let lies = |c: &&Change| c.lo.chunk_index() != [i64::MIN + 1; 3];
+    let mut all: Vec<&Change> = changed.iter().filter(lies).collect();
+    all.sort_by_key(|c| (near(c.lo), near(c.hi)));
+    all.dedup_by_key(|c| (near(c.lo), near(c.hi)));
+    let mut out = BTreeSet::new();
+    for c in all {
+        let reaches = |of: &CellKey| {
+            let Some((lo, edge)) = of.min_corner().zip(cell_size(of.level)) else { return true };
+            let (from, to) = ((c.lo - lo).0, (c.hi - lo).0);
+            let out = super::telling::STRIP + edge / 8.0;
+            (0..3).all(|a| to[a] >= -out && from[a] <= edge + out)
+        };
+        out.extend(world.cells_held(&reaches, &reaches));
+    }
+    out
+}
+
+/// Two changes that lie in the same cells of this level are looked at as one: they are a metre wide.
+const FINEST: i32 = -10;
+
 /// Fills in [`Noted::now`]: of each cell that the rest names, its hash with that of what happened in it. One that isn't here, or
-/// is partly a guess, is like nobody else's, but for one that was empty ([`is_empty`]).
-fn hash_noted(world: &World, side: &BTreeSet<MemberKey>, out: &mut Noted) {
+/// is partly a guess, is like nobody else's, but for one that was empty ([`is_empty`]). In [`Noted::boxes`] only those that aren't certainly empty are looked at and named.
+///
+/// `before`: what this machine put its world together with, which is in `out` already.
+fn hash_noted(world: &World, side: &BTreeSet<MemberKey>, before: &[Arc<Noted>], out: &mut Noted) {
     let mut happened: BTreeMap<CellKey, Vec<(Frame, Hash)>> = BTreeMap::new();
     for (c, f, what) in &out.happened {
         happened.entry(*c).or_default().push((*f, *what));
@@ -296,14 +354,28 @@ fn hash_noted(world: &World, side: &BTreeSet<MemberKey>, out: &mut Noted) {
     let present = out.present.iter().map(|(c, _)| *c);
     // Time ran, too, wherever a group reached that somebody was at.
     let groups = out.groups.iter().flat_map(|(cells, _)| cells.iter().copied());
-    let all: BTreeSet<CellKey> =
+    let mut all: BTreeSet<CellKey> =
         present.chain(groups).chain(happened.keys().copied()).chain(out.started.keys().copied()).collect();
+    let (boxes, here) = (std::mem::take(&mut out.boxes), world.here());
+    all.extend(held_in(world, &boxes));
+    let named = out.now.keys().chain(&out.unsaid).chain(world.open().cells.keys());
+    all.extend(named.filter(|c| boxes.holds(c)));
+    if !here.is_all() {
+        all.extend(boxes.cells().filter(|c| !here.has(c)));
+    }
     let (now, nothing) = (world.cells_now(), Noted::nothing());
     for c in all {
         let is = now.hash(&c);
         // Also what others told of comes in without anything happening here (@chunks-reviewer).
-        if !happened.contains_key(&c) && is_empty(&is, out.now.get(&c)) && now.is_empty(&c) {
-            out.now.insert(c, nothing);
+        let was = out.now.get(&c).copied().or_else(|| before.iter().find_map(|n| n.says(&c)));
+        out.unsaid.remove(&c);
+        if !happened.contains_key(&c) && is_empty(&is, was.as_ref()) && now.is_empty(&c) {
+            // In a box that goes without saying.
+            if boxes.holds(&c) {
+                out.now.remove(&c);
+            } else {
+                out.now.insert(c, nothing);
+            }
             continue;
         }
         let mut h = Hasher::new("pe-replica a cell and what happened in it");
@@ -318,6 +390,7 @@ fn hash_noted(world: &World, side: &BTreeSet<MemberKey>, out: &mut Noted) {
         of.iter().for_each(|(f, what)| _ = h.write(&f.0.to_le_bytes()).write(&what.0));
         out.now.insert(c, h.finish());
     }
+    out.boxes = boxes;
 }
 
 /// No game ever comes to this frame: at 60 a second it takes billions of years. Whoever stamps an action for a later one, up to the last there is, has a changed game. It never happens, and nothing may be counted on

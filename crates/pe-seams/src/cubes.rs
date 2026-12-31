@@ -14,6 +14,7 @@ use pe_core::commit::Hasher;
 use pe_core::coords::{CHUNK, CellKey, MAX_LEVEL, MIN_LEVEL, Pos, cell_size};
 
 use crate::ids::Hash;
+use crate::statement::Lack;
 
 /// The level of the one cube that holds all others. A cell can't lie on it: it's only where positive and negative cells
 /// of the largest level meet, which no cell contains together.
@@ -372,6 +373,28 @@ impl<C: Content> Cubes<C> {
         t.children.iter().for_each(|(_, c)| Cubes::each_in(Some(c), meets, holds, out));
     }
 
+    /// What lies in the tree but in none of the places `left`, in as few pieces as can be: a cube with all in it where nothing of it is among those, and else its own cell and what
+    /// lies in it by itself. Two trees that have the same outside of `left` give the same, whatever each has in there. It costs the places left out, not what there is.
+    pub fn outside_of(
+        tree: Option<&Arc<Cubes<C>>>,
+        left: &[Lack],
+        hash: &dyn Fn(&C) -> Hash,
+        out: &mut Vec<(CellKey, Hash)>,
+    ) {
+        let Some(t) = tree else { return };
+        if left.iter().any(|l| l.covers(&Lack { cell: t.cube, within: true })) {
+            return;
+        }
+        let lies_in = |l: &Lack| l.cell.level <= t.cube.level && above(&l.cell, t.cube.level) == t.cube;
+        if !left.iter().any(lies_in) {
+            out.push((t.cube, t.hash));
+            return;
+        }
+        let alone = Lack { cell: t.cube, within: false };
+        out.extend(t.cell.as_ref().filter(|_| !left.iter().any(|l| l.covers(&alone))).map(|c| (t.cube, hash(c))));
+        t.children.iter().for_each(|(_, c)| Cubes::outside_of(Some(c), left, hash, out));
+    }
+
     /// The first `most` cells that are `cube` or lie in it.
     pub fn cells_in(tree: Option<&Arc<Cubes<C>>>, cube: &CellKey, most: usize) -> Vec<CellKey> {
         let mut out = Vec::new();
@@ -488,6 +511,47 @@ mod tests {
             found += want.len();
         }
         assert!(found > cells.len(), "{found}: more than the cells themselves");
+    }
+
+    /// Two trees that differ only in the places left out say the same of the rest, and any other difference shows, wherever it is. Mostly it is said in a few pieces, not in a cell each. Red with
+    /// the hash of a cube named in which something is left out, and with a cell left out whose cube holds others.
+    #[test]
+    fn what_lies_outside_of_some_places_is_said_in_few_pieces() {
+        let mut next = numbers(0x1234_5678_9abc_def1);
+        let cells = close_cells(&mut next);
+        let whole: BTreeMap<CellKey, Hash> =
+            cells.iter().enumerate().map(|(n, c)| (*c, Hash::of("cubes.test", &[n as u8]))).collect();
+        let said = |of: &BTreeMap<CellKey, Hash>, left: &[Lack]| {
+            let mut out = Vec::new();
+            Cubes::outside_of(tree(of).as_ref(), left, &|h| *h, &mut out);
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(said(&whole, &[]).len(), 1);
+        for round in 0..100 {
+            let one = |n: i128| cells[(n % 200) as usize];
+            let mut left: Vec<Lack> = (0..1 + round % 4).map(|_| Lack { cell: one(next()), within: false }).collect();
+            if round % 3 == 0 {
+                let c = one(next());
+                left.push(Lack { cell: above(&c, (c.level + 2).min(MAX_LEVEL)), within: true });
+            }
+            let is_out = |c: &CellKey| left.iter().any(|l| l.covers(&Lack { cell: *c, within: false }));
+            let mut other = whole.clone();
+            for (c, h) in &whole {
+                match next() % 3 {
+                    0 if is_out(c) => _ = other.remove(c),
+                    1 if is_out(c) => _ = other.insert(*c, Hash::of("cubes.other", &h.0)),
+                    _ => {}
+                }
+            }
+            let is = said(&whole, &left);
+            assert_eq!(is, said(&other, &left), "round {round}");
+            assert!(is.is_sorted_by(|a, b| a.0 < b.0) && is.len() < 150, "round {round}: {}", is.len());
+            let outside: Vec<&CellKey> = cells.iter().filter(|c| !is_out(c)).collect();
+            let c = *outside[(next() as usize) % outside.len()];
+            other.insert(c, Hash::of("cubes.other", b"another"));
+            assert_ne!(is, said(&other, &left), "round {round}: {c:?}");
+        }
     }
 
     /// Cells set, changed and taken out over 400 rounds, a few at a time and now and then all: each tree, made from the one

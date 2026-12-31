@@ -270,6 +270,16 @@ impl PhysicsWorld {
         self.without_these(image, ids, true)
     }
 
+    /// Those of `ids` that move, and are just the same here and in `image`: where they are, how fast, and whether they sleep. What else they touch may differ. It costs `image`.
+    pub fn alike_in(&self, image: &GroupedImage, ids: &[ObjectId]) -> Result<Vec<ObjectId>, PhysicsError> {
+        let key = Keyframe::Grouped(image.clone());
+        let w = PhysicsWorld::from_keyframe_with(*self.config(), &key, &self.registry_snapshot())?;
+        let is = |w: &PhysicsWorld, x: ObjectId| Some((w.pose(x).ok()?, w.velocity(x).ok()?, w.is_awake(x).ok()?));
+        let moves = |x: ObjectId| !self.is_static(x) && !w.is_static(x);
+        let alike = |x: &ObjectId| moves(*x) && is(self, *x).is_some_and(|here| is(&w, *x) == Some(here));
+        Ok(ids.iter().copied().filter(alike).collect())
+    }
+
     fn without_these(
         &self,
         image: &GroupedImage,
@@ -353,18 +363,35 @@ impl PhysicsWorld {
             }
             let body = self.body_id(id).ok_or(PhysicsError::NotBound(id))?;
             body_set_awake(&mut self.world, body, true);
-            let mut s = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
-            while s != NULL_INDEX {
-                let shape = &self.world.shapes[s as usize];
-                let (key, next) = (shape.proxy_key, shape.next_shape_id);
-                if key != NULL_INDEX {
-                    self.world.broad_phase.mark_proxy_moved_serial(key);
-                }
-                s = next;
-            }
-            self.wrote(id);
+            self.mark_moved(id, body);
         }
         Ok(())
+    }
+
+    /// The same, but nobody is woken by it: they get the contacts that they would have, had they lain beside each other all along, and what sleeps goes on sleeping until something really touches it. If
+    /// both sleep, nothing looks at such a contact before one of them wakes, as in any world.
+    pub fn look_beside(&mut self, ids: impl IntoIterator<Item = ObjectId>) -> Result<(), PhysicsError> {
+        for id in ids {
+            if !self.is_static(id) {
+                let body = self.body_id(id).ok_or(PhysicsError::NotBound(id))?;
+                self.mark_moved(id, body);
+            }
+        }
+        Ok(())
+    }
+
+    /// The next step's pair update looks for what the shapes of `id` meet. That is part of its state until then, so the next kept one doesn't share what was there before.
+    fn mark_moved(&mut self, id: ObjectId, body: box3d_rust::id::BodyId) {
+        let mut s = self.world.bodies[(body.index1 - 1) as usize].head_shape_id;
+        while s != NULL_INDEX {
+            let shape = &self.world.shapes[s as usize];
+            let (key, next) = (shape.proxy_key, shape.next_shape_id);
+            if key != NULL_INDEX {
+                self.world.broad_phase.mark_proxy_moved_serial(key);
+            }
+            s = next;
+        }
+        self.wrote(id);
     }
 
     /// Takes `ids`, moving and static, out of the running world as if they had never been in it, with their lists of whom

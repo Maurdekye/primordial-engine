@@ -3275,7 +3275,7 @@ mod tests {
     #[test]
     fn a_range_is_set_where_there_was_none() {
         use pe_world::components::{Access, SimRange};
-        let ops = || json!([{"op": "add", "id": "/Shelf", "component": "SimRange", "fields": {"cells": 2}}]);
+        let ops = || json!([{"op": "add", "id": "/Shelf", "component": "SimRange", "fields": {"angle": 2}}]);
         let settings = |w: &mut World| w.set_access(id(40), Access::default()).unwrap();
         let (s, v) = world_with(settings);
         let f = refused_by(&s, &v, ops());
@@ -3284,10 +3284,7 @@ mod tests {
         let (s, v) = world_with(settings);
         let e = to_world(&resolved(&v, ops()), Actor::Person, &s, None).unwrap();
         let Op::SetRow { row, .. } = &e.tx.ops[0] else { panic!("{:?}", e.tx.ops[0]) };
-        assert_eq!(
-            (row.component, &row.bytes[..]),
-            (ids::SIM_RANGE, bytemuck::bytes_of(&SimRange { cells: 2, largest: 0 }))
-        );
+        assert_eq!((row.component, &row.bytes[..]), (ids::SIM_RANGE, bytemuck::bytes_of(&SimRange::of_angle(2))));
         // Where the domain has no settings there is nothing to set.
         let (s, v) = world_with(|_| {});
         assert!(refused_by(&s, &v, ops()).message.contains("no component"));

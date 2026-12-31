@@ -555,6 +555,8 @@ struct Tally {
     /// Of those, by something that was only passing through, and by a cell from the other side alone.
     through: u32,
     across: u32,
+    /// Empty cells that only a box names.
+    unnamed: usize,
     wrong: Vec<String>,
 }
 
@@ -584,6 +586,42 @@ fn all_in(s: &State) -> Vec<(u64, i64, Thing)> {
     s.things.iter().map(|(id, t)| (*id, cell_of(t.x), *t)).chain(waits).collect()
 }
 
+/// The same with where they were in boxes, and no empty cell in one of them named.
+fn in_boxes(n: &Noted) -> Noted {
+    let mut out = Noted { boxes: n.present.iter().copied().collect(), present: Vec::new(), ..n.clone() };
+    let nothing = Noted::nothing();
+    out.now.retain(|c, h| *h != nothing || !out.boxes.holds(c));
+    out
+}
+
+/// What comes of the notes of these two is the same with each cell named, and with where they were in boxes: also if one of them was everywhere up to some frame, or from one on, and had a range before or after. But
+/// for the empty cells that nobody names then. How many those are.
+fn the_same_in_boxes(seed: u64, noted: [&Noted; 2]) -> usize {
+    let mut r = Random::new(seed ^ 0xb0b0);
+    let mid = Frame(1 + r.below(END - 1));
+    // A side is everywhere for a part of the time, and what it was in besides counts for the rest.
+    let every = |n: &Noted, span: Span| {
+        let rest = Span::new(if span.from == mid { Frame(0) } else { mid }, (span.from == mid).then_some(mid));
+        let present = n.present.iter().filter_map(|(c, s)| Some((*c, s.within(&rest)?))).collect();
+        Noted { everywhere: vec![span], present, ..n.clone() }
+    };
+    let [a, b] = noted;
+    let first = every(a, Span::new(Frame(0), Some(mid)));
+    let then = every(b, Span::new(mid, None));
+    let mut unnamed = 0;
+    for (a, b) in [(a, b), (&first, b), (a, &then), (&first, &then)] {
+        let boxed = [in_boxes(a), in_boxes(b)];
+        let of = |a: &Noted, b: &Noted| -> BTreeMap<CellKey, Verdict> {
+            sort(Frame(0), STRIP, [a, b]).into_iter().filter(|(_, v)| *v != Verdict::Same).collect()
+        };
+        assert_eq!(of(&boxed[0], &boxed[1]), of(a, b), "seed {seed}, {mid:?}");
+        assert_eq!(of(&boxed[0], b), of(a, b), "seed {seed}, {mid:?}: only the one in boxes");
+        assert_eq!(of(a, &boxed[1]), of(a, b), "seed {seed}, {mid:?}: only the other one");
+        unnamed += boxed.iter().zip([a, b]).map(|(less, all)| all.now.len() - less.now.len()).sum::<usize>();
+    }
+    unnamed
+}
+
 /// One random world: what the sorting says of each cell against the machine that has everything. A cell may still come to
 /// something else because of one that is worked out again: whoever steps that one sees it.
 fn check(seed: u64, without: Option<Left>, tally: &mut Tally) {
@@ -611,6 +649,10 @@ fn check(seed: u64, without: Option<Left>, tally: &mut Tally) {
         _ => None,
     };
     let sorted = sort_without(rule, Frame(0), STRIP, [&runs[0].noted, &runs[1].noted]);
+    // Each fourth world: it is sorted twelve times for this.
+    if without.is_none() && seed.is_multiple_of(4) {
+        tally.unnamed += the_same_in_boxes(seed, [&runs[0].noted, &runs[1].noted]);
+    }
     let verdict = |c: i64| sorted.get(&cell(c)).copied();
     let last = END as usize;
     for c in 0..CELLS {
@@ -757,15 +799,15 @@ fn in_random_worlds_what_is_taken_over_is_right() {
     for seed in 1..=WORLDS {
         check(seed, None, &mut tally);
     }
-    let Tally { same, one, threw, again, needless, grown, through, across, wrong } = &tally;
+    let Tally { same, one, threw, again, needless, grown, through, across, unnamed, wrong } = &tally;
     println!(
         "{same} the same, {one} from one side, {again} again, {needless} of those needlessly, {threw} where time stood on both \
-         sides; {grown} came along, {through} by what only passed through and {across} from the other side alone; {} worlds wrong",
+         sides; {grown} came along, {through} by what only passed through and {across} from the other side alone; {unnamed} empty          cells only in boxes; {} worlds wrong",
         wrong.len()
     );
     wrong.iter().filter_map(|w| w.lines().next()).for_each(|w| println!("{w}"));
     assert!(wrong.is_empty(), "{} of {WORLDS} worlds, the first: {}", wrong.len(), wrong[0]);
-    assert!(*same > 1_000 && *one > 1_000 && *threw > 20 && *again > 1_000);
+    assert!(*same > 1_000 && *one > 1_000 && *threw > 20 && *again > 1_000 && *unnamed > 1_000);
 }
 
 /// Each rule left out: some cell is then taken over wrongly, or started again too late.

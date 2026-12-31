@@ -95,7 +95,7 @@ fn stand(site: u128) -> Centres {
     Centres::of(pos(middle(site), 1.0, 16.0), ORDINARY - 5).expect("a place")
 }
 
-fn zone(site: u128, cells: u8) -> Zone {
+fn zone(site: u128, cells: u32) -> Zone {
     Zone { centres: stand(site), cells }
 }
 
@@ -340,7 +340,7 @@ impl Two {
 
     fn of(keys: TestKeys, w: World, kept: KeptPolicy) -> Two {
         let mut two = Two::everywhere(keys, w, kept);
-        let stands = Input::Present { centres: stand(SITES - 1), jumps: false };
+        let stands = Input::Present { centres: stand(SITES - 1), jumps: false, angle: None };
         let e = two.b[GIVER].next(Class::Input, Frame(2), Bytes::from(stands.encode()));
         two.add(e);
         two
@@ -363,7 +363,7 @@ impl Two {
 
     /// The walker signs to be at a site.
     fn goes(&mut self, f: u64, site: u128) {
-        let present = Input::Present { centres: stand(site), jumps: true };
+        let present = Input::Present { centres: stand(site), jumps: true, angle: None };
         let e = self.b[WALKER].next(Class::Input, Frame(f), Bytes::from(present.encode()));
         self.add(e);
     }
@@ -1333,7 +1333,7 @@ fn a_place_isnt_given_while_something_that_went_from_it_is_looked_for() {
         };
         two.walker.walks().take_answer(&a).expect("it goes in");
         // As long as the giver is there it is only a copy. They go, and their word from after that is in.
-        let goes = Input::Present { centres: stand(site / 2), jumps: true };
+        let goes = Input::Present { centres: stand(site / 2), jumps: true, angle: None };
         let e = two.b[GIVER].next(Class::Input, Frame(245), Bytes::from(goes.encode()));
         two.add(e);
         (241..=280).for_each(|f| two.to(f));
@@ -1446,7 +1446,7 @@ fn an_answer_may_name_the_place_that_a_sun_lies_in() {
     let (sun, newcomer) = (oid(5_010), 3);
     let mut b = [0, 1, 2].map(|m| EntryBuilder::new(&keys, m));
     let stands = [(0, 1), (1, 4), (2, 7)].map(|(p, site): (usize, u128)| {
-        let here = Input::Present { centres: stand(site), jumps: false };
+        let here = Input::Present { centres: stand(site), jumps: false, angle: None };
         b[p].next(Class::Input, Frame(2), Bytes::from(here.encode()))
     });
     let shines = |p: usize, intensity: f32| {
@@ -1731,7 +1731,7 @@ fn a_world_that_lost_something_can_count_as_it_is() {
     let keys = TestKeys::new(5, 2);
     let mut b = EntryBuilder::new(&keys, WALKER);
     let mut m = Machine::built(genesis(&keys), keys.key(WALKER), KeptPolicy::at(pe_seams::SimRate::DEFAULT), false);
-    let present = Input::Present { centres: stand(1), jumps: true };
+    let present = Input::Present { centres: stand(1), jumps: true, angle: None };
     m.source.add(b.next(Class::Input, Frame(2), Bytes::from(present.encode())));
     (1..=100).for_each(|f| m.to(f));
     let stated = |m: &Machine| m.r.parts_held().last().map_or(0, |(f, _)| f.0);
@@ -2022,7 +2022,7 @@ fn somebody_starts_with_what_every_part_has() {
     two.goes(30, 6);
     (1..=60).for_each(|f| two.to(f));
     // The other one comes to the next tower.
-    let stands = Input::Present { centres: stand(7), jumps: true };
+    let stands = Input::Present { centres: stand(7), jumps: true, angle: None };
     let e = two.b[GIVER].next(Class::Input, Frame(61), Bytes::from(stands.encode()));
     two.add(e);
     let e = push(&mut two.b[WALKER], 61, brick(6, HIGH - 1), [40.0, 0.0, 0.0]);
@@ -2160,7 +2160,7 @@ fn somebody_starts_with_the_whole_domain() {
     // The walker leaves for site 6 (a jump sooner than a second after the first one wouldn't count), and all they did before is in.
     two.goes(90, 6);
     (1..=120).for_each(|f| two.to(f));
-    let stands = Input::Present { centres: stand(6), jumps: true };
+    let stands = Input::Present { centres: stand(6), jumps: true, angle: None };
     let e = two.b[GIVER].next(Class::Input, Frame(121), Bytes::from(stands.encode()));
     two.add(e);
     (121..=142).for_each(|f| two.to(f));
@@ -2311,7 +2311,7 @@ fn somebody_starts_with_the_whole_domain() {
 
     // (@engine-architect) By now its author has gone far, and only then another of the old ones comes. The place it is about goes by where they were back then. Red with where they are now: then it stays
     // as it was, without what was done there, and nobody knows.
-    let goes = Input::Present { centres: stand(1), jumps: true };
+    let goes = Input::Present { centres: stand(1), jumps: true, angle: None };
     new.source.add(two.b[GIVER].next(Class::Input, Frame(401), Bytes::from(goes.encode())));
     (401..=420).for_each(|f| new.to(f));
     let was = old(&new);
@@ -2693,7 +2693,7 @@ fn what_was_built_far_away_comes_along_and_can_go() {
         two.walker.r.keep_stated_from(Some(Frame(LAST)));
         (1..=30).for_each(|f| two.to(f));
         two.walker.walks().become_part();
-        let flies = Input::Present { centres: there(0).centres, jumps: true };
+        let flies = Input::Present { centres: there(0).centres, jumps: true, angle: None };
         let e = two.b[WALKER].next(Class::Input, Frame(70), Bytes::from(flies.encode()));
         two.add(e);
         let row = |component, bytes: &[u8]| Row { component, instance: 0, bytes: bytes.to_vec() };
@@ -2834,7 +2834,7 @@ fn whoever_comes_back_looks_at_the_others_world_beside_their_own() {
     for f in 1..=300 {
         // They go there first, which the others don't hear of either: time stands still where nobody is.
         if f == APART - 20 {
-            let there = Input::Present { centres: stand(3), jumps: true };
+            let there = Input::Present { centres: stand(3), jumps: true, angle: None };
             let e = two.b[WALKER].next(Class::Input, Frame(f), Bytes::from(there.encode()));
             two.walker.source.add(e);
         }

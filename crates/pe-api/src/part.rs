@@ -117,7 +117,7 @@ impl Part {
     }
 
     /// The cell nearest to the player among those in range of a box of `size` cells from `lowest` on, and at least how far it is.
-    pub fn nearest(&self, lowest: CellKey, size: [u8; 3]) -> Option<(CellKey, f64)> {
+    pub fn nearest(&self, lowest: CellKey, size: [u32; 3]) -> Option<(CellKey, f64)> {
         let range = self.range.as_ref()?;
         if range.is_everywhere() {
             return Some((lowest, 0.0));

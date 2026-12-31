@@ -183,7 +183,7 @@ impl Game {
     fn stands(&mut self, f: u64, x: f64) -> SignedEntry {
         let centres = Centres::of(pos(x, 1.0), ORDINARY).expect("a place");
         // They come without one, since the next would be too soon after it.
-        self.signed(f, Input::Present { centres, jumps: f > 2 })
+        self.signed(f, Input::Present { centres, jumps: f > 2, angle: None })
     }
 
     fn know(&mut self, e: SignedEntry) {

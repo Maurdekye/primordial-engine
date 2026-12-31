@@ -95,7 +95,65 @@ enum Rule {
 /// **A place in which one side only acted from afar,** with nobody of either near it, is worked out on both ([`only_marks`]), though only one of them has anything noted there. Such an action is refused, as whoever does
 /// it is too far away, but it leaves its mark on the thing it named (`pe_world::happened`). By the log nobody ever was at that place, so nobody is asked for it: the other side kept its own without the mark, and the two never fitted
 /// again (797).
+///
+/// **Whoever was everywhere names only the cells in which something went on for them** ([`Noted::everywhere`]). They were in all others too, and what the other side did there counts for them as
+/// anywhere else: so those are filled in first ([`filled_in`]). The same of somebody with a range, and of the empty places in it ([`Noted::boxes`]). Of a place that is empty for whoever was there and that nobody names
+/// nothing comes out: it is the same on both.
 pub fn sort(apart: Frame, strip: f64, noted: [&Noted; 2]) -> BTreeMap<CellKey, Verdict> {
+    if noted.iter().any(|n| !n.everywhere.is_empty() || !n.boxes.is_empty() || !n.passed.is_empty()) {
+        let [a, b] = filled_in(noted);
+        return sort_filled(apart, strip, [&a, &b]);
+    }
+    sort_filled(apart, strip, noted)
+}
+
+/// What the two noted, with all in one list that `sort` goes by: [`Noted::present`] and [`Noted::now`] of each cell that one of them names. When they were there and what they have there is asked of each side's
+/// boxes, and of when it was everywhere.
+///
+/// **Somebody everywhere was in all of them, but counts only where something went on** for either, or beside which one of them changed something. All others are as they were, on both. So a cell in which only the
+/// other one was, and nothing went on for it, isn't one of its either: else each that isn't empty near somebody with a range would be fetched.
+///
+/// The same of somebody without notes, for the places that they were in ([`Noted::passed`]).
+///
+/// It costs what they name, for each of the boxes near it.
+fn filled_in(noted: [&Noted; 2]) -> [Noted; 2] {
+    let mut named: BTreeSet<CellKey> = BTreeSet::new();
+    for n in noted {
+        named.extend(n.went_on());
+        named.extend(&n.beside);
+    }
+    let mut all = named.clone();
+    for n in noted {
+        all.extend(n.now.keys().chain(&n.unsaid));
+        all.extend(n.present.iter().map(|(c, _)| *c));
+    }
+    let every = noted.map(|n| {
+        let mut spans = Vec::new();
+        n.everywhere.iter().for_each(|s| _ = add(&mut spans, *s));
+        spans
+    });
+    [0, 1].map(|x| {
+        let mut n = noted[x].clone();
+        let there_too = |c: &CellKey, s: &Span| {
+            let mut other = every[1 - x].clone();
+            noted[1 - x].passed.times(c).for_each(|t| _ = add(&mut other, t));
+            first_alone(&[*s], &other).is_none()
+        };
+        n.present.retain(|(c, s)| named.contains(c) || !there_too(c, s));
+        for c in &all {
+            n.present.extend(n.boxes.times(c).filter(|s| named.contains(c) || !there_too(c, s)).map(|s| (*c, s)));
+            if let Some(says) = noted[x].says(c) {
+                n.now.insert(*c, says);
+            }
+        }
+        n.present.extend(named.iter().flat_map(|c| n.passed.times(c).map(move |s| (*c, s))));
+        (n.boxes, n.passed) = Default::default();
+        n.present.extend(every[x].iter().flat_map(|s| named.iter().map(|c| (*c, *s))));
+        n
+    })
+}
+
+fn sort_filled(apart: Frame, strip: f64, noted: [&Noted; 2]) -> BTreeMap<CellKey, Verdict> {
     if noted.iter().all(|n| n.lacks.is_empty()) {
         return sort_without(None, apart, strip, noted);
     }

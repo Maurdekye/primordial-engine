@@ -5,8 +5,10 @@
 //! voice, which goes past the simulation, and what a join sends before the simulation has started. Messages are counted
 //! at their own length, once, however often pe-net sends them; [`LinkStats::line_in`] and `line_out` say what the line
 //! carried in all.
+//!
+//! It is also where a machine falls silent on purpose ([`Counted::falls_silent`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use pe_seams::world_api::{KindBytes, MemberTraffic, WayTraffic};
@@ -62,6 +64,8 @@ impl Way {
 pub struct Counted {
     inner: crate::through::Through,
     by: BTreeMap<PeerId, [Way; 2]>,
+    /// [`Self::falls_silent`]: to everybody, or to these.
+    silent: (bool, BTreeSet<PeerId>),
 }
 
 const OUT: usize = 0;
@@ -69,7 +73,7 @@ const IN: usize = 1;
 
 impl Counted {
     pub fn new(inner: Box<dyn Transport + Send>) -> Counted {
-        Counted { inner: crate::through::Through::new(inner), by: BTreeMap::new() }
+        Counted { inner: crate::through::Through::new(inner), by: BTreeMap::new(), silent: Default::default() }
     }
 
     /// The layer below that finds a way to whoever has no link to this member. It isn't counted by itself: each message is, as one to or from whom it is for.
@@ -79,6 +83,20 @@ impl Counted {
 
     fn count(&mut self, peer: PeerId, way: usize, lane: Lane, bytes: &[u8]) {
         self.by.entry(peer).or_default()[way].messages += weigh(lane, bytes);
+    }
+
+    /// (Regions) From now on this machine says nothing of the game to anybody (`all`), or to these, and hears nothing of it from them, as if its line were cut, though the connections stay: it can't build a script that
+    /// the others run, so their worlds are no longer one. Only its word about that still goes through ([`crate::own_version`]). Or no longer so.
+    pub fn falls_silent(&mut self, all: bool, to: &BTreeSet<PeerId>) {
+        self.silent.0 = all;
+        if self.silent.1 != *to {
+            self.silent.1.clone_from(to);
+        }
+    }
+
+    fn is_kept_back(&self, peer: &PeerId, lane: Lane, bytes: &[u8]) -> bool {
+        let is_silent = self.silent.0 || self.silent.1.contains(peer);
+        is_silent && !(lane == Lane::Repair && pe_diverge::msg::is_cant_build(bytes))
     }
 
     /// Everything so far, by member.
@@ -94,14 +112,21 @@ impl Counted {
 
 impl Transport for Counted {
     fn send(&mut self, to: PeerId, lane: Lane, bytes: Bytes) {
+        if self.is_kept_back(&to, lane, &bytes) {
+            return;
+        }
         self.count(to, OUT, lane, &bytes);
         self.inner.send(to, lane, bytes);
     }
 
     fn poll(&mut self) -> Option<Received> {
-        let r = self.inner.poll()?;
-        self.count(r.from, IN, r.lane, &r.bytes);
-        Some(r)
+        loop {
+            let r = self.inner.poll()?;
+            if !self.is_kept_back(&r.from, r.lane, &r.bytes) {
+                self.count(r.from, IN, r.lane, &r.bytes);
+                return Some(r);
+            }
+        }
     }
 
     fn link(&self, peer: PeerId) -> LinkStats {
@@ -147,6 +172,32 @@ mod tests {
         fn events(&mut self) -> Vec<NetEvent> {
             self.line = (0, 0);
             Vec::new()
+        }
+    }
+
+    /// Whoever falls silent sends and hears nothing of the game, on no lane, but for its word about the script; and all of it again after that. Red with only one of the two ways, and with that word kept back too.
+    #[test]
+    fn whoever_falls_silent_still_says_why() {
+        let a = MemberKey([1; 32]);
+        let scripts = [([7; 32], "Door".into())].into();
+        let at = pe_diverge::msg::Key::new(pe_seams::LineId(pe_seams::Hash([1; 32])), pe_seams::Frame(0));
+        let word = pe_diverge::msg::Msg::CantBuild { at, root: pe_seams::Hash::ZERO, scripts }.encode().expect("small");
+        let (nobody, them) = (BTreeSet::new(), BTreeSet::from([a]));
+        for (silent, all_of, to) in
+            [(false, false, &nobody), (true, true, &nobody), (false, false, &nobody), (true, false, &them)]
+        {
+            let all = || Lane::ALL.map(|lane| (lane, Bytes::from_static(b"x"))).into_iter();
+            let all = || all().chain([(Lane::Repair, word.clone())]);
+            let arrives = all().map(|(lane, bytes)| Received { from: a, lane, bytes, at: pe_seams::HostTime(0) });
+            let mut t = Counted::new(Box::new(Wire { arrives: arrives.collect(), line: (0, 0) }));
+            t.falls_silent(all_of, to);
+            all().for_each(|(lane, bytes)| t.send(a, lane, bytes));
+            let sent = t.inner.link(a).line_out;
+            let came: Vec<Bytes> = std::iter::from_fn(|| t.poll()).map(|r| r.bytes).collect();
+            let right = if silent { 1 } else { Lane::ALL.len() + 1 };
+            assert_eq!(came.len(), right, "silent: {silent}");
+            assert_eq!(sent, ((right - 1) + word.len() + 40 * right) as u64, "silent: {silent}");
+            assert_eq!(came.last(), Some(&word));
         }
     }
 

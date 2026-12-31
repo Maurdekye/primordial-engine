@@ -863,6 +863,10 @@ impl pe_world::stage_part::Others for AsItWas {
         !self.silent.is_nobody() && unheard() && near() && self.thing(id)
     }
 
+    fn is_silent(&self, who: &MemberKey) -> bool {
+        self.silent.is(who)
+    }
+
     fn unheard(&self, cell: &CellKey) -> Vec<MemberKey> {
         self.unheard_of(cell).unwrap_or_default()
     }

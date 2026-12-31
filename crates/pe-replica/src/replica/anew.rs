@@ -429,7 +429,7 @@ mod tests {
             for i in [first, 1 - first] {
                 let spot = Pos::ORIGIN.checked_add(Offset([16.0, 1.0, 16.0])).expect("in range");
                 let centres = Centres::of(spot, ORDINARY).expect("a place");
-                let input = pe_world::Input::Present { centres, jumps: false };
+                let input = pe_world::Input::Present { centres, jumps: false, angle: None };
                 let e = EntryBuilder::new(&keys, i).next(Class::Input, r.frame, input.encode().into());
                 r.step(&[&e], true);
                 r.step(&[], true);
@@ -474,7 +474,7 @@ mod tests {
         for i in [1, 0] {
             let spot = Pos::ORIGIN.checked_add(Offset([16.0, 1.0, 16.0])).expect("in range");
             let centres = Centres::of(spot, ORDINARY).expect("a place");
-            let input = pe_world::Input::Present { centres, jumps: false };
+            let input = pe_world::Input::Present { centres, jumps: false, angle: None };
             let e = EntryBuilder::new(&keys, i).next(Class::Input, r.frame, input.encode().into());
             r.step(&[&e], true);
             r.step(&[], true);
@@ -522,7 +522,7 @@ mod tests {
             for i in [first, 1 - first] {
                 let spot = Pos::ORIGIN.checked_add(Offset([16.0, 1.0, 16.0])).expect("in range");
                 let centres = Centres::of(spot, ORDINARY).expect("a place");
-                let input = pe_world::Input::Present { centres, jumps: false };
+                let input = pe_world::Input::Present { centres, jumps: false, angle: None };
                 let e = EntryBuilder::new(&keys, i).next(Class::Input, r.frame, input.encode().into());
                 r.step(&[&e], true);
                 r.step(&[], true);

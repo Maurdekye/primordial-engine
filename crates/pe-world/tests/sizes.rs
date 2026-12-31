@@ -7,7 +7,7 @@ use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{Class, Outcome, Reason};
 use pe_sim::{Component, Transform};
 use pe_world::components::{
-    BuiltinMesh, Collider, Light, OneThing, Renderer, RigidBody, SimSize, body_kind, light_kind, shape_kind,
+    BuiltinMesh, Collider, Light, OneThing, Renderer, RigidBody, SimRange, SimSize, body_kind, light_kind, shape_kind,
 };
 use pe_world::content::Content;
 use pe_world::edit::{Actor, Op, Row, Target, Transaction};
@@ -72,7 +72,7 @@ impl Game {
 
     fn with_largest(largest: u32) -> Game {
         let mut g = Game::new();
-        g.w.set_sim_range_and_largest(2, largest).expect("a range");
+        g.w.set_angle(SimRange { largest, ..SimRange::of_cells(2) }).expect("a range");
         give_range(&mut g.w);
         g
     }
@@ -333,7 +333,7 @@ fn a_home_opens_with_what_is_too_large() {
     g.w.insert(ground, SimSize { metres: 1.0e300 }).expect("a number");
     let home = Content::from_world(&g.w, &[ground], Pos::ORIGIN, None).expect("content");
     let s = home_session();
-    let access = HomeAccess { range: 2, largest: 256, ..HomeAccess::default() };
+    let access = HomeAccess { angle: Some(2_000), largest: 256, ..HomeAccess::default() };
     let (w, left) = m1_session_home(&s, BlobStore::default(), Some(&home), Some(&access)).expect("it opens");
     assert_eq!((w.largest_reach(), left.left.len()), (Some(256), 0));
     let wide = |r: &Collider| r.size == [1_000.0; 3];

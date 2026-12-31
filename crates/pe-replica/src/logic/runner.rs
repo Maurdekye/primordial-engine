@@ -95,6 +95,8 @@ fn refused(message: String) -> LoadError {
 struct Shelf {
     modules: Vec<(Hash, Held)>,
     failed: BTreeMap<Hash, String>,
+    /// This machine builds nothing any more ([`ModuleInbox::builds_nothing`]), and why.
+    no_builds: Option<String>,
     /// The builds the build service has under way ([`ModuleInbox::build_started`]), until each loads or fails.
     building: BTreeSet<Hash>,
     /// What copies wait for ([`ModuleInbox::asked`]), by module, until each loads or fails.
@@ -114,6 +116,13 @@ pub struct Asked {
 struct Library {
     shelf: Mutex<Shelf>,
     arrived: Condvar,
+}
+
+impl Shelf {
+    /// Why `module` won't come: its build failed, or nothing is built here.
+    fn wont_come(&self, module: &Hash) -> Option<&String> {
+        self.failed.get(module).or(self.no_builds.as_ref())
+    }
 }
 
 type Arrived = Arc<Library>;
@@ -166,6 +175,16 @@ impl ModuleInbox {
         shelf.building.remove(&module);
         shelf.asked.remove(&module);
         shelf.failed.insert(module, why);
+        drop(shelf);
+        self.arrived.arrived.notify_all();
+    }
+
+    /// This machine builds nothing: its build service didn't start, or it ended by itself. So every module that isn't here counts as failed, and nobody waits for one.
+    pub fn builds_nothing(&self, why: String) {
+        let mut shelf = lock(&self.arrived);
+        shelf.building.clear();
+        shelf.asked.clear();
+        shelf.no_builds = Some(why);
         drop(shelf);
         self.arrived.arrived.notify_all();
     }
@@ -936,7 +955,7 @@ impl ScriptRunner for LogicRunner {
                 break Err(Waited::Cancelled);
             }
             let shelf = lock(&self.arrived);
-            if let Some(why) = shelf.failed.get(module) {
+            if let Some(why) = shelf.wont_come(module) {
                 break Err(Waited::Failed(why.clone()));
             }
             if shelf.modules.len() == self.taken {
@@ -950,7 +969,7 @@ impl ScriptRunner for LogicRunner {
     fn ask_for(&self, asset: AssetId, row: &ModuleRow, blobs: &BlobStore) {
         let module = row.author_module;
         let mut shelf = lock(&self.arrived);
-        if !shelf.failed.contains_key(&module) && !shelf.modules.iter().any(|(m, _)| *m == module) {
+        if shelf.wont_come(&module).is_none() && !shelf.modules.iter().any(|(m, _)| *m == module) {
             shelf.asked.entry(module).or_insert_with(|| Asked { asset, row: row.clone(), blobs: blobs.clone() });
         }
     }
@@ -960,7 +979,7 @@ impl ScriptRunner for LogicRunner {
     }
 
     fn build_failed(&self, module: &Hash) -> bool {
-        lock(&self.arrived).failed.contains_key(module)
+        lock(&self.arrived).wont_come(module).is_some()
     }
 
     fn building(&self, module: &Hash) -> bool {

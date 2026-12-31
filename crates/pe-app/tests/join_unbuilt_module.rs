@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 const RECORDED: &str = include_str!("../../pe-logic/tests/scripts/lamp-m1/src/lib.rs");
 /// Final frames each agent reads before it reports.
 const SAMPLES: usize = 40;
+/// What B reads if it was in when its build failed.
+const OWN_VERSION: &str = "in your own version";
 
 fn fixed() -> String {
     assert!(RECORDED.contains("components: [Blink]"), "the recorded lamp moved");
@@ -54,6 +56,7 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
     let (mut b, _b_in, b_out) = start(&dir, "b", "unbuilt_agent", "observer", &["--join", &at]);
     let admitted = line_containing(&b_out, ": admitted at frame ", until, &dir);
     publish(&dir, "admitted", &admitted);
+    publish(&dir, "b-told", "it builds");
     line_with(&a_out, " joined the session.", until, &dir);
 
     let author = result(&dir, "author", &mut [&mut a, &mut b, &mut c], until);
@@ -124,14 +127,29 @@ fn a_module_committed_below_the_joiner_s_image_runs_on_the_joiner_too() {
     }
 }
 
-/// (@engine-architect's condition on the activations' forward) The same commit, but B can't build: its build service's
-/// folder can't be made, so its builds fail and the lamp's module never comes. B's world differs from the others' from then on,
-/// and going over to theirs brings no module. So its player is told which script it is and what comes of it, and the
-/// session that agents read names it too.
+/// (`docs/spec/world-model.md` 3.5f) The same commit, but B can't build: its build service's folder can't be made, so its builds fail and the lamp's module never comes. B would play on in a version of
+/// its own from the first moment, so whoever is still coming in doesn't get in, and reads which script it is. Their game ends in order, and the others go on without them: the lamp blinks and settles.
+/// If B was in just before its build failed, it plays on in its own version instead, and reads that: the others go on all the same.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release only: a debug pe-app can't keep M1's world in real time")]
 fn a_joiner_that_can_t_build_the_module_is_told_so() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("f5-nobuild-{}", std::process::id()));
+    whoever_can_t_build_it(false);
+}
+
+/// The same, but B is in as the script comes: then it plays on in its own version, from its first seconds there on. The others go on: they hear that the script is active for good, though nothing more
+/// comes from B. Red while only the final frame told them that: it stands still for as long as somebody is silent (round 178).
+///
+/// **Not right yet:** B stands beside the Lamp, and somebody silent holds up the places they may have changed (api.md 5.3.2b), also one who plays on in their own version and never comes back with anything. So C's
+/// change of the Lamp stays `accepted` until B leaves or joins again. The scene asks for a change far from B to settle instead, and for the Lamp to blink as of now.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release only: a debug pe-app can't keep M1's world in real time")]
+fn whoever_can_t_build_the_module_just_after_coming_in_holds_up_nobody() {
+    whoever_can_t_build_it(true);
+}
+
+/// `is_in`: B is there before C puts the script in.
+fn whoever_can_t_build_it(is_in: bool) {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("f5-nobuild-{is_in}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("the test's folder");
     let until = Instant::now() + LIMIT;
@@ -149,17 +167,33 @@ fn a_joiner_that_can_t_build_the_module_is_told_so() {
     // B's build service can't make its folder (a file stands where it goes, beside B's identity), so B's builds fail
     // here while its build identity stays the session's: a toolchain missing would refuse B's join as another build.
     std::fs::write(dir.join("b.seed.b"), b"not a folder").expect("the blocking file");
-    let (mut b, _b_in, b_out) = start(&dir, "b", "unbuilt_agent", "parted", &["--join", &at]);
+    let (mut b, _b_in, b_out) = start(&dir, "b", "unbuilt_agent", "idle", &["--join", &at]);
     let admitted = line_containing(&b_out, ": admitted at frame ", until, &dir);
+    if is_in {
+        line_with(&b_out, "join: in ", until, &dir);
+    }
     publish(&dir, "admitted", &admitted);
-    line_with(&a_out, " joined the session.", until, &dir);
 
-    let parted = result(&dir, "parted", &mut [&mut a, &mut b, &mut c], until);
-    println!("B: {admitted}\nB's session at the end: {}", parted["session"]);
-    // With no build service there is no failed build either, only a script that never comes.
-    let told = line_containing(&b_out, "your world differs from the others'", until, &dir);
-    println!("B said: {told}");
-    assert!(told.contains("Blink"), "it names the script: {told}");
+    let told = line_containing(&b_out, "PC couldn't build the script \"Blink\"", until, &dir);
+    println!("B: {admitted}\nB said: {told}");
+    assert!(!is_in || told.contains(OWN_VERSION), "B was in: {told}");
+    // Whether B still got in before its build failed is up to chance, unless it was in before.
+    publish(&dir, "b-told", &told);
+    if told.contains("Couldn't join the session: ") {
+        let status = loop {
+            if let Some(status) = b.0.try_wait().expect("B's process") {
+                break status;
+            }
+            assert!(Instant::now() < until, "B never ended\n{}", logs(&dir));
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(status.success(), "B ended in order: {status}\n{}", logs(&dir));
+    } else {
+        assert!(told.contains(OWN_VERSION), "it says what comes of it: {told}");
+    }
+    // The others go on: what C attached settled, and the lamp blinks at frames that are final. With B beside it, see above.
+    let author = result(&dir, "author", &mut [&mut a, &mut c], until);
+    assert!(author["samples"].as_array().is_some_and(|all| all.len() >= SAMPLES), "the lamp blinks for C: {author}");
 }
 
 /// The agents (module docs). Run on its own, without `PE_DEMO_ROLE`, it does nothing.
@@ -175,7 +209,6 @@ fn unbuilt_agent() {
                 "idle" => json!({}),
                 "author" => author(&dir).await,
                 "observer" => observer().await,
-                "parted" => parted().await,
                 r => panic!("no role {r}"),
             }
         })
@@ -208,10 +241,14 @@ async fn author(dir: &Path) -> Value {
     let script =
         commit["scripts"]["$lamp"]["id"].as_str().unwrap_or_else(|| panic!("no script id: {commit}")).to_string();
     let activated_at = activated(&c, cursor, &change(&commit)).await;
+    // Whoever plays on in their own version stands beside the Lamp and is silent.
+    wait_file_async(dir, "b-told").await;
+    let beside_silent = std::fs::read_to_string(dir.join("b-told")).expect("what B was told").contains(OWN_VERSION);
+    let (wait, at) = if beside_silent { ("local", "latest") } else { ("settled", "settled") };
     let cursor = now(&c).await;
     let bind = apply(
         &c,
-        json!({"label": "f5: the lamp blinks", "wait": "settled", "ops": [
+        json!({"label": "f5: the lamp blinks", "wait": wait, "ops": [
             {"op": "attach", "script": script, "to": [lamp], "mode": "linked"},
             {"op": "add", "id": lamp, "component": "Light", "replace": true,
              "fields": {"kind": 0, "intensity": 1, "range": 3, "color": {"linear": [1, 0.8, 0.6]},
@@ -220,11 +257,37 @@ async fn author(dir: &Path) -> Value {
         ]}),
     )
     .await;
-    if bind["status"] != "settled" && !settled(&c, cursor, &change(&bind)).await {
+    if !beside_silent && bind["status"] != "settled" && !settled(&c, cursor, &change(&bind)).await {
         let session = call(&c, "session_info", json!({})).await;
         panic!("the attach never became final: {bind}\nsession: {session:?}");
     }
-    let samples = read_light(&c, &lamp).await;
+    let samples = read_light(&c, &lamp, at).await;
+    if beside_silent {
+        // Made after all of that, so B has long been silent. It is made under the pit, beside B, so what has to settle is the change after that, of nothing but the cube.
+        let pit = call(&c, "world_query", json!({"where": {"name": "Ball pit"}})).await.expect("the pit");
+        let made = apply(
+            &c,
+            json!({"label": "f5: a cube far from B", "ops": [
+                {"op": "create", "as": "$cube", "parent": pit["objects"][0]["id"], "name": "Far from B", "components": {
+                    "Transform": {"position": {"relative_to": "world_origin", "offset": [3000, 1, 0]}},
+                    "Collider": {"kind": 1, "size": [0.1, 0.1, 0.1]},
+                    "Body": {"density": 500},
+                    "Renderer": {"mesh": "box", "size": [0.1, 0.1, 0.1]},
+                    "Standard": {"color": "#d22b2b"}}},
+            ]}),
+        )
+        .await;
+        let cursor = now(&c).await;
+        let far = apply(
+            &c,
+            json!({"label": "f5: far from B", "ops": [
+                {"op": "set", "id": made["created"]["$cube"]["id"], "field": "Standard.color", "value": "#2b5bd2"},
+            ]}),
+        )
+        .await;
+        assert!(settled(&c, cursor, &change(&far)).await, "nothing settles far from B either: {far}");
+        println!("far from B it settled: {far}");
+    }
     json!({"lamp": lamp, "commit": commit, "activated": activated_at, "bind": bind, "samples": samples})
 }
 
@@ -242,32 +305,16 @@ async fn observer() -> Value {
         assert!(Instant::now() < until, "all three here: {s}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let samples = read_light(&c, &lamp).await;
+    let samples = read_light(&c, &lamp, "settled").await;
     let session = call(&c, "session_info", json!({})).await.expect("session_info");
     assert!(session.get("scripts_not_running").is_none(), "B ends with a script not running: {session}");
     json!({"lamp": lamp, "samples": samples, "session": session})
 }
 
-/// B without a build service: once all three are here, until its session names a script that doesn't run on it. Its session
-/// then.
-async fn parted() -> Value {
-    let c = connect().await;
-    let until = Instant::now() + Duration::from_secs(120);
-    loop {
-        let s = call(&c, "session_info", json!({})).await.expect("session_info");
-        let here = s["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["here"] == true).count());
-        if here == 3 && s["scripts_not_running"].as_array().is_some_and(|all| !all.is_empty()) {
-            return json!({"session": s});
-        }
-        assert!(Instant::now() < until, "B's session never named the script that it lacks: {s}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-/// The Lamp's `Light.intensity` at distinct final frames from two frames after the first that shows its `Blink`, until
+/// The Lamp's `Light.intensity` at distinct frames, the final ones or the newest (`at`), from two frames after the first that shows its `Blink`, until
 /// [`SAMPLES`] are read with both values among them (tests/light_blink.rs). A script not running there is waited out
 /// here, not failed at once: on B it may not run until B's build service loads its module.
-async fn read_light(c: &Client, lamp: &str) -> Vec<(u64, f64)> {
+async fn read_light(c: &Client, lamp: &str, at: &str) -> Vec<(u64, f64)> {
     let until = Instant::now() + Duration::from_secs(240);
     let mut out: Vec<(u64, f64)> = Vec::new();
     let mut blink_from = None;
@@ -279,15 +326,14 @@ async fn read_light(c: &Client, lamp: &str) -> Vec<(u64, f64)> {
             progress(c, "light").await;
             said = Instant::now();
         }
-        let q =
-            match call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Light", "Blink"], "at": "settled"}))
-                .await
-            {
-                Ok(q) | Err(q) => q,
-            };
+        let q = match call(c, "world_query", json!({"where": {"id": lamp}, "fields": ["Light", "Blink"], "at": at}))
+            .await
+        {
+            Ok(q) | Err(q) => q,
+        };
         let o = &q["objects"][0];
         if let Some(f) = q["frame"].as_u64() {
-            assert!(f >= last_final, "a final read went back from frame {last_final} to {f}: {q}");
+            assert!(at != "settled" || f >= last_final, "a final read went back from frame {last_final} to {f}: {q}");
             last_final = f;
         }
         let running = o.get("scripts_not_running").is_none();

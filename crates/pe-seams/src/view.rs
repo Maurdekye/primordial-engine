@@ -1002,6 +1002,8 @@ pub struct ViewPlaces {
     /// The cell of the thing that each light and sound of the view is a part of: they go out towards the farthest cells that are
     /// here. Shared with the last view unless one of them changed. Empty where nothing is to be dimmed.
     pub cells: Arc<BTreeMap<ObjectId, CellKey>>,
+    /// How far from the player each of them is out, m: as far away as its thing gets too small to be drawn, or somewhat nearer. Shared like the cells.
+    pub ends: Arc<BTreeMap<ObjectId, f32>>,
     /// The objects that the views of the last moment put in or left out because their place came or went, and not because
     /// somebody made or removed them. One that `objects` has came, one that it lacks has left.
     pub with_place: Arc<BTreeSet<ObjectId>>,

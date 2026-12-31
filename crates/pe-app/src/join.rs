@@ -134,6 +134,9 @@ pub const USE_AGAIN: &str = "a player left just then: use the same invite again"
 /// it in.
 pub const LEAVING: &str = "the player you're joining through is leaving: join through another";
 
+/// Why a joiner is refused while the member it joins through plays on in a version of its own ([`Inviter::is_apart`]).
+pub const APART: &str = "the player you're joining through couldn't build a script there and plays on in their own version: join through another";
+
 /// How long a returning player's word that lets their new game back in counts ([`BackRequest::until`]), from when it is
 /// given: enough for the member that asked to write the `Return` with it, at its next frame as a rule. If it runs out, nobody
 /// asks again: the join ends at `T_join`, and the game dials anew.
@@ -753,6 +756,8 @@ pub struct Inviter {
     admit_out: Option<(MemberKey, Frame)>,
     /// This member asked to leave ([`Inviter::leaving`]): it takes no joiner and writes no `Admit` any more.
     leaving: bool,
+    /// Nor while it plays on in a version of its own ([`Inviter::is_apart`]).
+    apart: bool,
     /// Joiners admitted here that didn't finish: a removal of each is to be stamped (module doc), a kick
     /// ([`RemoveReason::Admin`]), or a departure ([`RemoveReason::Departed`]) for a joiner that cancelled.
     kicks: Vec<(MemberKey, RemoveReason)>,
@@ -814,6 +819,7 @@ impl Inviter {
             epoch: 0,
             admit_out: None,
             leaving: false,
+            apart: false,
             kicks: Vec::new(),
             kick_out: None,
             watched: BTreeMap::new(),
@@ -914,6 +920,18 @@ impl Inviter {
         if !std::mem::replace(&mut self.leaving, true) {
             self.fail_unadmitted(|_, _| Some(LEAVING), members);
         }
+    }
+
+    /// (Regions) Whether this member plays on in a version of its own, since it couldn't build a script that runs there ([`crate::own_version`]): the others hear nothing of whom it lets in.
+    pub fn is_apart(&mut self, apart: bool, members: &[MemberKey]) {
+        if !std::mem::replace(&mut self.apart, apart) && apart {
+            self.fail_unadmitted(|_, _| Some(APART), members);
+        }
+    }
+
+    /// Why this member takes no joiner now, whoever it is.
+    fn closed(&self) -> Option<&'static str> {
+        self.leaving.then_some(LEAVING).or(self.apart.then_some(APART))
     }
 
     /// Whether the session has no place left: the members and the joiners this member has admitted, each counted once
@@ -1189,7 +1207,7 @@ impl Inviter {
             self.kick_out = Some((key, reason));
             return Some(pe_seams::Remove { key, reason }.encode().to_vec());
         }
-        if self.leaving || self.admit_out.is_some() {
+        if self.closed().is_some() || self.admit_out.is_some() {
             return None;
         }
         let mut ready: Vec<(u64, MemberKey)> = (self.joins.values())
@@ -1484,8 +1502,8 @@ impl Inviter {
         } else if self.shut(key).is_some() {
             let why = if self.lets_in == Some(LetsIn::Friends) { FRIENDS_ALONE } else { ADMINS_LET_IN };
             Some(format!("That reply code can't be used: {why}."))
-        } else if self.leaving {
-            Some(format!("That reply code can't be used: {LEAVING}."))
+        } else if let Some(why) = self.closed() {
+            Some(format!("That reply code can't be used: {why}."))
         } else if let Some(k) = self.invite_bound.or_else(|| self.find(key).map(|j| j.key)) {
             Some(format!("{} is joining; paste the next reply code once that join ends.", capitalized(player(k))))
         } else {
@@ -1582,7 +1600,7 @@ impl Inviter {
         let admitted = self.joins.get(&peer).is_some_and(|j| j.step >= Step::Admitted);
         let known = peer == DEV_MEMBER || peer == self.me || members.contains(&peer) || admitted;
         let shut = if back.is_some() { None } else { self.shut(peer) };
-        let closed = shut.or(self.leaving.then_some(LEAVING));
+        let closed = shut.or(self.closed());
         if let Some(why) = closed.filter(|_| !known) {
             self.acts.push(Act::Refuse(peer, refusal(why)));
             self.notices.push(couldnt_join(peer, why));
@@ -2321,6 +2339,8 @@ pub enum OwnEnd {
     FarBehind { all_there: bool, saved: bool, to: MemberKey },
     /// They were still coming in, and never got to where the others are: all began anew meanwhile ([`crate::standstill`]), or each start turned out wrong ([`crate::leap::OVER`]). They come in once more, to the world of `to`.
     ComesInAnew { to: MemberKey },
+    /// They couldn't build a script that the others run, and chose to leave their own version and join again ([`crate::own_version`]). `saved`: their version is.
+    JoinsAgain { saved: bool, to: MemberKey },
 }
 
 /// The player's message when this machine's own membership ends ([`OwnEnd`]).
@@ -2336,6 +2356,7 @@ pub fn removed_here(why: OwnEnd) -> String {
         OwnEnd::Split => crate::split::SPLIT_OUT.into(),
         OwnEnd::Apart { saved, later, .. } => crate::way_out::line(saved, later),
         OwnEnd::FarBehind { all_there, saved, .. } => crate::way_out::behind_line(all_there, saved),
+        OwnEnd::JoinsAgain { saved, .. } => crate::way_out::chosen_line(saved),
         OwnEnd::ComesInAnew { .. } => "Joining took too long.".into(),
         end @ (OwnEnd::NoAdmin | OwnEnd::AdminLeft(_)) => {
             crate::last_admin::at_home(end, "This domain").unwrap_or_default()
@@ -3917,6 +3938,26 @@ mod tests {
         inv.on_message(b, AppMsg::JoinImported, &in_now.members, T0);
         inv.tick(&in_now, T0);
         assert!(!inv.holds_leave(), "B is in: this member may leave");
+    }
+
+    /// (Regions) Whoever plays on in a version of their own admits nobody, and says why; once they are alone they do again. Red with those it was letting in going on.
+    #[test]
+    fn a_member_in_a_version_of_its_own_admits_nobody() {
+        let (mut inv, ticket, me, [b, c, d]) = three_built();
+        inv.on_message(b, AppMsg::JoinReady, &[me], T0);
+        let _ = (inv.take_acts(), inv.take_notices());
+        inv.is_apart(true, &[me]);
+        let acts = inv.take_acts();
+        for k in [b, c, d] {
+            assert!(acts.contains(&Act::Refuse(k, refusal(APART))), "{k:?}: {acts:?}");
+        }
+        assert_eq!(admitted_at(&mut inv, 101, &[me]), None);
+        inv.is_apart(true, &[me]);
+        assert!(inv.on_join_request(c, &ticket, lan(50), &[me], T0));
+        assert_eq!(inv.take_acts(), vec![Act::Refuse(c, refusal(APART))], "nobody new");
+        inv.is_apart(false, &[me]);
+        assert!(inv.on_join_request(c, &ticket, lan(50), &[me], T0));
+        assert!(!inv.take_acts().contains(&Act::Refuse(c, refusal(APART))));
     }
 
     /// Ruling (U) (@coordinator-opus, 2026-11-29), under batch joins: a friend building by invite beside a joiner by

@@ -114,7 +114,7 @@ impl Loading<'_> {
 
     fn cells(&self) -> Option<i128> {
         match self.presences.reach() {
-            Reach::Everything => None,
+            Reach::Everything | Reach::All => None,
             Reach::Cells(n) => Some(n.into()),
         }
     }

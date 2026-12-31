@@ -2074,9 +2074,11 @@ mod tests {
             // Where the threads get no core for seconds, what is ready goes in every three.
             let last = went_in.last().expect("it ends").0;
             let at_most = 3 + last as usize / TOGETHER as usize;
+            // The player's own goes on from a frame of its own, and the others from one for each second that begins until the last is in: a slow machine takes several.
+            let seconds = 1 + last as usize / SHARED as usize;
             assert!(
-                frames.len() <= 3 && went_in.len() <= at_most,
-                "{} frames, in {} ticks",
+                frames.len() <= (1 + seconds).max(3) && went_in.len() <= at_most,
+                "{} frames, in {} ticks, in {last} frames of time",
                 frames.len(),
                 went_in.len()
             );

@@ -118,7 +118,7 @@ impl Game {
         r.tell_others(keys.key(0), EVERY);
         let mut g = Game { r, source: Source::default(), by: EntryBuilder::new(&keys, 0), f: 0 };
         let centres = Centres::of(pos(16.0, 1.0, 16.0), ORDINARY).expect("a place");
-        g.add(2, Input::Present { centres, jumps: false });
+        g.add(2, Input::Present { centres, jumps: false, angle: None });
         g
     }
 
@@ -197,8 +197,11 @@ fn frames_from_long_ago_can_still_be_stated_after_stepping_them_again() {
 fn what_is_done_where_a_round_begins_goes_to_nobody_far_away() {
     let mut g = Game::new(12);
     let keys = TestKeys::new(43, 2);
-    let far =
-        Input::Present { centres: Centres::of(pos(5_016.0, 1.0, 16.0), ORDINARY).expect("a place"), jumps: false };
+    let far = Input::Present {
+        centres: Centres::of(pos(5_016.0, 1.0, 16.0), ORDINARY).expect("a place"),
+        jumps: false,
+        angle: None,
+    };
     let far = EntryBuilder::new(&keys, 1).next(Class::Input, Frame(2), Bytes::from(far.encode()));
     g.has(far);
     // Of a box beside this player, at every frame of which a state may be kept.

@@ -6,13 +6,16 @@
 //!
 //! Cells, things and members stand in three lists in front, and all else names them by their place there. A cell in which somebody
 //! does something in every frame costs about 15 bytes a frame so.
+//!
+//! **Where somebody was goes as boxes,** and stays so where it is read ([`Noted::boxes`]): a few bytes may name more cells than any machine has room for.
 
 use std::collections::BTreeSet;
 
+use super::boxes::Block;
 use super::*;
 use crate::presence::{read_cell, read_varint, write_cell, write_varint};
 
-const VERSION: u8 = 4;
+const VERSION: u8 = 7;
 /// How much of a hash goes.
 const SHORT: usize = 12;
 /// The level whose cells are an eighth of a metre wide, and how many of them a chunk has on an axis.
@@ -209,11 +212,13 @@ fn once<T: PartialEq, K: Ord>(all: &mut Vec<T>, by: impl FnMut(&T) -> K) {
 
 impl Noted {
     /// It as bytes: `version u8 ‖ the first frame ‖ from when on it is whole ‖ up to when ‖ the cells ‖ the things ‖ the members ‖ each list in the order of its fields`, all numbers
-    /// as varints. `None` for a box that ends outside the space.
+    /// as varints. [`Noted::boxes`]: `how many times ‖ each the time ‖ how many boxes ‖ each the lowest cell and how many along each axis`. `None` for a change that ends outside the space.
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
-        let mut cells: BTreeSet<CellKey> =
-            self.now.keys().chain(self.started.keys()).chain(&self.lacks).copied().collect();
-        cells.extend(self.present.iter().chain(&self.moving).map(|(c, _)| *c));
+        let boxes = self.boxes.by_time();
+        let mut cells: BTreeSet<CellKey> = self.now.keys().copied().collect();
+        cells.extend(self.started.keys().chain(&self.lacks).chain(&self.unsaid).chain(&self.beside));
+        cells.extend(self.present.iter().map(|(c, _)| *c));
+        cells.extend(self.moving.iter().map(|(c, _)| *c));
         cells.extend(self.groups.iter().flat_map(|(g, _)| g));
         cells.extend(self.happened.iter().map(|(c, ..)| *c));
         cells.extend(self.lay.values().flatten().filter_map(|(_, c)| *c));
@@ -234,7 +239,8 @@ impl Noted {
             Common::Of(m) | Common::MadeBy(m) => Some(*m),
             _ => None,
         }));
-        let base = self.happened.iter().map(|(_, f, _)| f.0).chain(self.present.iter().map(|(_, s)| s.from.0)).min();
+        let base = self.happened.iter().map(|(_, f, _)| f.0).chain(self.present.iter().map(|(_, s)| s.from.0));
+        let base = base.chain(self.boxes.from().map(|f| f.0)).min();
 
         let mut out = Out {
             bytes: vec![VERSION],
@@ -253,12 +259,26 @@ impl Noted {
         out.many(out.who.len());
         out.who.iter().for_each(|m| out.bytes.extend(m.0));
 
-        for list in [&self.present, &self.moving] {
-            out.many(list.len());
-            for (c, s) in list {
-                out.cell(c);
-                out.span(s);
+        out.many(boxes.len());
+        for (s, of) in &boxes {
+            out.span(s);
+            out.many(of.len());
+            for b in of {
+                write_cell(&mut out.bytes, &b.lowest);
+                b.size.iter().for_each(|n| out.n(*n));
             }
+        }
+        out.many(self.present.len());
+        for (c, s) in &self.present {
+            out.cell(c);
+            out.span(s);
+        }
+        out.many(self.everywhere.len());
+        self.everywhere.iter().for_each(|s| out.span(s));
+        out.many(self.moving.len());
+        for (c, s) in &self.moving {
+            out.cell(c);
+            out.span(s);
         }
         out.many(self.groups.len());
         for (g, s) in &self.groups {
@@ -278,6 +298,8 @@ impl Noted {
             out.frame(c.from);
             out.area(c.lo, c.hi)?;
         }
+        out.many(self.beside.len());
+        self.beside.iter().for_each(|c| out.cell(c));
         out.many(self.aimed.len());
         for (x, f, h) in &self.aimed {
             out.thing(x);
@@ -367,6 +389,8 @@ impl Noted {
             out.cell(c);
             out.bytes.extend_from_slice(&h.0);
         }
+        out.many(self.unsaid.len());
+        self.unsaid.iter().for_each(|c| out.cell(c));
         out.many(self.guests.len());
         for m in &self.guests {
             out.frame(m.at);
@@ -378,8 +402,8 @@ impl Noted {
         Some(out.bytes)
     }
 
-    /// Reads [`Self::to_bytes`]. `None` for anything that isn't put together so. What comes out takes at most a few times the room of the
-    /// bytes.
+    /// Reads [`Self::to_bytes`]. `None` for anything that isn't put together so. What comes out takes at most a few times the room of
+    /// the bytes.
     pub fn from_bytes(bytes: &[u8]) -> Option<Noted> {
         let mut b = In { b: bytes, cells: Vec::new(), things: Vec::new(), who: Vec::new(), base: 0 };
         (b.bytes::<1>()? == [VERSION]).then_some(())?;
@@ -397,10 +421,23 @@ impl Noted {
         let spans = |b: &mut In<'_>| b.all(3, |b| Some((b.cell()?, b.span()?)));
         let of_members = |b: &mut In<'_>| b.all(4, |b| Some((b.cell()?, b.member()?, b.span()?)));
         let cells = |b: &mut In<'_>| b.all(1, In::cell);
+        let boxes = b.all(3, |b| {
+            let s = b.span()?;
+            b.all(7, |b| {
+                let of = Block { lowest: read_cell(&mut b.b)?, size: [b.n()?, b.n()?, b.n()?] };
+                of.is_sound().then_some((of, s))
+            })
+        })?;
         let out = Noted {
             since,
             reaches,
-            present: spans(&mut b)?,
+            boxes: Boxes::of(boxes.into_iter().flatten().collect()),
+            present: {
+                let mut all = spans(&mut b)?;
+                once(&mut all, |p| *p);
+                all
+            },
+            everywhere: b.all(2, |b| b.span())?,
             moving: spans(&mut b)?,
             groups: b.all(3, |b| Some((cells(b)?, b.span()?)))?,
             happened: b.all(2 + SHORT, |b| Some((b.cell()?, b.frame()?, b.hash()?)))?,
@@ -409,6 +446,7 @@ impl Noted {
                 let (lo, hi) = b.area()?;
                 Some(Change { id, from, lo, hi })
             })?,
+            beside: cells(&mut b)?.into_iter().collect(),
             aimed: b.all(2 + SHORT, |b| Some((b.thing()?, b.frame()?, b.hash()?)))?,
             lay: {
                 let all = b.all(2, |b| {
@@ -451,6 +489,9 @@ impl Noted {
             lacks: b.all(1, |b| b.cell())?.into_iter().collect(),
             real: BTreeMap::new(),
             now: b.all(33, |b| Some((b.cell()?, Hash(b.bytes()?))))?.into_iter().collect(),
+            unsaid: cells(&mut b)?.into_iter().collect(),
+            passed: Boxes::default(),
+            guessed: Vec::new(),
             guests: b.all(7, |b| {
                 let (at, maker) = (b.frame()?, b.member()?);
                 let mut v = [0i128; 5];
@@ -467,15 +508,44 @@ impl Noted {
 
     /// It as the other side reads it: what a side sorts by, of its own too. `None` as [`Self::to_bytes`].
     pub fn as_sent(&self) -> Option<Noted> {
-        Noted::from_bytes(&self.to_bytes()?)
+        Some(Noted {
+            passed: self.passed.clone(),
+            guessed: self.guessed.clone(),
+            ..Noted::from_bytes(&self.to_bytes()?)?
+        })
     }
 
     /// Takes in what another member of the same side noted, who may have been elsewhere. Of a cell that the two don't have the same of,
     /// the hash is like nobody else's. [`Noted::since`] and [`Noted::reaches`] stay as they were.
     pub fn with(&mut self, other: Noted) {
         let place = |p: &Pos| p.cell(FINE).map(|c| c.c);
+        // Before the boxes are put together: of an empty place in one of the two nobody else needs to say so.
+        let named = self.now.keys().chain(other.now.keys()).chain(&self.unsaid).chain(&other.unsaid);
+        let named: BTreeSet<CellKey> = named.copied().collect();
+        let nothing = Noted::nothing();
+        let (mut now, mut unsaid) = (BTreeMap::new(), BTreeSet::new());
+        for c in named {
+            let says = match (self.says(&c), other.says(&c)) {
+                (Some(a), Some(b)) if a != b => Hash::of("pe.noted.unlike.v1", &[a.0.min(b.0), a.0.max(b.0)].concat()),
+                (None, None) => {
+                    unsaid.insert(c);
+                    continue;
+                }
+                (a, b) => a.or(b).unwrap_or(nothing),
+            };
+            if says != nothing || !(self.boxes.holds(&c) || other.boxes.holds(&c)) {
+                now.insert(c, says);
+            }
+        }
+        (self.now, self.unsaid) = (now, unsaid);
+        self.boxes.with(other.boxes);
+        self.passed.with(other.passed);
+        self.guessed.extend(other.guessed);
         self.present.extend(other.present);
         once(&mut self.present, |p| *p);
+        self.everywhere.extend(other.everywhere);
+        once(&mut self.everywhere, |s| *s);
+        self.beside.extend(other.beside);
         self.groups.extend(other.groups);
         once(&mut self.groups, Clone::clone);
         self.happened.extend(other.happened);
@@ -529,17 +599,6 @@ impl Noted {
         self.lacks.extend(other.lacks);
         self.guests.extend(other.guests);
         once(&mut self.guests, |m| *m);
-        for (c, h) in other.now {
-            self.now
-                .entry(c)
-                .and_modify(|was| {
-                    if *was != h {
-                        let (a, b) = (h.0.min(was.0), h.0.max(was.0));
-                        *was = Hash::of("pe.noted.unlike.v1", &[a, b].concat());
-                    }
-                })
-                .or_insert(h);
-        }
     }
 }
 
@@ -573,6 +632,12 @@ mod tests {
             since: Frame(88),
             reaches: Frame(301),
             present: vec![(cell(1), span(100, None)), (cell(-7), span(90, Some(130)))],
+            boxes: [(cell(20), span(70, None)), (cell(1), span(71, Some(80)))].into_iter().collect(),
+            unsaid: [cell(20)].into(),
+            passed: Boxes::default(),
+            guessed: Vec::new(),
+            everywhere: vec![span(95, Some(99)), span(200, None)],
+            beside: [cell(4), cell(9)].into(),
             groups: vec![(vec![cell(1), cell(2)], span(105, Some(105)))],
             happened: vec![(cell(1), Frame(120), h(1)), (cell(3), Frame(99), h(2))],
             moving: vec![(cell(1), span(101, Some(300)))],
@@ -623,10 +688,12 @@ mod tests {
     /// was sent once stays as it is. Red with a box rounded to the nearest corner.
     #[test]
     fn what_is_sent_names_no_less() {
-        let a = some();
+        let mut a = some();
         let b = a.as_sent().expect("in range");
+        a.present.sort_unstable();
         assert_eq!((b.since, b.present, b.groups, b.moving, b.lay), (a.since, a.present, a.groups, a.moving, a.lay));
-        assert_eq!(b.reaches, a.reaches);
+        assert_eq!((b.reaches, b.everywhere, b.beside), (a.reaches, a.everywhere, a.beside));
+        assert_eq!((b.boxes, b.unsaid), (a.boxes, a.unsaid));
         assert_eq!(b.lay_first, a.lay_first);
         assert_eq!((b.reads, b.counted, b.counts, b.common), (a.reads, a.counted, a.counts, a.common));
         assert_eq!((b.acted, b.scripts, b.made), (a.acted, a.scripts, a.made));
@@ -644,6 +711,110 @@ mod tests {
         assert_eq!(b.searched[0].2, a.searched[0].2);
         let once = some().as_sent().expect("in range");
         assert_eq!(format!("{once:?}"), format!("{:?}", once.as_sent().expect("in range")));
+    }
+
+    /// Somebody stands, walks on and stands again with a range of 8 cells on every level, and few of the places aren't empty: what is read says of each of them what the list of all says, whatever that is:
+    /// nothing in it, something, not here, partly a guess, or nothing at all. It takes hundreds of bytes and not millions, on foot some thousands. Red with a cell left out that isn't certainly empty, and
+    /// with one that was named for nothing taken for empty.
+    #[test]
+    fn a_wide_range_is_said_in_few_bytes_and_read_as_all_its_cells() {
+        use crate::presence::{Centres, ORDINARY, Presences, Reach};
+        let at = |x: f64| Centres::of(pos(x), ORDINARY - 2).expect("a place");
+        let mut p = Presences::default();
+        p.set_reach(Reach::Cells(8), [], Frame(0));
+        p.sign(who(1), at(0.0), false, Frame(1), 60).expect("there");
+        let all = |p: &Presences, to: Option<u64>| -> Vec<(CellKey, Span)> {
+            let r = p.range(&who(1)).expect("there");
+            let on = (r.floor()..=crate::presence::ORDINARY + 8).flat_map(|l| r.cells(l));
+            on.map(|c| (c, Span::new(r.since(&c).expect("in range"), to.map(Frame)))).collect()
+        };
+        let stands = all(&p, None);
+        let mut walks = Vec::new();
+        for n in 1..=20 {
+            walks.extend(all(&p, Some(60 * n)));
+            p.sign(who(1), at(9.0 * n as f64), false, Frame(60 * n), 60).expect("a step");
+        }
+        for (what, mut list, most) in [("stands", stands, 1_500), ("walks", walks, 60_000)] {
+            once(&mut list, |p| *p);
+            let mut n = Noted { boxes: list.iter().copied().collect(), ..Noted::default() };
+            let mut says: BTreeMap<CellKey, Option<Hash>> = BTreeMap::new();
+            let elsewhere = |i: usize| cell(1_000_000 + i as i128);
+            for (i, (c, _)) in list.iter().enumerate() {
+                match i % 5_003 {
+                    0 => _ = says.insert(*c, Some(h(7))),
+                    // Whoever hasn't got it, or has only a guess.
+                    1 => _ = says.insert(*c, Some(Hash::of("noted.test not here", &[1]))),
+                    2 => _ = says.insert(*c, None),
+                    3 => _ = n.lacks.insert(*c),
+                    4 => _ = says.insert(elsewhere(i), Some(Noted::nothing())),
+                    _ => {}
+                }
+            }
+            n.now = says.iter().filter_map(|(c, h)| Some((*c, (*h)?))).collect();
+            n.unsaid = says.iter().filter(|(_, h)| h.is_none()).map(|(c, _)| *c).collect();
+            let bytes = n.to_bytes().expect("in range");
+            let own = 60 * list.len().div_ceil(1_000);
+            println!("{what}: {} cells in {} boxes and {} bytes", list.len(), n.boxes.len(), bytes.len());
+            assert!(bytes.len() < most + own, "{what}: {} bytes for {} cells", bytes.len(), list.len());
+            let read = Noted::from_bytes(&bytes).expect("it can be read");
+            assert_eq!((&read.now, &read.lacks, &read.unsaid), (&n.now, &n.lacks, &n.unsaid), "{what}");
+            // Each of a walk's cells is looked for among its boxes: some of them are enough.
+            for (c, s) in list.iter().step_by(list.len().div_ceil(20_000)) {
+                assert!(read.boxes.times(c).any(|t| t == *s), "{what}: {c:?} {s:?}");
+                assert_eq!(read.says(c), says.get(c).copied().unwrap_or(Some(Noted::nothing())), "{what}: {c:?}");
+            }
+            assert_eq!((read.boxes.count(), read.says(&elsewhere(0))), (list.len() as u64, None), "and no others");
+        }
+    }
+
+    /// A box may hold more cells than any machine has room for: a few bytes say so. It is read, takes no room, and says of each of them what is said of any. One without cells, or that ends outside the space, is
+    /// nothing. Red with a list made of them.
+    #[test]
+    fn a_box_without_end_takes_no_room() {
+        let of = |lowest: CellKey, size: [u64; 3]| {
+            let boxes = Boxes::of(vec![(Block { lowest, size }, Span::new(Frame(5), None))]);
+            let n = Noted { boxes, ..some() };
+            let bytes = n.to_bytes().expect("in range");
+            assert!(bytes.len() < 4_000, "{}", bytes.len());
+            Noted::from_bytes(&bytes)
+        };
+        let large = of(cell(0), [1 << 40; 3]).expect("it can be read");
+        let far = CellKey { level: -5, c: [1 << 39, 7, (1 << 40) + 2] };
+        assert_eq!((large.says(&far), large.boxes.times(&far).count()), (Some(Noted::nothing()), 1));
+        assert!(large.says(&CellKey { c: [1 << 40, 7, 9], ..far }).is_none(), "one past its end");
+        assert_eq!(large.boxes.count(), u64::MAX);
+        let last = CellKey { level: -5, c: [(1 << (pe_core::coords::MAX_LEVEL + 5)) - 32, 0, 0] };
+        assert!(of(last, [32, 1, 1]).is_some() && of(last, [33, 1, 1]).is_none(), "past the end of the space");
+        assert!(of(cell(0), [0, 1, 1]).is_none(), "no cell in it");
+    }
+
+    /// One says of a place that it is empty by being near it, and the other one names it: together they say what the two lists would. Red with only the named places compared, and with one that both have empty
+    /// named.
+    #[test]
+    fn an_empty_place_in_a_box_counts_as_one_that_is_named() {
+        let always = Span::new(Frame(1), None);
+        let near = |x: &[i128]| -> Boxes { x.iter().map(|x| (cell(*x), always)).collect() };
+        let nothing = Noted::nothing();
+        let a = Noted {
+            boxes: near(&[1, 2, 3, 4, 5]),
+            unsaid: [cell(4), cell(5)].into(),
+            now: [(cell(2), h(1))].into(),
+            ..Noted::default()
+        };
+        let b = Noted {
+            boxes: near(&[2, 3, 4]),
+            unsaid: [cell(3)].into(),
+            now: [(cell(1), h(2)), (cell(9), nothing)].into(),
+            ..Noted::default()
+        };
+        let (mut ab, mut ba) = (a.clone(), b.clone());
+        ab.with(b);
+        ba.with(a);
+        assert_eq!((&ab.now, &ab.unsaid, &ab.boxes), (&ba.now, &ba.unsaid, &ba.boxes), "in either order");
+        let unlike = |c: i128| ab.says(&cell(c)).is_some_and(|is| ![nothing, h(1), h(2)].contains(&is));
+        assert!(unlike(1) && unlike(2), "empty for one, and not for the other");
+        assert_eq!([3, 4, 5, 9].map(|c| ab.says(&cell(c))), [Some(nothing), Some(nothing), None, Some(nothing)]);
+        assert!(!ab.now.contains_key(&cell(3)) && ab.now.contains_key(&cell(9)));
     }
 
     /// Bytes that are cut short, longer, or name what isn't in the lists make nothing, and no number in them makes room for more than
@@ -673,6 +844,7 @@ mod tests {
         let mut same = all.clone();
         same.with(all.clone());
         assert_eq!((same.happened.len(), same.changed.len(), same.present.len()), (2, 2, 2));
+        assert_eq!((&same.boxes, &same.unsaid), (&all.boxes, &all.unsaid));
         assert_eq!((&same.lay, &same.now, same.counts.len()), (&all.lay, &all.now, 2));
 
         let other = Noted {

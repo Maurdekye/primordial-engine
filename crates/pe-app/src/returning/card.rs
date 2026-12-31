@@ -378,7 +378,7 @@ fn alone(
     let mut cells: BTreeMap<CellKey, Frame> = a.cells.iter().map(|c| (*c, a.apart)).collect();
     for who in a.theirs.iter().map(|w| w.who).collect::<BTreeSet<_>>() {
         let own: Vec<&SignedEntry> = acts.iter().filter(|e| e.entry.author == who).collect();
-        for (c, s) in r.where_they_were(&who, a.apart, &own, None).present {
+        for (c, s) in r.did_far_away(&who, a.apart, &own, r.where_they_were(&who, a.apart, &own, None)).present {
             let at = cells.entry(c).or_insert(s.from);
             *at = s.from.min(*at);
         }

@@ -37,7 +37,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pe_world::components::Who;
+use pe_world::components::{SimRange, Who};
 use pe_world::content::{Content, ContentError, VERSION};
 use pe_world::preset::courtyard::{COURT_FLOOR_Y, V0_2_0_TOP, court_y, courtyard, dawn_ambience};
 use pe_world::preset::home::has_ground;
@@ -133,11 +133,10 @@ pub struct Settings {
     /// cards: made on the first load that finds none (a new home, or one saved before ids) and kept from then on.
     /// Written as `domain = <32 hex>`.
     pub domain: Option<[u8; 16]>,
-    /// (Regions) How far things are there, in cells on every side of a player's own (pe-world's `SimRange`); 0, the default, for
-    /// all of the home. The home's `World settings` root is scenery, so it is kept here. Written as `range = 2`, only if
-    /// it isn't 0. A new home starts with [`crate::genesis::new_range`]; one whose file says nothing is from before there was a
-    /// range, or its player chose all of it.
-    pub range: u32,
+    /// (Regions) How small something may look before it is gone, thousandths of a degree (pe-world's `SimRange`); 0 for no limit. The home's `World settings` root is
+    /// scenery, so it is kept here. Written as `angle = 1000`. A new home starts with [`crate::genesis::new_range`]; one whose file says nothing, `None`, is from before there was an
+    /// angle and opens without a limit.
+    pub angle: Option<u32>,
     /// How large a thing may be there with a range (`SimRange::largest`), metres from its middle; 0, the default, for any size.
     /// Written as `largest = 1024`, only if it isn't 0.
     pub largest: u32,
@@ -155,7 +154,7 @@ impl Default for Settings {
             by_name: Vec::new(),
             reach: pe_world::components::Reach::Lan,
             domain: None,
-            range: 0,
+            angle: None,
             largest: 0,
             other: Vec::new(),
         }
@@ -166,13 +165,13 @@ impl Settings {
     /// Private and the invited list, as the world takes and gives them.
     pub fn access(&self) -> pe_world::preset::HomeAccess {
         let (invited, by_name) = (self.invited.clone(), self.by_name.clone());
-        let (range, largest) = (self.range, self.largest);
-        pe_world::preset::HomeAccess { who: self.who, invited, by_name, range, largest, ..Default::default() }
+        let (angle, largest) = (self.angle, self.largest);
+        pe_world::preset::HomeAccess { who: self.who, invited, by_name, angle, largest, ..Default::default() }
     }
 
     fn set_access(&mut self, a: pe_world::preset::HomeAccess) {
         (self.who, self.invited, self.by_name) = (a.who, a.invited, a.by_name);
-        (self.range, self.largest) = (a.range, a.largest);
+        (self.angle, self.largest) = (a.angle, a.largest);
     }
 
     /// The value of a key this build doesn't read itself (another module's setting), as written.
@@ -211,8 +210,8 @@ impl Settings {
         if let Some(d) = &self.domain {
             s.push_str(&format!("domain = {}\n", d.iter().map(|b| format!("{b:02x}")).collect::<String>()));
         }
-        if self.range > 0 {
-            s.push_str(&format!("range = {}\n", self.range));
+        if let Some(angle) = self.angle {
+            s.push_str(&format!("angle = {angle}\n"));
         }
         if self.largest > 0 {
             s.push_str(&format!("largest = {}\n", self.largest));
@@ -221,15 +220,6 @@ impl Settings {
             s.push_str(&format!("{k} = {v}\n"));
         }
         s
-    }
-
-    /// (Regions; the user: every domain has them) These, in a home that has no range yet or all of it: it gets the one that a new home
-    /// begins with, or there would be no regions in it.
-    pub(crate) fn with_range(mut self, new: u32) -> Settings {
-        if self.range == 0 {
-            self.range = new;
-        }
-        self
     }
 
     /// Reads [`Settings::encode`]'s lines; a line it can't read is skipped, a missing key keeps its default.
@@ -247,11 +237,15 @@ impl Settings {
                 }
                 "browsable" => s.browsable = v == "true",
                 "domain" => s.domain = unhex16(v),
-                // One this build has no meaning for is all of the home, as in the world.
+                // One that this build can't read is none, as in a home from before there was one.
+                "angle" => s.angle = v.parse().ok().filter(|a| *a <= pe_seams::presence::Reach::MOST_ANGLE),
+                // As the test builds before v0.4.0 wrote it, in cells: 2 was near, 4 far, and 8 everything.
                 "range" => {
-                    let range = pe_world::components::SimRange { cells: v.parse().unwrap_or(0), largest: 0 };
-                    let next = pe_world::components::SimRange::next_time(range.cells);
-                    s.range = range.reach().map_or(0, |_| next);
+                    s.angle = match v.parse().unwrap_or(0) {
+                        2 => Some(2_000),
+                        4 => Some(1_000),
+                        n => Some(SimRange::of_cells(n).angle).filter(|a| *a > 0 && n < 8),
+                    }
                 }
                 "largest" => s.largest = v.parse().unwrap_or(0),
                 "network" => s.reach = pe_world::components::Reach::parse(v).unwrap_or(s.reach),
@@ -404,8 +398,8 @@ pub struct Store {
     memory: Option<std::sync::Arc<growing::Memory>>,
     /// [`Store::with_tables`].
     tables: bool,
-    /// How far things are there in a home that begins here ([`Settings::range`]).
-    new_range: u32,
+    /// How small something may look in a home that begins here ([`Settings::angle`]).
+    new_range: Option<u32>,
     /// How long one file of a home with tables gets before the home goes on in another ([`files`]).
     part: u64,
 }
@@ -497,15 +491,17 @@ impl Store {
     }
 
     /// The part of the home around the place where its player arrives, if it is a home that things are there in only so far
-    /// ([`Settings::range`]) and its file can be read by place. `None`: it is to be opened whole, which every home can be. Nothing
+    /// ([`Settings::angle`]) and its file can be read by place. `None`: it is to be opened whole, which every home can be. Nothing
     /// is written.
     pub fn load_part(&self) -> io::Result<Option<Loaded>> {
         let settings = self.read_settings()?;
         // The last two happen once to every home, by the whole of it.
-        if settings.range == 0 || settings.domain.is_none() || !self.tables {
+        // Where it has no limit, or so small an angle that everybody is everywhere, all of it is near.
+        let is_near = |a: &u32| matches!(pe_seams::presence::Reach::of_angle(*a), pe_seams::presence::Reach::Cells(_));
+        let Some(angle) = settings.angle.filter(|a| settings.domain.is_some() && self.tables && is_near(a)) else {
             return Ok(None);
-        }
-        let near = |at| places::first_zone(at, settings.range);
+        };
+        let near = |at| places::first_zone(at, angle);
         let content = match growing::open_part(&self.content_path(), |f| self.is_own(f), &near) {
             Ok(Some(c)) if c.unread.is_empty() && c.skipped_rows == 0 => c,
             Ok(_) => return Ok(None),
@@ -639,9 +635,11 @@ impl Store {
             _ => None,
         };
         let mut settings = match fs::read_to_string(self.dir.join(SETTINGS)) {
-            Ok(t) => Settings::decode(&t).with_range(self.new_range),
+            Ok(t) => Settings::decode(&t),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let s = Settings::default().with_range(self.new_range);
+                // Only a home that begins now. One that lost this file, or comes from an older version, has no limit.
+                let angle = self.new_range.filter(|_| matches!(pick, Pick::New));
+                let s = Settings { angle, ..Settings::default() };
                 if write {
                     self.save_settings(&s)?;
                 }
@@ -1084,8 +1082,8 @@ impl Store {
     /// replace its keys with the defaults.
     pub fn read_settings(&self) -> io::Result<Settings> {
         match fs::read_to_string(self.dir.join(SETTINGS)) {
-            Ok(t) => Ok(Settings::decode(&t).with_range(self.new_range)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default().with_range(self.new_range)),
+            Ok(t) => Ok(Settings::decode(&t)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(e) => Err(e),
         }
     }
@@ -1981,27 +1979,30 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    /// (Regions) A new home starts with things there only so far, and so do one from before there was a range, one that lost its
-    /// settings, and one whose settings say all of it. "Everything" chosen while it ran stays that at the next opening.
+    /// (Regions) A new home starts with an angle, and one from before there was any, or that lost its settings, says nothing of it: it opens without a limit. What was chosen stays, also no
+    /// limit, and what the test builds wrote in cells is read.
     #[test]
-    fn a_new_home_starts_near_and_so_does_an_old_one() {
-        assert_eq!([true, false].map(crate::genesis::range_of_new), [2, 0]);
+    fn a_new_home_starts_with_an_angle_and_an_old_one_without() {
+        assert_eq!([true, false].map(crate::genesis::range_of_new), [Some(1_000), None]);
         let dir = temp("new-range");
-        let store = || Store { new_range: 2, ..Store::at(dir.clone()) };
-        assert_eq!(store().load().unwrap().settings.range, 2);
-        assert_eq!(store().load().unwrap().settings.range, 2, "written down");
-        for (chosen, next) in [(4, 4), (pe_world::components::SimRange::WIDEST, 8), (0, 2)] {
+        let store = || Store { new_range: Some(1_000), ..Store::at(dir.clone()) };
+        assert_eq!(store().load().unwrap().settings.angle, Some(1_000));
+        assert_eq!(store().load().unwrap().settings.angle, Some(1_000), "written down");
+        for chosen in [Some(100), Some(15_000), Some(0), None] {
             let mut s = store().read_settings().unwrap();
-            s.range = chosen;
+            s.angle = chosen;
             store().save_settings(&s).unwrap();
-            assert_eq!(store().load().unwrap().settings.range, next, "{chosen}");
+            assert_eq!(store().load().unwrap().settings.angle, chosen);
+        }
+        for (cells, angle) in [(2, Some(2_000)), (4, Some(1_000)), (3, Some(1_270)), (8, None), (0, None)] {
+            assert_eq!(Settings::decode(&format!("range = {cells}")).angle, angle, "{cells} cells");
         }
         fs::remove_file(dir.join(SETTINGS)).unwrap();
-        assert_eq!(store().load().unwrap().settings.range, 2, "a home that lost its settings");
+        assert_eq!(store().load().unwrap().settings.angle, None, "a home without its settings isn't a new one");
         let old = temp("old-range");
         given(old.clone());
-        let store = Store { new_range: 2, ..Store::at(old.clone()) };
-        assert_eq!(store.load().unwrap().settings.range, 2, "saved before there was one");
+        let store = Store { new_range: Some(1_000), ..Store::at(old.clone()) };
+        assert_eq!(store.load().unwrap().settings.angle, None, "saved before there was one");
         let _ = (fs::remove_dir_all(dir), fs::remove_dir_all(old));
     }
 
@@ -2035,6 +2036,25 @@ pub(crate) mod tests {
         fs::create_dir_all(store.dir()).unwrap();
         store.save_settings(&s).unwrap();
         store
+    }
+
+    /// What two released versions saved, as this one opens it: "0.2.1" and "0.3.0".
+    pub(crate) fn as_older_versions_saved() -> [(&'static str, Content); 2] {
+        let v0_2_1: &[u8] = include_bytes!("../../pe-world/tests/data/home-v0.2.1.bin");
+        let v0_3_0: &[u8] = include_bytes!("../../pe-world/tests/data/home-v0.3.0.bin");
+        [("0.2.1", BEFORE, v0_2_1), ("0.3.0", CONTENT, v0_3_0)].map(|(version, name, saved)| {
+            let dir = temp(&format!("opened-{version}"));
+            let store = given(dir.clone());
+            fs::write(dir.join(name), saved).unwrap();
+            if name == CONTENT {
+                fs::write(dir.join(FROM), "none").unwrap();
+            }
+            let l = store.load().unwrap();
+            assert_eq!(l.settings.angle, None, "it says nothing of an angle");
+            assert!(!l.content.items.is_empty() && l.content.unread.is_empty(), "{}", l.note);
+            let _ = fs::remove_dir_all(dir);
+            (version, l.content)
+        })
     }
 
     /// A home saved before v0.2.0 gets the courtyard once: appended after its own objects, which keep their places on
@@ -3182,8 +3202,8 @@ pub(crate) mod tests {
         let mut c = Content::default();
         c.append(&lanterns);
         fs::create_dir_all(&dir).unwrap();
-        let settings = Settings { range: 1, domain: Some([7; 16]), ..Settings::default() };
-        assert_eq!(Settings::decode(&settings.encode()).range, 1);
+        let settings = Settings { angle: Some(4_366), domain: Some([7; 16]), ..Settings::default() };
+        assert_eq!(Settings::decode(&settings.encode()).angle, Some(4_366));
         store.save_settings(&settings).unwrap();
         let w = open(&c);
         let mut r = growing::Running::open(&store, &c, (line, 0), exclude.clone()).unwrap();
@@ -3261,7 +3281,7 @@ pub(crate) mod tests {
         let again = open(&store.load().unwrap().content);
         assert_eq!(at(&again, x), at(&p, x), "what was done after the table was given up");
         // With all of it there, the home opens whole.
-        store.save_settings(&Settings { range: 0, ..settings }).unwrap();
+        store.save_settings(&Settings { angle: Some(0), ..settings }).unwrap();
         assert!(store.load_part().unwrap().is_none());
         assert!(store.load().unwrap().content.items.len() >= 480);
         let _ = fs::remove_dir_all(dir);
@@ -3390,7 +3410,7 @@ pub(crate) mod tests {
         let c = Content::whole(&start, &all(&start), pe_seams::Pos::ORIGIN, None).unwrap();
         store.save(&c).unwrap();
         let settings = store.load().unwrap().settings;
-        store.save_settings(&Settings { range: 1, ..settings }).unwrap();
+        store.save_settings(&Settings { angle: Some(4_366), ..settings }).unwrap();
         let store = store.with_tables();
         let mut w = open(&c);
         by_cell(&mut w);
@@ -4148,7 +4168,8 @@ pub(crate) mod tests {
 
             if tables {
                 let settings = store.read_settings().unwrap();
-                let settings = Settings { range: 1, domain: Some(settings.domain.unwrap_or([7; 16])), ..settings };
+                let settings =
+                    Settings { angle: Some(4_366), domain: Some(settings.domain.unwrap_or([7; 16])), ..settings };
                 store.save_settings(&settings).unwrap();
                 // A file written as a whole has no table of contents yet. It gets one with the first save, also with one that has nothing to
                 // write: from then on places may go from memory.
@@ -4365,7 +4386,7 @@ pub(crate) mod tests {
             by_name: vec![keys[1]],
             reach: pe_world::components::Reach::Anyone,
             domain: Some([0x5a; 16]),
-            range: 2,
+            angle: Some(2_000),
             largest: 1024,
             other: Vec::new(),
         };

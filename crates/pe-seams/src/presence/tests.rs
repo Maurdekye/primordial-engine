@@ -170,7 +170,7 @@ fn session(dice: &mut Dice, frames: u64) -> (Vec<(Frame, u64, Event)>, Vec<Plain
                 n => Some(n as i128),
             };
             if reach != now.reach {
-                let r = reach.map_or(Reach::Everything, |n| Reach::Cells(n as u8));
+                let r = reach.map_or(Reach::Everything, |n| Reach::Cells(n as u32));
                 events.push((frame, 0, Event::Reach { reach: r, members: members.clone() }));
                 if reach.is_none() || now.reach.is_none() {
                     now.at =
@@ -615,6 +615,15 @@ fn since_when_a_cell_is_in_the_ring_goes_on_through_the_range() {
         (r.ring_since(&cell(ORDINARY, [5, 3, 0])), Range::everywhere(Frame(7)).ring_since(&cell(ORDINARY, [90, 0, 0]))),
         (None, Some(Frame(7)))
     );
+}
+
+/// (@chunks-reviewer) Whoever is everywhere may have had a range before, and only that. A row that says "everywhere, and before that everywhere" for a megabyte is none. Red with it read before that is looked at: the stack ends.
+#[test]
+fn a_range_that_was_everywhere_before_again_and_again_is_none() {
+    let once = [&[2][..], &7u64.to_le_bytes()].concat();
+    assert_eq!(Range::decode(&once), None);
+    assert_eq!(Range::decode(&once.repeat(111_112)), None);
+    assert_eq!(Range::decode(&[&once[..], &Range::everywhere(Frame(3)).encode()].concat()), None);
 }
 
 /// Nobody who signs where they are is anywhere they can't have got to, unless they say that they jumped; and that not twice
@@ -1121,4 +1130,49 @@ fn every_cell_around_has_a_number_and_near_ones_a_small_one() {
     let mid = |level: i32| CellKey { level, c: [0; 3] };
     assert_eq!([c.number(&mid(c.floor() - 1)), c.number(&mid(c.floor() + 32))], [None; 2]);
     assert_eq!(c.numbered(u32::MAX), None);
+}
+
+/// How many cells an angle takes, on both sides of each border, and by the rule itself: whatever is as wide as that at the most distance, and a little past it by how somebody signs where they are, lies
+/// in the range. The angle that is given for a number of cells is the smallest one for it. Red with a cell too few, and with the margin left out.
+#[test]
+fn an_angle_takes_so_many_cells() {
+    let all = [(15_000, 1), (2_000, 2), (1_000, 4), (500, 8), (458, 8)];
+    for (angle, cells) in all {
+        assert_eq!(Reach::of_angle(angle), Reach::Cells(cells), "{angle}");
+    }
+    assert!([457, 250, 100, 1, 0].iter().all(|a| Reach::of_angle(*a) == Reach::All));
+    for angle in 458..=Reach::MOST_ANGLE {
+        let Reach::Cells(n) = Reach::of_angle(angle) else { panic!("{angle}") };
+        // Its width, 2 m for the least size that counts, by the angle in radians.
+        let far = 2.0 / (f64::from(angle) / 1_000.0).to_radians();
+        assert!(f64::from(n) * 32.0 >= far + 32.0 * MARGIN + 1.7, "{angle}: {n}");
+        assert!(f64::from(n - 1) * 32.0 < far + 32.0 * MARGIN + 1.8, "{angle}: {n} is one too many");
+    }
+    for n in 1..=Reach::MOST {
+        let angle = Reach::angle_of(n);
+        assert_eq!([angle, angle - 1].map(|a| Reach::of_angle(a) == Reach::Cells(n)), [true, false], "{n}");
+    }
+}
+
+/// An angle that somebody chose themselves is in their row as they signed it last, and comes back from it; whoever leaves has none. Red with it left out of the row.
+#[test]
+fn an_angle_of_ones_own_is_kept() {
+    let mut p = Presences::default();
+    p.set_reach(Reach::NEAR, [], Frame(0));
+    p.choose(who(1), Some(500));
+    assert_eq!(p.angle(&who(1)), None, "nobody is there yet");
+    for n in [1, 2] {
+        p.sign(who(n), Centres::of(Pos::ORIGIN, ORDINARY).expect("a place"), false, Frame(1), 60).expect("there");
+    }
+    let without = p.entries();
+    for angle in [Some(500), Some(0), None, Some(15_000)] {
+        p.choose(who(1), angle);
+        assert_eq!((p.angle(&who(1)), p.angle(&who(2))), (angle, None));
+        let rows = p.entries();
+        assert_eq!(rows == without, angle.is_none());
+        let rows: Vec<(&[u8], &[u8])> = rows.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        assert_eq!(Presences::from_entries(&rows).as_ref(), Some(&p), "{angle:?}");
+    }
+    p.leave(&who(1));
+    assert_eq!(p.angle(&who(1)), None);
 }

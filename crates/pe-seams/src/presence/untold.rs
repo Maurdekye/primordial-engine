@@ -155,7 +155,7 @@ impl Seen {
             }
             _ => {
                 let since = match of.told {
-                    Some(Range(Kind::Everywhere(since))) => Some(*since),
+                    Some(Range(Kind::Everywhere(since, _))) => Some(*since),
                     _ => None,
                 };
                 self.all = self.all.max(untold_until(since, (from, until)));
@@ -272,7 +272,7 @@ mod tests {
             let mut dice = dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut t = Trail::new(60, Frame(0), Presences::default());
             let members = if dice(3) == 0 { ALL.to_vec() } else { Vec::new() };
-            t.add(Frame(dice(50)), 0, Event::Reach { reach: Reach::Cells(1 + dice(3) as u8), members });
+            t.add(Frame(dice(50)), 0, Event::Reach { reach: Reach::Cells(1 + dice(3) as u32), members });
             let floors = [0; 3].map(|_| ORDINARY - 3 + dice(3) as i32);
             let mut place = [[0.0f64; 3]; 3];
             let mut now = 50;
@@ -325,9 +325,9 @@ mod tests {
                         continue;
                     }
                     // Of a cell alone, also between any two frames, and with what this player had left out or not.
-                    let (told, had) = (all.range(&ME).filter(|_| dice(3) > 0), 2 * dice(2) as u8);
+                    let (told, had) = (all.range(&ME).filter(|_| dice(3) > 0), 2 * dice(2) as u32);
                     let time = (since, Frame(since.0 + if dice(2) == 0 { dice(60) } else { dice(to + 1) }));
-                    let (of, beside) = ((&cube, false), dice(2) as u8);
+                    let (of, beside) = ((&cube, false), dice(2) as u32);
                     let is = t.others_near(of, beside, &[ME], (told, had), time);
                     let one_by_one = t.others_near_one_by_one(of, beside, &[ME], (told, had), time);
                     assert_eq!(is, one_by_one, "seed {seed}, {cube:?}, {time:?}, {beside} beside, had {had}");

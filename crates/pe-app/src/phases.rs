@@ -508,6 +508,18 @@ impl Replica for Timed<'_> {
         self.inner.modules()
     }
 
+    fn without_a_script(&self) -> Option<(Frame, bool)> {
+        self.inner.without_a_script()
+    }
+
+    fn scripts_not_built(&self) -> Vec<([u8; 32], Frame)> {
+        self.inner.scripts_not_built()
+    }
+
+    fn goes_on_without_them(&mut self, on: bool) {
+        self.inner.goes_on_without_them(on);
+    }
+
     fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
         self.inner.script_notes()
     }

@@ -814,8 +814,14 @@ mod tests {
     fn a_picture_goes_by_the_places_of_its_view() {
         let mut p = Presenter::new(DisplaySettings::default(), EffectSettings::default(), Environment::default(), 60);
         let me = Pos::at_chunk([3, 0, 0]).expect("a chunk");
-        let places =
-            pe_seams::ViewPlaces { me, ranged: true, around: 4, cells: Arc::default(), with_place: Arc::default() };
+        let places = pe_seams::ViewPlaces {
+            ends: Default::default(),
+            me,
+            ranged: true,
+            around: 4,
+            cells: Arc::default(),
+            with_place: Arc::default(),
+        };
         let part = Arc::new(FrameView { places: Some(places), ..(*view(1)).clone() });
         let local = LocalPresentation { display_time: HostTime::from_millis(100), hands: [None, None] };
         let edge = p.frame(&part, &local, &[]).scene.edge;

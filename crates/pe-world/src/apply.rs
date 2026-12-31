@@ -848,12 +848,12 @@ impl World {
                 return Err((None, Reason::NoPermission));
             }
             let at = work.settings_object();
-            let good = |(id, r): (ObjectId, &crate::components::SimRange)| Some(id) == at && r.reach().is_some();
+            let good = |(id, r): (ObjectId, &crate::components::SimRange)| Some(id) == at && r.valid();
             // In a part: everybody has the object with the settings, and one that isn't here was asked about at its own edit.
             if !work.store.iter::<crate::components::SimRange>().all(good) {
                 return Err((None, invalid()));
             }
-            // Where each has a part, nobody has the whole: every machine would take its own part for it.
+            // No domain that has ranges can be without them: what is far from somebody may be old. No limit is another thing, everybody everywhere.
             let whole = pe_seams::presence::Reach::Everything;
             if (self.in_parts() || self.sim_range() != whole) && work.sim_range() == whole {
                 return Err((None, invalid()));

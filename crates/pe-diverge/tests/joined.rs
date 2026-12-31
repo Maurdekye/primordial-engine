@@ -17,7 +17,7 @@ use pe_replica::replica::cells::Arrival;
 use pe_replica::replica::past::PastPart;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
 use pe_seams::agree::ChainHead;
-use pe_seams::noted::{Noted, made_on_both};
+use pe_seams::noted::{Noted, Span, made_on_both};
 use pe_seams::presence::walking::Walks;
 use pe_seams::presence::{Centres, ORDINARY};
 use pe_seams::returning::{Begins, LeavesOut, Newest, OpenWhy, Ran, Returns, SideHas, ToWorkOut, WorksOut};
@@ -304,22 +304,24 @@ struct Noticed {
     /// The stamp of an action that comes to both long after that, and before they notice anything: all since then is stepped again beside the running
     /// world, and the states of that are the newest from before the parting.
     late: Option<u64>,
+    /// From when on each has a range. What lies out of it stands still from then on: in a game players tell each other of that, and these machines don't.
+    ranges: u64,
 }
 
 impl Noticed {
     fn soon() -> Noticed {
-        Noticed { after: 100 - APART, cap: u64::MAX, late: None }
+        Noticed { after: 100 - APART, cap: u64::MAX, late: None, ranges: 2 }
     }
 
     /// As in a game.
     fn late() -> Noticed {
-        Noticed { after: 200, cap: 60, late: None }
+        Noticed { after: 200, cap: 60, late: None, ranges: 2 }
     }
 }
 
 /// The same where each lost the other one at a frame of its own.
 fn two_parted(
-    (parted, Noticed { after, cap, late }): ([u64; 2], Noticed),
+    (parted, Noticed { after, cap, late, ranges }): ([u64; 2], Noticed),
     lacks: [Option<CellKey>; 2],
     more: impl FnOnce(&mut World, MemberKey),
     did: impl FnOnce(&mut EntryBuilder, &mut EntryBuilder) -> [Vec<SignedEntry>; 2],
@@ -329,9 +331,10 @@ fn two_parted(
     more(&mut w, keys.key(0));
     let (a, b) = (keys.key(0), keys.key(1));
     let [mut by_a, mut by_b] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-    let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     // From 32 to 128 m, and from 64 to 160 m.
-    let both = [input(&mut by_a, 2, &stands(80.0)), input(&mut by_b, 2, &stands(112.0))];
+    let both = [input(&mut by_a, ranges, &stands(80.0)), input(&mut by_b, ranges, &stands(112.0))];
     let late = late.map(|f| push(&mut by_a, f, MINE, [0.0, 0.0, 0.5]));
     let apart = did(&mut by_a, &mut by_b);
     let last = apart.iter().flatten().map(|e| e.entry.stamp.0).max().unwrap_or_default();
@@ -1480,7 +1483,7 @@ fn a_place_that_nobody_has_from_before_somebody_came_there_comes_in_after_that()
     // Whoever goes farther than on foot says so, and does it once a second at most.
     let goes = |by: &mut EntryBuilder, f: u64, x: f64| {
         let centres = Centres::of(pos(x, 1.0), ORDINARY).expect("a place");
-        input(by, f, &Input::Present { centres, jumps: true })
+        input(by, f, &Input::Present { centres, jumps: true, angle: None })
     };
     const CAME: u64 = 140;
     let t = two_in(
@@ -1776,8 +1779,16 @@ fn whatever_was_moved_is_in_one_place_where_one_version_stays() {
 fn since_when_time_stands_is_the_same_on_both() {
     const SONG: u128 = 40;
     let scene = || {
-        let far = Input::Present { centres: Centres::of(pos(9_000.0, 1.0), ORDINARY).expect("a place"), jumps: true };
-        let back = Input::Present { centres: Centres::of(pos(112.0, 1.0), ORDINARY).expect("a place"), jumps: true };
+        let far = Input::Present {
+            centres: Centres::of(pos(9_000.0, 1.0), ORDINARY).expect("a place"),
+            jumps: true,
+            angle: None,
+        };
+        let back = Input::Present {
+            centres: Centres::of(pos(112.0, 1.0), ORDINARY).expect("a place"),
+            jumps: true,
+            angle: None,
+        };
         two_in(
             |w, k| {
                 w.create(oid(SONG), None, k, GENESIS).expect("made");
@@ -2086,6 +2097,8 @@ fn what_was_made_in_a_place_that_whoever_works_it_out_lacked_is_there() {
 enum Is {
     /// They are worked out.
     Again,
+    /// The same, and those as well in which only the second side did something: it gives no notes, and then the game fetches nothing from it (`share_out` in course.rs).
+    AllAgain,
     Mine,
     Theirs,
 }
@@ -2108,8 +2121,9 @@ fn goes_in_while(
     for (c, v) in sort(Frame(APART), STRIP, [&notes[0], &notes[1]]) {
         match v {
             Verdict::Same => {}
+            Verdict::From(Side::B) if is == Is::AllAgain => _ = cells.insert(c, Frame(APART)),
             Verdict::From(s) => drop(right.insert(c, usize::from(s == Side::B))),
-            Verdict::Again { from, .. } if is == Is::Again => {
+            Verdict::Again { from, .. } if matches!(is, Is::Again | Is::AllAgain) => {
                 cells.insert(c, from);
                 both.extend((c.level < ALL_FROM).then_some(c));
             }
@@ -2699,7 +2713,8 @@ fn what_a_crashed_game_had_is_worked_out_from_its_actions() {
     let who = t.keys.key(1);
     let acts: Vec<&SignedEntry> = t.apart[1].iter().collect();
     let were = Returns::where_they_were(&t.mine.r, &who, Frame(APART), &acts, None);
-    let cells: BTreeMap<CellKey, Frame> = were.present.iter().map(|(c, s)| (*c, s.from)).collect();
+    let first = |c: CellKey| (c, were.passed.times(&c).map(|s| s.from).min().expect("they were there"));
+    let cells: BTreeMap<CellKey, Frame> = were.passed.cells().map(first).collect();
     let mut entries = t.mine.source.entries.clone();
     entries.retain(|f, _| *f < Frame(APART));
     acts.iter().for_each(|e| entries.entry(e.entry.stamp).or_default().push((*e).clone()));
@@ -2770,7 +2785,8 @@ fn far_away_without_notes(how: &str, did: impl Fn(&mut EntryBuilder) -> Vec<Sign
     let acts: Vec<&SignedEntry> = t.apart[1].iter().collect();
     let were = Returns::where_they_were(&t.mine.r, &who, Frame(APART), &acts, None);
     let were = Returns::did_far_away(&t.mine.r, &who, Frame(APART), &acts, were);
-    assert!(were.present.iter().all(|(c, _)| !far.contains(c)), "{how}: they were never there");
+    let there = |c: &CellKey| were.passed.holds(c) || were.present.iter().any(|(k, _)| k == c);
+    assert!(!far.iter().any(there), "{how}: they were never there");
     let notes = [t.mine.noted(), were];
     let named = sort(Frame(APART), STRIP, [&notes[0], &notes[1]]);
     let again: Vec<Option<bool>> = far.iter().map(|c| Some(matches!(named.get(c)?, Verdict::Again { .. }))).collect();
@@ -2787,6 +2803,179 @@ fn far_away_without_notes(how: &str, did: impl Fn(&mut EntryBuilder) -> Vec<Sign
     };
     assert_eq!(of(&t.mine), of(&t.truth), "{how}");
     assert!(far.iter().all(|c| !t.mine.world().open().cells.contains_key(c)), "{how}: a guess");
+}
+
+/// (@chunks-reviewer) The second player did `did`, with a range of a cell on each side, and gives no notes: only that they were there is known, by their signed actions, and what they may have done something in. Once the
+/// return is in, and what counts as theirs has come from them, all that only they were near is as on their machine, to the last bit, wherever it is by then, and the rest as on one that had everything. That one is the first
+/// player's as well, and steps nothing where only the second one is. `more`: what else is in the world. `empty`: a place that `did_in` doesn't name, though something came into it. `ranges`: from when on they have one. As they part, both still have all of it as it is if
+/// that is then, and what falls goes on falling. What stands still for the first one before that goes on only once somebody comes there, a known limit.
+fn without_notes(
+    how: &str,
+    more: impl Fn(&mut World, MemberKey),
+    did: impl Fn(&mut EntryBuilder) -> Vec<SignedEntry>,
+    empty: Option<f64>,
+    ranges: u64,
+) {
+    let mut t = two_parted(
+        ([APART; 2], Noticed { ranges, ..Noticed::soon() }),
+        [None; 2],
+        |w, k| {
+            // One hangs in the air where only the second player is, so it falls, and one lies far from both.
+            for (n, x, y) in [(0, 150.0, 28.0), (1, 290.0, 0.25)] {
+                crate_in(w, k, oid(FAR + n), pos(x, y));
+            }
+            more(w, k);
+        },
+        |by_a, by_b| {
+            let [mine, _] = what_both_do(by_a, by_b);
+            [mine, did(by_b)]
+        },
+    );
+    let who = t.keys.key(1);
+    let acts: Vec<&SignedEntry> = t.apart[1].iter().collect();
+    let were = Returns::where_they_were(&t.mine.r, &who, Frame(APART), &acts, None);
+    let were = Returns::did_far_away(&t.mine.r, &who, Frame(APART), &acts, were);
+    if let Some(x) = empty {
+        let level = t.truth.world().places().cell(oid(THEIRS)).expect("it lies there").level;
+        let cell = pos(x, 0.25).cell(level).expect("in range");
+        assert!(!were.went_on().contains(&cell), "{how}: it tests nothing, the place is named");
+    }
+    let notes = [t.mine.noted(), were];
+    goes_in(&mut t, &notes, Is::AllAgain, false);
+    // As the game does with what is on its way.
+    let theirs: BTreeSet<CellKey> = {
+        let here = t.theirs.world().here();
+        t.mine.world().here().coming().iter().filter(|c| here.has(c)).copied().collect()
+    };
+    comes(&mut t, &theirs, false);
+    let f = t.mine.r.frame().0 + 60;
+    [&mut t.mine, &mut t.theirs, &mut t.truth].into_iter().for_each(|m| m.to(f));
+    // What the first one was near, or nobody.
+    let both = [1, LEFT, RIGHT, MINE, FAR + 1].map(oid);
+    let there = t.theirs.world();
+    let of: Vec<ObjectId> = there.store().objects().collect();
+    assert!(of.len() > both.len());
+    for x in of {
+        if ranges < APART && x == oid(FAR) {
+            continue;
+        }
+        // Where they jumped to, a place is woken beside the game, which these machines don't do.
+        if there.places().cell(x).is_some_and(|c| !there.here().has(&c)) {
+            continue;
+        }
+        let right = if both.contains(&x) { &t.truth } else { &t.theirs };
+        assert_eq!(t.mine.state(x), right.state(x), "{how}: {x:?}");
+    }
+    let extra: Vec<ObjectId> = t.mine.world().store().objects().filter(|x| !there.store().exists(*x)).collect();
+    assert_eq!(extra, [], "{how}");
+    let left: Vec<_> = t.mine.world().open().cells.keys().copied().collect();
+    assert!(left.is_empty(), "{how}: guesses at {left:?}");
+}
+
+/// A crate of half a metre.
+fn crate_in(w: &mut World, k: MemberKey, id: ObjectId, at: Pos) {
+    w.create(id, None, k, GENESIS).expect("made");
+    w.insert(id, Transform::at(at)).expect("placed");
+    w.insert(id, RigidBody { density: MASS / 0.125, ..RigidBody::default() }).expect("a body");
+    let shape = Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() };
+    w.insert(id, shape).expect("a shape");
+}
+
+/// Red with what they were near taken for all that they did: what fell stays in the air.
+#[test]
+fn whoever_gives_no_notes_counts_with_all_that_came_of_it() {
+    without_notes("only stood there, and something fell", |_, _| (), |_| Vec::new(), None, APART);
+    without_notes("made something in an empty place", |_, _| (), |b| vec![makes_at(b, 130, 110.0)], None, APART);
+    let goes = |b: &mut EntryBuilder| {
+        let centres = Centres::of(pos(280.0, 1.0), ORDINARY).expect("a place");
+        let there = input(b, 70, &Input::Present { centres, jumps: true, angle: None });
+        vec![there, makes_at(b, 130, 270.0)]
+    };
+    without_notes("went far away and made something there", |_, _| (), goes, None, APART);
+}
+
+/// (@chunks-reviewer, @engine-architect) Something of theirs comes from a place in which only they were into one where both were: thrown, or by itself, falling onto a slope as the two part and sliding down. Nobody
+/// names the place that it came to. It is there because the first place is worked out and not fetched, so whoever does it follows what leaves it. Red with it fetched ([`Is::Again`]): what was thrown there is nowhere.
+#[test]
+fn what_left_the_place_of_whoever_gives_no_notes_is_where_it_went() {
+    let throws = |b: &mut EntryBuilder| vec![push(b, 130, THEIRS, [-20.0, 5.0, 0.0])];
+    without_notes("threw something into an empty place", |_, _| (), throws, Some(112.0), APART - 2);
+    let slope = |w: &mut World, k: MemberKey| {
+        let id = oid(FAR + 2);
+        w.create(id, None, k, GENESIS).expect("made");
+        let (sin, cos) = std::f32::consts::FRAC_PI_8.sin_cos();
+        w.insert(id, Transform { rot: [0.0, 0.0, sin, cos], ..Transform::at(pos(130.0, 2.5)) }).expect("placed");
+        w.insert(id, RigidBody::STATIC_DEFAULT).expect("a body");
+        let shape = Collider { kind: shape_kind::BOX, size: [3.0, 0.1, 2.0], ..Collider::default() };
+        w.insert(id, shape).expect("a shape");
+        crate_in(w, k, oid(FAR + 3), pos(130.0, 28.0));
+    };
+    without_notes("something slid over by itself", slope, |_| Vec::new(), Some(112.0), APART);
+}
+
+/// A crate hangs in the air where time has stood still since before the two parted. The second player walks up to it while they are apart, so it falls, and gives no notes: its place is named, though nothing
+/// moved there as they parted, no action names it, and the replay follows nothing there. The same where no mark says that time stands. For what was made where nobody ever was: `scripts_stand.rs` of pe-replica. What rested
+/// isn't named. How it lies then isn't looked at here: such a place is woken beside the game, which these machines don't do. Red without the places in which something goes on, and with all that lies in their range.
+#[test]
+fn what_hung_where_time_stood_still_is_named_though_whoever_came_gives_no_notes() {
+    // With a mark that says that time stands there, and without one.
+    [true, false].into_iter().for_each(hung_is_named);
+}
+
+/// One hangs in the air far from both, and one rests where both are, and not near where they came in.
+fn hangs_and_rests(w: &mut World, k: MemberKey) {
+    for (n, x, y) in [(10, 300.0, 28.0), (11, 110.0, 0.25)] {
+        crate_in(w, k, oid(FAR + n), pos(x, y));
+    }
+}
+
+/// The first player has a range, and whoever gives no notes was everywhere: what hung in the air far from the first one, whose machine only has it as it was, fell for them. Red with only their range looked at, which they have none of.
+#[test]
+fn what_went_on_far_away_counts_for_whoever_was_everywhere_and_gives_no_notes() {
+    let hung = oid(FAR + 10);
+    let t = two_in(
+        |w, k| {
+            hangs_and_rests(w, k);
+        },
+        what_both_do,
+    );
+    let were = Noted { everywhere: vec![Span::new(Frame(APART), None)], ..Noted::default() };
+    let did = Returns::did_far_away(&t.mine.r, &t.keys.key(1), Frame(APART), &[], were);
+    let world = t.mine.world();
+    let named = [hung, oid(FAR + 11)].map(|x| did.went_on().contains(&world.places().cell(x).expect("a place")));
+    assert_eq!(named, [true, false], "{:?}", did.guessed);
+}
+
+fn hung_is_named(was_left: bool) {
+    let hung = oid(FAR + 10);
+    let arrives = |b: &mut EntryBuilder| {
+        let centres = Centres::of(pos(300.0, 1.0), ORDINARY).expect("a place");
+        vec![input(b, 130, &Input::Present { centres, jumps: true, angle: None })]
+    };
+    let t = two_in(
+        |w, k| {
+            hangs_and_rests(w, k);
+            if was_left {
+                let cell = w.places().cell(hung).expect("it lies there");
+                w.stands_from(&[cell], 0);
+            }
+        },
+        |by_a, by_b| {
+            let [mine, _] = what_both_do(by_a, by_b);
+            [mine, arrives(by_b)]
+        },
+    );
+    let lies = |m: &Machine| m.world().store().world_transform(hung).expect("it is there").pos;
+    // Until both signed where they are, everybody was everywhere, and it fell for a frame or two.
+    assert!((lies(&t.mine) - pos(300.0, 28.0)).length() < 0.1, "it hangs for the first one: {:?}", lies(&t.mine));
+    let who = t.keys.key(1);
+    let acts: Vec<&SignedEntry> = t.apart[1].iter().collect();
+    let were = Returns::where_they_were(&t.mine.r, &who, Frame(APART), &acts, None);
+    let were = Returns::did_far_away(&t.mine.r, &who, Frame(APART), &acts, were);
+    let places = t.mine.world();
+    let of = |x: ObjectId| places.places().cell(x).expect("it lies there");
+    let named = [hung, oid(FAR + 11)].map(|x| were.went_on().contains(&of(x)));
+    assert_eq!(named, [true, false], "{was_left}: the one that hung, and not the one that rested");
 }
 
 fn far_edit(b: &mut EntryBuilder, f: u64, op: impl Fn(Target) -> Op) -> SignedEntry {
@@ -2877,7 +3066,11 @@ fn what_somebody_did_to_what_another_one_made_counts_though_nobody_noted_it() {
 fn an_edit_for_the_last_frame_there_is_stops_nobody() {
     let mut wild = Vec::new();
     let t = two_who(|_, by_b| {
-        let jumps = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: true };
+        let jumps = |x| Input::Present {
+            centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"),
+            jumps: true,
+            angle: None,
+        };
         let (ordinary, place) = (makes_at(by_b, 130, 420.0), input(by_b, 140, &jumps(500.0)));
         wild = [u64::MAX / 2, u64::MAX - 1, u64::MAX].map(|f| makes_at(by_b, f, 460.0)).to_vec();
         // And that they jump somewhere else then, twice.
@@ -2927,8 +3120,11 @@ fn whoever_did_nothing_more_was_where_they_stood() {
     assert!(world.presences().range(&who).is_none(), "no time runs because of them");
     let were = Returns::where_they_were(&t.mine.r, &who, Frame(APART), &[], None);
     let stood = world.places().cell(oid(THEIRS)).expect("it lies where only they were");
-    let since = were.present.iter().find(|(c, _)| *c == stood).map(|(_, s)| (s.from, s.to));
-    assert_eq!(since, Some((Frame(APART), None)), "{:?}", were.present);
+    let since: Vec<_> = were.passed.times(&stood).map(|s| (s.from, s.to)).collect();
+    assert_eq!(since, [(Frame(APART), None)]);
+    // And it counts as theirs, since something lies there.
+    let did = Returns::did_far_away(&t.mine.r, &who, Frame(APART), &[], were);
+    assert!(did.happened.iter().any(|(c, ..)| *c == stood) && did.gives(&stood));
 }
 
 /// A third player is still away while the two are put together. When they come back they need the time since their parting as both made it: the states
@@ -3061,7 +3257,11 @@ fn a_box_that_slides_on_into_the_next_place_is_there_for_whoever_has_only_that()
         w.insert(oid(slides), RigidBody { density: MASS / 0.125, ..free }).expect("a body");
     };
     let mut t = two_in(more, |by_a, by_b| {
-        let goes = Input::Present { centres: Centres::of(pos(150.0, 1.0), ORDINARY).expect("a place"), jumps: true };
+        let goes = Input::Present {
+            centres: Centres::of(pos(150.0, 1.0), ORDINARY).expect("a place"),
+            jumps: true,
+            angle: None,
+        };
         let a = vec![push(by_a, 80, slides, [6.4, 0.0, 0.0]), input(by_a, 180, &goes)];
         [a, vec![push(by_b, 84, slides, [6.4, 0.0, 0.0])]]
     });
@@ -3307,7 +3507,8 @@ fn what_went_with_the_first_edit_isn_t_taken_out_with_the_second() {
     let keys = TestKeys::new(7, 2);
     let w = genesis(&keys);
     let [mut by_a, mut guest] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-    let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     let there = [input(&mut by_a, 2, &stands(80.0)), input(&mut guest, 2, &stands(112.0))];
     let make = |x, parent| {
         let rows = vec![Row::of(&Transform::at(pos(x, 3.0)))];
@@ -3343,7 +3544,8 @@ fn what_was_counted_before_a_place_was_worked_out_stays_counted() {
     let keys = TestKeys::new(7, 2);
     let w = genesis(&keys);
     let [mut by_a, mut guest] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-    let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     let there = [input(&mut by_a, 2, &stands(90.0)), input(&mut guest, 2, &stands(104.0))];
     let make = |x, parent| {
         let rows = vec![Row::of(&Transform::at(pos(x, 3.0)))];
@@ -3383,7 +3585,8 @@ fn what_guests_made_is_known_from_the_first_edit_on() {
     let keys = TestKeys::new(7, 2);
     let w = genesis(&keys);
     let [mut by_a, mut guest] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-    let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     let make =
         |x| Op::Create { new: 0, parent: Target::Root, index: None, rows: vec![Row::of(&Transform::at(pos(x, 3.0)))] };
     let mut m = Machine::new(&w, keys.key(0));
@@ -3413,7 +3616,8 @@ fn what_is_written_down_stays_as_little_as_it_was() {
     let keys = TestKeys::new(7, 2);
     let w = genesis(&keys);
     let [mut by_a, mut guest] = [0, 1].map(|n| EntryBuilder::new(&keys, n));
-    let stands = |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false };
+    let stands =
+        |x| Input::Present { centres: Centres::of(pos(x, 1.0), ORDINARY).expect("a place"), jumps: false, angle: None };
     let mut m = Machine::new(&w, keys.key(0));
     m.source.add(&input(&mut by_a, 2, &stands(80.0)));
     m.source.add(&input(&mut guest, 2, &stands(112.0)));
@@ -3467,8 +3671,11 @@ fn what_writing_everything_down_costs() {
         for all in [false, true] {
             let mut by = EntryBuilder::new(&keys, 0);
             let mut m = Machine::new(&w, keys.key(0));
-            let there =
-                Input::Present { centres: Centres::of(pos(80.0, 1.0), ORDINARY).expect("a place"), jumps: false };
+            let there = Input::Present {
+                centres: Centres::of(pos(80.0, 1.0), ORDINARY).expect("a place"),
+                jumps: false,
+                angle: None,
+            };
             m.source.add(&input(&mut by, 2, &there));
             for k in 0..240u64 {
                 let (f, x) = (120 + 15 * k, 50.0 + (k % 60) as f64);

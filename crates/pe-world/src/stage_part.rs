@@ -41,6 +41,10 @@ pub trait Others: Send + Sync {
     fn runs_as_guess(&self, _id: ObjectId) -> bool {
         false
     }
+    /// Whether nobody hears from `who` now, so that the others go on without them.
+    fn is_silent(&self, _who: &MemberKey) -> bool {
+        false
+    }
     /// The places within `radius` metres of `centre` of which the same holds. [`Self::around`] doesn't count those.
     fn guess_around(&self, _centre: Pos, _radius: f32) -> Vec<CellKey> {
         Vec::new()

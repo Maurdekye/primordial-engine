@@ -29,7 +29,8 @@ use pe_seams::presence::walking::{
     Came, CellAsk, Gave as Gives, LinkCounts, Making, MayBeOld, Newly, NotTaken, Says, Sees, Walks, Wanted, Zone,
 };
 use pe_seams::presence::{
-    Centres, Event, GROUND, Going, Lack as Lacking, Loading, ORDINARY, Presences, Range, Reach, Trail, Untold, Whom,
+    Centres, Event, GROUND, Going, Lack as Lacking, Loading, ORDINARY, Presences, Range, Reach, SMALL, Trail, Untold,
+    Whom,
 };
 use pe_seams::quick::QuickMap;
 use pe_seams::returning::{OldIs, OldPlace};
@@ -67,8 +68,8 @@ const ANSWERS_FOR: Duration = Duration::from_millis(8);
 /// So many places at least are gone into for one answer, however long they take.
 const LEAST_AT_ONCE: usize = 16;
 /// How many cells of the range's border are wanted with it, and kept, on every side.
-pub(crate) const WANTED: u8 = pe_seams::presence::RING;
-const KEPT: u8 = 2;
+pub(crate) const WANTED: u32 = pe_seams::presence::RING;
+const KEPT: u32 = 2;
 /// How long somebody is waited for who says nothing when they're asked for a cell in which they aren't themselves. After that it goes on without
 /// them, or one who never says anything would keep every place that nobody has from beginning, and every older copy in doubt.
 const SAYS_NOTHING: Duration = Duration::from_secs(10);
@@ -120,6 +121,8 @@ const _: () = assert!(CAME_FOR as f64 > 2.0 * pe_seams::holding::TAKE_OVER_S);
 const ONCE_MORE: Duration = Duration::from_secs(5);
 /// How soon what was worked out with other actions than this machine has is asked for again.
 const UNLIKE: Duration = Duration::from_secs(2);
+/// How often the log says of looks that would have had no end, or that went into too many cubes, that there were more.
+const LOOKS_AGAIN: Duration = Duration::from_secs(60);
 /// How long two have to be apart before anything is done about it, how long an answer is waited for then, and how long all of it
 /// may take.
 const MEND_AFTER: Duration = Duration::from_secs(pe_seams::tie::STANDS_S);
@@ -575,13 +578,13 @@ fn in_boxes(starts: Vec<Start>) -> Vec<Start> {
         }
     }
     for a in 0..3 {
-        let others = |(c, size): &(CellKey, [u8; 3])| {
+        let others = |(c, size): &(CellKey, [u32; 3])| {
             let (mut c, mut size) = (*c, *size);
             (c.c[a], size[a]) = (0, 0);
             (c, size)
         };
         boxes.sort_unstable_by_key(|b| (others(b), b.0.c[a]));
-        let mut joined: Vec<(CellKey, [u8; 3])> = Vec::new();
+        let mut joined: Vec<(CellKey, [u32; 3])> = Vec::new();
         for b in boxes {
             match joined.last_mut() {
                 Some(last)
@@ -666,6 +669,12 @@ pub struct Walking {
     aim: Option<Aim>,
     /// Whether something around the player wasn't here at the last look, or may be old.
     lacks: bool,
+    /// How many looks would have had no end ([`Looked::no_end`]), and when the log said so last.
+    no_end: u64,
+    no_end_said: Option<HostTime>,
+    /// The same of those that went into too many cubes ([`Sees::too_many`]).
+    too_many: u64,
+    too_many_said: Option<HostTime>,
     /// Nothing is asked for just now ([`Walking::wait`]).
     waits: bool,
     /// What waits until its frame has been stepped again.
@@ -1059,7 +1068,17 @@ struct Now<'a> {
     /// What came of each question about a cell, or with `true` about a cube with all in it, by its frame. A look goes over the same ones two to five times, first
     /// around the player and then further out, and nothing that these answers go by changes while it does. It is gone with the look.
     asked: Asked,
+    looked: Looked,
     own: Option<ByItself<'a>>,
+}
+
+/// What a look says of itself afterwards.
+#[derive(Default)]
+struct Looked {
+    /// Somebody who is everywhere would have gone on below the smallest cells around them, and so down to the smallest there are ([`Now::wants`]).
+    no_end: std::cell::Cell<bool>,
+    /// [`Sees::too_many`].
+    too_many: std::cell::Cell<Option<CellKey>>,
 }
 
 type Asked = std::cell::RefCell<QuickMap<(CellKey, Frame, bool), bool>>;
@@ -1084,8 +1103,24 @@ impl Now<'_> {
 }
 
 impl Sees for Now<'_> {
+    /// Whoever is everywhere wants every cell there is, and that has no end. So they look after what is around them ([`near`]), and after what is in doubt, wherever it is. Else a
+    /// cube that may have something old in it, by what is known of cubes, was gone into down to the smallest there are, with none of them old by itself: the game stood still for good, and
+    /// kept each of them in memory ([`Self::once`]).
     fn wants(&self, cell: &CellKey) -> bool {
-        self.loading.wants(cell)
+        let is_everywhere = || self.loading.presences.range(&self.loading.who).is_some_and(Range::is_everywhere);
+        let is_near =
+            || self.zone.holds(cell) || self.doubt.are_in(cell) || self.loading.alone.iter().any(|(c, _)| c == cell);
+        let wants = self.loading.wants(cell) && (!is_everywhere() || is_near());
+        // What is in doubt by itself further down leads there with an end.
+        let above = || CellKey { level: cell.level + 1, c: cell.c.map(|v| v >> 1) };
+        if !wants && cell.level < self.zone.floor() && is_everywhere() && !self.doubt.are_in(&above()) {
+            self.looked.no_end.set(true);
+        }
+        wants
+    }
+
+    fn too_many(&self, cube: &CellKey) {
+        self.looked.too_many.set(Some(*cube));
     }
 
     fn zone(&self) -> &Zone {
@@ -1162,12 +1197,24 @@ impl Sees for Around<'_, '_> {
     fn alone(&self) -> &[(CellKey, bool)] {
         &self.alone
     }
+
+    fn too_many(&self, cube: &CellKey) {
+        self.of.too_many(cube);
+    }
 }
 
 /// Those of `doubt` that are here in any world ([`pe_world::walk::ALL_FROM`]), the largest first. None of them is ever lacking, so they are asked for by name: with a box of
 /// 2 km two players differed until the end, since what was decided was never fetched (batch 487).
 fn large_in(doubt: &BTreeSet<CellKey>) -> impl Iterator<Item = CellKey> + '_ {
     doubt.iter().rev().copied().take_while(|c| c.level >= pe_world::walk::ALL_FROM)
+}
+
+/// Those of `doubt` that no look gets to from the largest cubes of its `zone`: a player who is everywhere may differ from somebody anywhere, and hears of it by [`Mend`]. They are asked for by name, too,
+/// the largest first and [`MOST`] at a time.
+fn far_in(doubt: &BTreeSet<CellKey>, zone: &Zone) -> Vec<CellKey> {
+    let top = pe_world::walk::ALL_FROM - 1;
+    let up = |c: &CellKey| CellKey { level: top, c: c.c.map(|v| v >> (top - c.level).min(127)) };
+    doubt.iter().rev().filter(|c| c.level <= top && !zone.holds(&up(c))).take(MOST).copied().collect()
 }
 
 /// How far the looks go one after the other, past what a player stands on or could touch next, where one for everything doesn't find it all.
@@ -1229,13 +1276,16 @@ impl Place {
     fn now<'a>(&'a self, by: &By<'a>) -> Option<Now<'a>> {
         let &By { me, takes, present, as_of, trail, far, alone, apart, doubt, own } = by;
         let range = self.all.range(&me)?;
-        let Reach::Cells(n) = self.all.reach() else { return None };
-        let zone = Zone { centres: range.centres()?.clone(), cells: n + WANTED };
+        let zone = match (self.all.reach(), range.centres()) {
+            (Reach::Everything, _) => return None,
+            (Reach::Cells(n), Some(centres)) => Zone { centres: centres.clone(), cells: n + WANTED },
+            _ => near(self.at)?,
+        };
         let (at, velocity, presences) = (self.at, self.velocity, &self.all);
         let loading = Loading { who: me, at, velocity, takes, frame: present, presences, trail, far, alone };
         let untold = trail.untold(&me, presences, present);
-        let (fresh, asked) = (self.fresh, Asked::default());
-        Some(Now { loading, zone, trail, present, fresh, as_of, apart, doubt, untold, asked, own })
+        let (fresh, asked, looked) = (self.fresh, Asked::default(), Looked::default());
+        Some(Now { loading, zone, trail, present, fresh, as_of, apart, doubt, untold, asked, looked, own })
     }
 }
 
@@ -1248,8 +1298,19 @@ fn read_from(read: &mut Frame, horizon: Option<Frame>, present: Frame, hz: u32) 
 
 /// The player's range and what lies around it, of which the cells are wanted.
 fn wanted_zone(s: &Step<'_>, all: &Presences) -> Option<Zone> {
-    let Reach::Cells(n) = all.reach() else { return None };
-    Some(Zone { centres: all.range(&s.me)?.centres()?.clone(), cells: n + WANTED })
+    let range = all.range(&s.me)?;
+    match (all.reach(), range.centres()) {
+        (Reach::Everything, _) => None,
+        (Reach::Cells(n), Some(centres)) => Some(Zone { centres: centres.clone(), cells: n + WANTED }),
+        _ => near(s.at?),
+    }
+}
+
+/// What somebody who is everywhere looks after by themselves: what lies around the place where they are. All that is farther away comes by the exchange
+/// ([`crate::exchange`]), and nobody goes through all there is with every look.
+fn near(at: Pos) -> Option<Zone> {
+    let Reach::Cells(n) = Reach::NEAR else { return None };
+    Some(Zone { centres: Centres::of(at, SMALL)?, cells: n + WANTED })
 }
 
 /// Since when `who` has this cell, because they are there or are linked to it.
@@ -2780,7 +2841,7 @@ impl Walking {
         // said so. Whoever goes by the state alone sees only the frame it is from.
         if let (Some(frame), Some(n)) = (newest, &own)
             && let Some(range) = s.all.range(&s.me).filter(|r| r.signed_at() <= frame)
-            && self.renewed.as_ref().is_none_or(|(at, f, all)| Some(at) != range.centres() || !all && frame > *f)
+            && self.renewed.as_ref().is_none_or(|(at, f, all)| *at != n.zone.centres || !all && frame > *f)
         {
             let untold = trail.untold(&s.me, s.all, frame);
             let right = |c: &CellKey, since: Frame, within: bool| {
@@ -2792,7 +2853,7 @@ impl Walking {
             let (moved, all) = walks.renew(frame, &n.zone, &Newly::Ring(range), &right);
             self.counts.renewed += moved as u64;
             // With a guess left out it is looked again, once for each frame that is stated.
-            self.renewed = range.centres().map(|at| (at.clone(), frame, all));
+            self.renewed = Some((n.zone.centres.clone(), frame, all));
         }
         let near = |n: &Now<'_>, lacks: &[CellAsk]| lacks.iter().any(|c| n.loading.is_near(&c.cell));
         let looks = |n: &Now<'_>| lacks(n, |sees| walks.lacks(sees, MOST));
@@ -2802,6 +2863,28 @@ impl Walking {
         }
         self.lacks_near = own.as_ref().is_some_and(|(lacks, n)| near(n, lacks));
         let theirs = aim.filter(|_| from.is_some()).map(|n| (looks(&n), n));
+        for (_, n) in own.iter().chain(&theirs) {
+            if n.looked.no_end.get() {
+                self.no_end += 1;
+                if self.no_end_said.is_none_or(|at| s.now >= at.plus(LOOKS_AGAIN)) {
+                    self.no_end_said = Some(s.now);
+                    self.said.push(format!(
+                        "regions: a look around this player, who is everywhere, ended at the smallest cells around them, {} times so far: a cube may have something old in it with no cell in it that is",
+                        self.no_end
+                    ));
+                }
+            }
+            if let Some(c) = n.looked.too_many.get() {
+                self.too_many += 1;
+                if self.too_many_said.is_none_or(|at| s.now >= at.plus(LOOKS_AGAIN)) {
+                    self.too_many_said = Some(s.now);
+                    self.said.push(format!(
+                        "regions: a look around this player went into too many cubes, {} times so far, and asks for the rest whole, from {c:?} on",
+                        self.too_many
+                    ));
+                }
+            }
+        }
         self.lacks_near |= theirs.as_ref().is_some_and(|(lacks, n)| near(n, lacks));
         // However much is still lacking further off.
         let ready = theirs.as_ref().is_some_and(|(lacks, n)| !near(n, lacks));
@@ -2814,7 +2897,10 @@ impl Walking {
         self.held.as_of_one_frame(own.is_none());
         let Some(((mut lacks, sees), frame)) = own.or(there.zip(from)) else { return };
         let large: Vec<CellKey> = large_in(&self.doubt).collect();
-        lacks.extend(large.iter().map(|&cell| CellAsk { cell, within: false, have: None }));
+        // Of a player with a range nothing out there is wanted.
+        let is_everywhere = s.all.range(&s.me).is_some_and(Range::is_everywhere);
+        let far = if is_everywhere { far_in(&self.doubt, &sees.zone) } else { Vec::new() };
+        lacks.extend(large.iter().chain(&far).map(|&cell| CellAsk { cell, within: false, have: None }));
         let mut asks = walks.with_own(frame, &sees.zone, lacks);
         asks.retain(|a| !self.held.has(a));
         let guesses = walks.guesses(frame, &sees.zone, &asks);
@@ -5066,11 +5152,7 @@ impl Walking {
         let other = self.apart_since.iter().find(due).map(|(m, _)| *m);
         if self.mending.is_none() {
             let Some(other) = other else { return };
-            let Some((centres, Reach::Cells(n))) =
-                s.all.range(&s.me).and_then(Range::centres).map(|c| (c.clone(), s.all.reach()))
-            else {
-                return;
-            };
+            let (Some(range), true) = (s.all.range(&s.me), s.all.reach() != Reach::Everything) else { return };
             let since = differ::since(&held, settled, |f| with(f).contains(&other)).unwrap_or(newest);
             // One's own part first, from the last frame that all stated alike.
             match self.differ.work_out_again(settled, s.now, replica, &*agree) {
@@ -5094,8 +5176,17 @@ impl Walking {
                 }
             }
             self.counts.mends += 1;
-            let linked = crate::mending::linked(s.all, &s.me, &other);
-            let mend = Mend::new(other, Zone { centres, cells: n }, pe_world::walk::ALL_FROM - 1, linked);
+            let mend = match (s.all.reach(), range.centres()) {
+                (Reach::Cells(cells), Some(centres)) => {
+                    let linked = crate::mending::linked(s.all, &s.me, &other);
+                    Mend::new(other, Zone { centres: centres.clone(), cells }, pe_world::walk::ALL_FROM - 1, linked)
+                }
+                // Both are everywhere, so they may differ anywhere.
+                _ => {
+                    let world = crate::api::snapshot_of(&*replica);
+                    Mend::everywhere(other, world.map(|w| w.top_cubes()).unwrap_or_default())
+                }
+            };
             let at = pe_seams::tie::decides_at(since, s.hz, every);
             self.mending = Some(Apart { mend, at, asked: None, votes: None, until: s.now.plus(MEND_WITHIN) });
         }
@@ -6334,7 +6425,7 @@ mod tests {
     /// What is empty goes out in as few boxes as there are sides, and none twice. Red with each cell by itself.
     #[test]
     fn empty_places_are_told_of_in_boxes() {
-        let empty = |c: [i128; 3], size: [u8; 3]| Start::Empty { lowest: CellKey { level: ORDINARY, c }, size };
+        let empty = |c: [i128; 3], size: [u32; 3]| Start::Empty { lowest: CellKey { level: ORDINARY, c }, size };
         let copy = Start::Copy { cell: cell(9), copy: Copied { hash: Hash([1; 32]), step: 5 } };
         let side: Vec<Start> = (0..25).map(|i| empty([7, i % 5 - 2, i / 5 - 2], [1; 3])).collect();
         let mut all = side.clone();
@@ -6344,7 +6435,7 @@ mod tests {
         let widest = pe_world::presence::WIDEST;
         let of = |s: &Start| if let Start::Empty { size, .. } = s { size[0] } else { 0 };
         let got = in_boxes(long);
-        assert!(got.iter().all(|s| of(s) <= widest) && got.iter().map(|s| u32::from(of(s))).sum::<u32>() == 40);
+        assert!(got.iter().all(|s| of(s) <= widest) && got.iter().map(of).sum::<u32>() == 40);
     }
 
     /// Nobody had these when they were asked for at 900. Whoever comes there after that is asked once more before this player's own goes in,
@@ -6655,6 +6746,82 @@ mod tests {
             "new enough to go there, 3.3 s ago or not"
         );
         assert_eq!(doubts_at(&about_to_be, 699, 820), (true, true, false));
+    }
+
+    /// (The games without a limit of batch 1437) Whoever is everywhere, and has been all along, has no old cell, but by what is known of cubes each of them may have something old in it: so both are asked of
+    /// more and more cubes, down to the smallest there are. A look ends all the same, after the few thousand cells around the player, and still finds what is in doubt far from them. Red with every
+    /// cell wanted, and with what is in doubt far away left out.
+    #[test]
+    fn a_look_ends_for_whoever_is_everywhere() {
+        struct Counts<'a>(&'a Now<'a>, std::cell::Cell<usize>);
+        impl Sees for Counts<'_> {
+            fn wants(&self, cell: &CellKey) -> bool {
+                self.1.set(self.1.get() + 1);
+                assert!(self.1.get() < 50_000, "it goes down to {cell:?}");
+                self.0.wants(cell)
+            }
+            fn zone(&self) -> &Zone {
+                self.0.zone()
+            }
+            fn doubts(&self, cell: &CellKey, since: Frame) -> bool {
+                self.0.doubts(cell, since)
+            }
+            fn doubts_in(&self, cube: &CellKey, since: Frame) -> bool {
+                self.0.doubts_in(cube, since)
+            }
+            fn apart(&self, cube: &CellKey) -> bool {
+                self.0.apart(cube)
+            }
+        }
+        let mut t = Trail::new(60, Frame(0), Presences::default());
+        t.add(Frame(0), 0, Event::Reach { reach: Reach::All, members: vec![ME, A] });
+        let (present, none) = (Frame(900), BTreeMap::new());
+        // By the world they went on at 500, as after a return. The trail knows of no time in which they were gone.
+        let mut all = t.at(present);
+        all.leave(&ME);
+        all.sign(ME, Centres::of(at(16.0), ORDINARY).expect("a place"), true, Frame(500), 60).expect("they are there");
+        let place = Place { at: at(16.0), velocity: Offset([0.0; 3]), all, fresh: 0 };
+        let top = CellKey { level: pe_world::walk::ALL_FROM - 1, c: [0; 3] };
+        let far = cell(9);
+        for in_doubt in [vec![], vec![far]] {
+            let mut world = pe_world::World::new(1, pe_world::BlobStore::default());
+            world.set_here(pe_world::here::Here::of_whole([top], 1, Frame(100)));
+            let doubt: BTreeSet<CellKey> = in_doubt.iter().copied().collect();
+            let (apart, doubt) = (&none, &Doubts::of(&doubt));
+            let by = By {
+                me: ME,
+                takes: 0.1,
+                present,
+                as_of: present,
+                trail: &t,
+                far: &[],
+                alone: &[],
+                apart,
+                doubt,
+                own: None,
+            };
+            let now = place.now(&by).expect("I am somewhere");
+            assert!(place.all.range(&ME).expect("I am there").is_everywhere());
+            let smallest = CellKey { level: -40, c: [1 << 44; 3] };
+            assert!(
+                [top, smallest].iter().all(|c| now.doubts_in(c, Frame(100)) && !now.doubts(c, Frame(100))),
+                "it tests nothing: {:?}",
+                [top, smallest].map(|c| (now.doubts_in(&c, Frame(100)), now.doubts(&c, Frame(100))))
+            );
+            let sees = Counts(&now, std::cell::Cell::new(0));
+            let asks: Vec<CellKey> = world.lacks(&sees, MOST).into_iter().map(|a| a.cell).collect();
+            assert_eq!(asks, in_doubt, "after {} cells", sees.1.get());
+        }
+    }
+
+    /// (@chunks-reviewer) What is in doubt so far away that a look doesn't get there is asked for by name, and nothing that a look finds is. Red with none of them named.
+    #[test]
+    fn what_is_in_doubt_very_far_away_is_asked_for_by_name() {
+        let zone = near(at(16.0)).expect("a place");
+        let small = CellKey { level: ORDINARY - 2, c: [1 << 40, 0, 0] };
+        let doubt = [cell(1), cell(9), cell(1 << 30), cell(-(1 << 30)), small].into();
+        let far = far_in(&doubt, &zone);
+        assert_eq!(far, [cell(1 << 30), cell(-(1 << 30)), small]);
     }
 
     /// (@physics-2) A place that is in doubt without what lies in it is asked for alone, and the smaller ones in it only where they are in doubt themselves. One that is in doubt with all in it is asked for so. Red with

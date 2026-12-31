@@ -15,7 +15,9 @@ use pe_logic::runtime::Settings;
 use pe_replica::logic::LogicRunner;
 use pe_replica::mock::MockClock;
 use pe_replica::{PeWorld, ReplicaConfig, ReplicaImpl};
+use pe_seams::noted::{Noted, Span};
 use pe_seams::presence::{Centres, ORDINARY};
+use pe_seams::returning::Returns;
 use pe_seams::test_util::{EntryBuilder, TestKeys};
 use pe_seams::{
     Class, DomainId, EntrySource, Frame, Hash, HostTime, ObjectId, Offset, Outcome, Pos, Replica, SignedEntry, SimRate,
@@ -191,7 +193,7 @@ impl Game {
     /// Player `m` is at `site` from this frame on.
     fn stands(&mut self, m: usize, f: u64, site: u32) -> SignedEntry {
         let centres = Centres::of(pos(middle(site), 3.0), ORDINARY).expect("a place");
-        let input = Input::Present { centres, jumps: f > 2 };
+        let input = Input::Present { centres, jumps: f > 2, angle: None };
         self.by[m].next(Class::Input, Frame(f), Bytes::from(input.encode()))
     }
 
@@ -288,6 +290,60 @@ fn a_script_stands_where_nobody_is_and_catches_up_a_minute_once() {
                 assert_eq!(g.counts(HERE) + lost, stayed.counts(HERE), "tells: {tells}, back at {back}");
             }
         }
+    });
+}
+
+/// Whoever left comes back while the others don't hear them, and gives no notes: their script ran there, though it didn't as the two parted. Where they were besides, something without one lies, and nothing is said of
+/// that. Red without the places in which something with a script lies.
+#[test]
+fn where_a_script_is_counts_for_whoever_came_there_and_gives_no_notes() {
+    big_stack(|| {
+        let mut g = Game::new(true);
+        g.goes(400);
+        g.to(GOES + 60);
+        let from = Frame(GOES + 40);
+        let who = TestKeys::new(5, 2).key(0);
+        // Not sooner: a second has to pass between two jumps.
+        let comes = g.stands(0, GOES + 70, HOME);
+        let acts = [&comes];
+        let were = Returns::where_they_were(&g.r, &who, from, &acts, None);
+        let did = Returns::did_far_away(&g.r, &who, from, &acts, were);
+        let world = g.r.world().world();
+        let named = [HERE, NEVER].map(|x| did.went_on().contains(&world.places().cell(oid(x)).expect("a place")));
+        assert_eq!(named, [true, false], "{:?}", did.guessed);
+        // The other one was everywhere, and this machine's player is far away.
+        let were = Noted { everywhere: vec![Span::new(from, None)], ..Noted::default() };
+        let did = Returns::did_far_away(&g.r, &TestKeys::new(5, 2).key(1), from, &[], were);
+        let named = [HERE, NEVER].map(|x| did.went_on().contains(&world.places().cell(oid(x)).expect("a place")));
+        assert_eq!(named, [true, false], "everywhere: {:?}", did.guessed);
+    });
+}
+
+/// The same of a crate that was made in the air where nobody has ever been, so it has never moved: it falls as soon as somebody comes. Red with only what had a speed.
+#[test]
+fn what_was_made_in_the_air_counts_for_whoever_came_there_and_gives_no_notes() {
+    big_stack(|| {
+        let mut g = Game::new(true);
+        let body = RigidBody { kind: body_kind::DYNAMIC, density: 500.0, ..RigidBody::DYNAMIC_DEFAULT };
+        let shape = Collider { kind: shape_kind::BOX, size: [0.25; 3], ..Collider::default() };
+        let at = pos(middle(AWAY - 1), 28.0);
+        let rows = vec![Row::of(&Transform::at(at)), Row::of(&body), Row::of(&shape)];
+        let make = edit(vec![Op::Create { new: 0, parent: Target::Root, index: None, rows }]);
+        let make = g.by[1].next(Class::Edit, Frame(10), make);
+        let e = &make.entry;
+        let made = ObjectId::created(e.line, e.author, e.chain, e.seq, 0);
+        g.know(make);
+        g.to(50);
+        let from = Frame(40);
+        let who = TestKeys::new(5, 2).key(0);
+        let comes = g.stands(0, 45, AWAY);
+        let acts = [&comes];
+        let were = Returns::where_they_were(&g.r, &who, from, &acts, None);
+        let did = Returns::did_far_away(&g.r, &who, from, &acts, were);
+        let world = g.r.world().world();
+        assert_eq!(world.store().world_transform(made).expect("it is there").pos, at, "it hangs, and never moved");
+        let named = [made, oid(NEVER)].map(|x| did.went_on().contains(&world.places().cell(x).expect("a place")));
+        assert_eq!(named, [true, false], "{:?}", did.guessed);
     });
 }
 

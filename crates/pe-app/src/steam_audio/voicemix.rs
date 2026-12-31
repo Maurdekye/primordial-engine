@@ -351,6 +351,7 @@ mod tests {
             away: false,
         };
         let places = pe_seams::ViewPlaces {
+            ends: Default::default(),
             me: Pos::ORIGIN,
             ranged: true,
             around: 2,

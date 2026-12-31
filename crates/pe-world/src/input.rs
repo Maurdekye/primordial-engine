@@ -84,8 +84,9 @@ pub enum Input {
     Clear { maker: MemberKey },
     /// Where the author is, so what they have in range (3.5b): the cell they are in, for every level they take part in. By a
     /// jump, if `jumps`: they didn't go there. In a world that is there whole for everybody it is refused (`Invalid`), and so
-    /// is a place nobody gets to in that time without a jump, and a second jump within a second.
-    Present { centres: pe_seams::presence::Centres, jumps: bool },
+    /// is a place nobody gets to in that time without a jump, and a second jump within a second. `angle`: how small something may look to them, if they chose that
+    /// themselves, thousandths of a degree, 0 for no limit; `None` goes by the domain's ([`crate::components::SimRange::angle`]), whatever that is by then.
+    Present { centres: pe_seams::presence::Centres, jumps: bool, angle: Option<u16> },
     /// What the author knows of the end of somebody who is gone (3.5b): the last word on them follows from everybody's.
     Gone(crate::presence::Gone),
     /// Cells that begin without their real state, since nobody in the session has it, or one that the author has after all.
@@ -299,8 +300,22 @@ impl R<'_> {
                 Input::SetName { body, name: self.take(n)?.to_vec() }
             }
             TAG_PRESENT => {
-                let jumps = self.flag()?;
-                Input::Present { centres: pe_seams::presence::Centres::decode(&mut self.b)?, jumps }
+                let flags = self.u8()?;
+                if flags > 3 {
+                    return None;
+                }
+                let angle = match flags & 2 {
+                    0 => None,
+                    _ => Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?)),
+                };
+                if angle.is_some_and(|a| u32::from(a) > pe_seams::presence::Reach::MOST_ANGLE) {
+                    return None;
+                }
+                Input::Present {
+                    centres: pe_seams::presence::Centres::decode(&mut self.b)?,
+                    jumps: flags & 1 != 0,
+                    angle,
+                }
             }
             TAG_GONE => Input::Gone(crate::presence::Gone::decode(&mut self.b)?),
             TAG_STARTED => Input::Started(crate::presence::Started::decode(&mut self.b)?),
@@ -483,9 +498,10 @@ impl Input {
                 w.u8(name.len().min(255) as u8);
                 w.raw(name);
             }
-            Input::Present { centres, jumps } => {
+            Input::Present { centres, jumps, angle } => {
                 w.u8(TAG_PRESENT);
-                w.u8(u8::from(*jumps));
+                w.u8(u8::from(*jumps) | u8::from(angle.is_some()) << 1);
+                angle.iter().for_each(|a| w.raw(&a.to_le_bytes()));
                 centres.encode(&mut w.0);
             }
             Input::Gone(g) => {
@@ -849,7 +865,13 @@ impl World {
             Input::Uninvite { key } => self.invite_input(e.author, key, false, &mut notes, &mut fp),
             Input::SetName { body, name } => self.name_input(e.author, body, &name, &mut notes, &mut fp),
             Input::Clear { maker } => self.clear_input(frame, e.author, entry.id(), maker, &mut fp),
-            Input::Present { centres, jumps } => self.present_input(frame, e.author, centres, jumps),
+            Input::Present { centres, jumps, angle } => {
+                let done = self.present_input(frame, e.author, centres, jumps);
+                if done.is_ok() {
+                    self.present.at.choose(e.author, angle);
+                }
+                done
+            }
             Input::Gone(g) => self.gone_input(frame, e.author, g),
             Input::Started(s) => self.started_input(frame, e.author, s),
             Input::Linked { cells } => self.link_input(frame, e.author, &cells),

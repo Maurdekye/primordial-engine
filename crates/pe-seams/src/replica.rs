@@ -1788,6 +1788,21 @@ pub trait Replica: Send {
         Vec::new()
     }
 
+    /// (Regions) From which frame on the world here lacks what a script did that this machine hasn't built, if it does, and whether its build has failed for good. From there on nothing is stated here, and everything is
+    /// given on as a guess.
+    fn without_a_script(&self) -> Option<(Frame, bool)> {
+        None
+    }
+
+    /// (Regions) The scripts that run in the world here though this machine's build of them failed, by asset, each with the frame it starts in.
+    fn scripts_not_built(&self) -> Vec<([u8; 32], Frame)> {
+        Vec::new()
+    }
+
+    /// (Regions) From now on this machine's world counts as it is, without what those did: it is a version of its own that nobody else goes by. Or no longer so: what has counted by then still does, and whatever isn't built here
+    /// from then on is waited for again.
+    fn goes_on_without_them(&mut self, _on: bool) {}
+
     /// What its runner says about the scripts of its last live step, this machine's and never world state: each
     /// active script it didn't run, with why in a sentence (its module isn't held here, or it won't bind and why), and
     /// each script's last fault with its system and fault, where the world keeps only the frame and the code (logic.md

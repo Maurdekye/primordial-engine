@@ -40,6 +40,9 @@ pub struct Version {
     pub removed: Vec<ObjectId>,
 }
 
+/// Scripts by their assets, each with what players call it: whoever hears of one may have a world that never had it.
+pub type Scripts = BTreeMap<[u8; 32], String>;
+
 /// A place as somebody kept it, from the domain's file or another member, in which time has stood still since: what
 /// [`crate::BuildPlace`] makes ([`crate::Sealed`]). All its cells were come to at the same frame.
 #[derive(Clone)]
@@ -369,11 +372,11 @@ pub trait Returns {
         Some(Box::new(|| Some(noted)))
     }
     /// Of somebody whose notes nobody gives: all where they were from `from` on, by their own actions `acts` that are held back here, in the order of
-    /// their chain, and by what is in `known`: where everybody was whose actions have an effect here. It names more than there was: whatever lies
-    /// there may have changed.
+    /// their chain, and by what is in `known`: where everybody was whose actions have an effect here ([`Noted::passed`], [`Noted::everywhere`]). It names more than there was, and doesn't say what they
+    /// may have done there ([`Self::did_far_away`]).
     fn where_they_were(&self, who: &MemberKey, from: Frame, acts: &[&SignedEntry], known: Option<&Trail>) -> Noted;
     /// `were`, as [`Self::where_they_were`] gives it, and with it what `who` did from `from` on in places where they weren't: an edit counts from any distance. That is among what happened, and not among
-    /// where they were present. `acts`: all that is held back here, of others too, since one of theirs may be about what somebody else made. It costs the more the more of these there are.
+    /// where they were present. It also says where they may have done something at all, since that isn't all where they were. `acts`: all that is held back here, of others too, since one of theirs may be about what somebody else made. It costs the more the more of these there are.
     fn did_far_away(&self, who: &MemberKey, from: Frame, acts: &[&SignedEntry], were: Noted) -> Noted {
         let _ = (who, from, acts);
         were

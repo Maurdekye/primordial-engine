@@ -2332,13 +2332,12 @@ joinable server. no more join codes"), with U4 (manual IP, favourites and LAN on
   thread). A change made while this machine is behind waits, for as long as the session runs, and its line says so
   ("LAN and VPN only: turning it off…"). A newer change of the same setting takes its place. One that was sent, with no
   answer in time, is followed until the world shows it, and sent again after 10 s if the world doesn't show it by then.
-- **How far things are there** (regions; world-model.md 3.5b) is a section of its own after Access, "Distance", in a game that has
-  such domains: **Near** (2 cells), **Far** (4) and **Everything**, one row with a sentence for each (`sessions_page::range_says`).
-  It is an ordinary edit of `SimRange` on `/World settings`, an admin's only, and counts for everybody in the domain. In a domain
-  that is all there "Everything" is that. In one that runs with a range it is the widest one, about 250 m for ordinary things, and
-  the row's sentence says that the whole domain is there once everybody has left and it's opened again. While things around the
-  player are still on their way, the sentence is "More is on its way." Another number of cells, set by an agent, is shown as one,
-  with none of the three marked. A home keeps its range in `domain.toml` (`range = 2`); without the line it is whole.
+- **How small something may look before it is gone** (regions; world-model.md 3.5b) is a section of its own after Access, "Distance", in a game that has
+  such domains: **1°**, **0.5°**, **0.25°**, **0.1°**, **0°** for no limit, and **Other…**, which opens a box for any angle from 0 to 15 degrees: it has the keyboard, in VR the in-game one, and
+  Enter sets it. One row, "Smallest size shown", with the marked button at the one that fits, and a sentence for it (`sessions_page::range_says`), which says that far away time stands
+  still only where the range that follows from the angle isn't the whole domain. While things around the player are still on their way, the sentence is "More is on its way."
+  It is an ordinary edit of `SimRange` on `/World settings`, an admin's only, and counts for everybody in the domain, also while it runs. A home keeps it in `domain.toml`
+  (`angle = 1000`, thousandths of a degree). Without the line it is from before there was one, and has no limit. `range = 2`, in cells, is how builds before v0.4.0 wrote it, and still reads.
 - **A home carries its own browsable** (`home::Settings::browsable` in `domain.toml`, 4.1a): a home this machine opens
   takes the file's value as its first admin edit when the world's differs (`address::carry_browsable`). The home's
   saver writes the world's value back into the file on each change, from the moment that carry-over ends (the world

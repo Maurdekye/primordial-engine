@@ -772,12 +772,13 @@ fn lies_in(inner: &CellKey, outer: &CellKey) -> bool {
 /// How long a cell that was fetched for another player stays here for them, after they last asked.
 const FOR_THEM: Duration = Duration::from_secs(30);
 
-/// The cells that are here for a player who arrives at `at`, in a domain where things are there so many cells far: as if they had
-/// signed that they are there. `None` if that is no place in the world.
-pub(super) fn first_zone(at: Pos, cells: u32) -> Option<Zone> {
+/// The cells that are here for a player who arrives at `at`, in a domain in which something is gone once it looks that small: as if they had
+/// signed that they are there. `None` if that is no place in the world, or if they would be everywhere.
+pub(super) fn first_zone(at: Pos, angle: u32) -> Option<Zone> {
+    let pe_seams::presence::Reach::Cells(cells) = pe_seams::presence::Reach::of_angle(angle) else { return None };
     let going = Going { at, speed: 0.0, scale: 1.0 };
     let centres = going.signs(None, Frame(0), pe_seams::SimRate::DEFAULT.hz())?;
-    Some(Zone { centres, cells: u8::try_from(cells).ok()?.saturating_add(crate::walking::WANTED) })
+    Some(Zone { centres, cells: cells + crate::walking::WANTED })
 }
 
 /// Whether the home's file gets a table of contents, and with it gives places and stores those of others: where members send each other only

@@ -142,6 +142,8 @@ struct News {
     refuses: u32,
     /// Two never had a cell together.
     elsewhere: bool,
+    /// What it has only as a copy at a frame.
+    copies: BTreeMap<u64, Vec<pe_seams::ObjectId>>,
 }
 
 impl Passed for News {
@@ -156,6 +158,9 @@ impl Passed for News {
     }
     fn both(&self, _: &MemberKey, _: Frame) -> Option<Vec<pe_seams::ObjectId>> {
         self.both.then(Vec::new)
+    }
+    fn left_out(&self, at: Frame) -> Vec<pe_seams::ObjectId> {
+        self.copies.get(&at.0).cloned().unwrap_or_default()
     }
     fn from(&self) -> Frame {
         Frame(self.from)
@@ -1052,6 +1057,37 @@ fn what_is_told_or_heard_late_is_stated_again() {
     assert!(said(&mut n, Some(55)).is_empty(), "of no frame it has stated");
 }
 
+/// What this member had only as a copy at a frame, and so left out of what it stated, has come for real, though its world is as it was: that frame alone is stated anew, once. The same if something has
+/// become a copy. Not a frame of which it doesn't know any more where things were. Red with only the state's root looked at: nothing settled past such a frame for ten seconds.
+#[test]
+fn what_was_left_out_as_a_copy_is_stated_once_it_is_none_any_more() {
+    let mut n = telling();
+    n.replica.parts = [(18, 1), (36, 2), (54, 3)].into();
+    let news = |n: &mut Node, at: u64, copies: &[u128]| {
+        let is = copies.iter().map(|x| pe_seams::ObjectId::from_u128(*x)).collect();
+        n.replica.news.as_mut().expect("news").copies.insert(at, is);
+    };
+    n.replica.news.as_mut().expect("news").both = true;
+    news(&mut n, 36, &[7]);
+    let said = |n: &mut Node| {
+        n.tick(1);
+        n.log().into_iter().filter(|l| l.starts_with("state (") || l.starts_with("withdraw")).collect::<Vec<_>>()
+    };
+    let mut first = said(&mut n);
+    first.extend(said(&mut n));
+    assert_eq!(first, ["state (18, 18, 1, 1)", "state (36, 36, 2, 1)", "state (54, 54, 3, 1)"]);
+    assert!(said(&mut n).is_empty(), "nothing has changed");
+    news(&mut n, 36, &[]);
+    assert_eq!(said(&mut n), ["state (36, 36, 2, 1)"]);
+    assert!(said(&mut n).is_empty(), "once");
+    news(&mut n, 18, &[8, 9]);
+    assert_eq!(said(&mut n), ["state (18, 18, 1, 1)"]);
+    assert!(said(&mut n).is_empty(), "once");
+    n.replica.news.as_mut().expect("news").forgot = vec![18];
+    news(&mut n, 18, &[]);
+    assert!(said(&mut n).is_empty(), "it doesn't know any more where things were then");
+}
+
 /// Somebody was too far behind for too long and can't say any more where things were at some frames. One of them they have stated, and the
 /// others see it otherwise now: the next statement says that it can't be put right. One they haven't is left out. The later ones are stated all the same, and say from where
 /// on this one can still say anything, going by the first alone: nobody has a word of the other. Nor is it said of a frame that holds
@@ -1743,7 +1779,7 @@ fn a_gap_since_the_state_that_came_is_noticed() {
         (Centres::of(at(16.0), ORDINARY).expect("a place"), at(16.0).cell(ORDINARY).expect("a level"));
     let mut b = EntryBuilder::new(&keys, 0);
     let mut acting = Acting::default();
-    let goes = pe_world::Input::Present { centres: centres.clone(), jumps: true }.encode();
+    let goes = pe_world::Input::Present { centres: centres.clone(), jumps: true, angle: None }.encode();
     let mut all = vec![b.next(Class::Input, Frame(41), Bytes::from(goes))];
     for f in [50, 55, 60] {
         let places = acting.before(&centres, [cell]).expect("near");

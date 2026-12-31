@@ -1011,17 +1011,14 @@ pub fn set_states_parts(on: bool) {
     pe_api::names::offer_range(on);
 }
 
-/// (Regions) What a new domain starts with, in cells: [`Reach::NEAR`](pe_seams::presence::Reach::NEAR), also a small one (the user's
-/// default); 0, all of it, in a game that states no parts.
-pub fn new_range() -> u32 {
+/// (Regions) How small something may look in a new domain: [`Reach::NEW_ANGLE`](pe_seams::presence::Reach::NEW_ANGLE), also in a small one (the user's
+/// default); `None`, without ranges, in a game that states no parts.
+pub fn new_range() -> Option<u32> {
     range_of_new(states_parts())
 }
 
-pub(crate) fn range_of_new(parts: bool) -> u32 {
-    match pe_seams::presence::Reach::NEAR {
-        pe_seams::presence::Reach::Cells(n) if parts => n.into(),
-        _ => 0,
-    }
+pub(crate) fn range_of_new(parts: bool) -> Option<u32> {
+    parts.then_some(pe_seams::presence::Reach::NEW_ANGLE)
 }
 
 /// (Regions, step 5) Whether members then also send each other only what concerns the other. Only with this is whoever comes back after a
@@ -1268,13 +1265,13 @@ pub(crate) mod tests {
         let home = Params { preset: preset::Preset::Home, home_access: Some(Default::default()), ..alone.clone() };
         let (home, _, at_home) = Genesis::ball_pit(&home, clock(), runner()).expect("a home");
         // Another world with a range of its own is no home.
-        let ranged = pe_world::preset::HomeAccess { range: 2, ..Default::default() };
+        let ranged = pe_world::preset::HomeAccess { angle: Some(2_000), ..Default::default() };
         let ranged = Params { home_access: Some(ranged), ..alone.clone() };
         let (g, _, node) = Genesis::ball_pit(&ranged, clock(), runner()).expect("with a range");
         use pe_seams::presence::Reach;
         assert!(g.world().expect("its world").sim_range() == Reach::NEAR);
         // The built-ins have the home's preset and a range, and are nobody's home.
-        let built = pe_world::preset::HomeAccess { range: 2, only_range: true, ..Default::default() };
+        let built = pe_world::preset::HomeAccess { angle: Some(2_000), only_range: true, ..Default::default() };
         let built = Params { preset: preset::Preset::Home, home_access: Some(built), ..alone.clone() };
         let (built, _, at_built) = Genesis::ball_pit(&built, clock(), runner()).expect("the built-ins");
         let before = Params { preset: preset::Preset::Home, home_access: None, ..alone.clone() };

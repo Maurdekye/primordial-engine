@@ -2,25 +2,25 @@
 //! of them came into it or left it so, with the cells of its lights and sounds: what the views tell whoever draws and sounds
 //! ([`pe_seams::ViewPlaces`]).
 //!
-//! - **Everybody holds the whole domain.** A view has what would be in range of its player if they stood still where they are
-//!   ([`Near`]): not what is worked out here, or small things would vanish beside whoever runs. It is this machine's matter alone:
+//! - **Everybody holds the whole domain.** A view has what looks at least as wide to its player as the domain's angle says, across its whole width
+//!   ([`Places::width`]), and what this machine works out for them: whatever is drawn moves. It is this machine's matter alone:
 //!   nothing of it is in the state or told to anybody.
-//! - **What is in stays a cell longer than it takes to come in,** so nothing at the edge comes and goes.
+//! - **A thing comes in at 105 % of the angle and goes at the angle itself,** so nothing at the limit comes and goes.
 //! - **Their own body, what their hands hold and all that hangs below** is always in, however small it is.
 //! - **By what is there, not by what happened.** An object came or left with its place if the world had it at the last view and has
 //!   it now, and only one of the two shows it. So a step that is stepped again tells nothing twice, and what is made or deleted is
 //!   never among them.
 //! - **They go into the view and out of it in portions** ([`crate::arriving`]). Until their turn the view leaves them as they are.
-//! - **It costs what changed,** and as the player gets to another cell, the cells that this puts in or out and that hold anything:
-//!   never what there is. Where much moves at once, the view is built anew from the cells that are near.
-//! - Without a range, and as long as nobody is there to see it, a view has everything, and nothing is done for it.
+//! - **It costs what changed,** what lies in the cells that come into the player's range or leave it, and as they walk the few things whose limit they come near: each thing says how far
+//!   they can go before it has to be looked at again. Never what there is, but for once as they come into a domain.
+//! - Without an angle, and as long as nobody is there to see it, a view has everything, and nothing is done for it.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use pe_core::coords::{CellKey, MAX_LEVEL};
-use pe_seams::presence::{Centres, Going, Reach};
-use pe_seams::{Frame, ObjectId, Pos, ViewObject, ViewObjects, ViewPlaces};
+use pe_seams::presence::{Going, ORDINARY, Reach};
+use pe_seams::{Frame, MemberKey, ObjectId, Pos, ViewObject, ViewObjects, ViewPlaces};
 use pe_world::World;
 use pe_world::components::Player;
 use pe_world::places::{CELLS_PER_SIZE, Places};
@@ -41,6 +41,24 @@ pub(crate) struct Eye {
     pub scale: f64,
     /// Their body, and what their hands hold.
     pub own: Vec<ObjectId>,
+    /// Who they are: only what this machine works out for them is in. `None` for nobody.
+    pub me: Option<MemberKey>,
+}
+
+impl Eye {
+    fn scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 }
+    }
+}
+
+/// So many cells that nothing is ever at the end of them.
+const FAR_AROUND: u32 = 1 << 20;
+/// How much larger than the angle something looks as it comes in: 105 %.
+const COMES_IN: f64 = 1.05;
+
+/// Whole millimetres, rounded down: rather looked at too soon.
+fn millimetres(m: f64) -> u64 {
+    (m * 1_000.0) as u64
 }
 
 #[derive(Default)]
@@ -48,10 +66,13 @@ pub(crate) struct ByPlace {
     arriving: Arriving,
     /// What the last view went by; `None`: it had everything.
     near: Option<Near>,
+    is_ranged: bool,
     /// What the last views put in or took out.
     lately: VecDeque<(Frame, Vec<ObjectId>)>,
     with_place: Arc<BTreeSet<ObjectId>>,
     cells: Arc<BTreeMap<ObjectId, CellKey>>,
+    /// [`ViewPlaces::ends`], for the same objects.
+    ends: Arc<BTreeMap<ObjectId, f32>>,
     /// The most things that ever waited.
     pub most: usize,
     pub eye: Eye,
@@ -60,46 +81,169 @@ pub(crate) struct ByPlace {
 /// What is near a player, in one state of the world.
 struct Near {
     places: Places,
-    centres: Centres,
-    /// How many cells next to theirs are in range on every side.
-    around: u8,
+    /// Which cells are worked out here for them, on every level; before they signed any, those that they'd have if they stood still where they are.
+    here: Here,
+    /// Where they are, and how far they have gone since this began, m.
+    at: Pos,
+    gone: f64,
+    /// The angle under which something is no longer drawn, thousandths of a degree across its whole width.
+    angle: u32,
     /// The things that are always in, with all that hangs below them.
     own: BTreeSet<ObjectId>,
-    /// The things just past the range that are still in.
-    stays: BTreeSet<ObjectId>,
+    /// All others that are in.
+    seen: BTreeSet<ObjectId>,
+    /// How far they have to have gone, mm, before each thing may come in or go: so whoever stands still looks at none that doesn't move, and whoever walks only at what is near the limit.
+    due: BTreeSet<(u64, ObjectId)>,
+    when: BTreeMap<ObjectId, u64>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Far {
-    InRange,
-    /// In the one row of cells around it.
-    JustPast,
-    Away,
+/// The cells whose things are worked out here.
+#[derive(Clone, PartialEq)]
+enum Here {
+    All,
+    /// From this level up, on each from the lowest to the highest coordinates.
+    Cells(i32, Vec<([i128; 3], [i128; 3])>),
+}
+
+impl Here {
+    /// Those of `me` in `w`, who is at `at`; `None` where that is no place.
+    fn of(w: &World, me: Option<&MemberKey>, at: Pos, scale: f64) -> Option<Here> {
+        let all = w.presences();
+        if let Some(range) = me.and_then(|m| all.range(m)) {
+            if range.is_everywhere() {
+                return Some(Here::All);
+            }
+            let spans = (range.floor()..=MAX_LEVEL).map(|l| range.span(l)).collect::<Option<Vec<_>>>()?;
+            return Some(Here::Cells(range.floor(), spans));
+        }
+        let Reach::Cells(around) = w.sim_range() else { return Some(Here::All) };
+        let centres = Going { at, speed: 0.0, scale }.centres(None)?;
+        let around = i128::from(around);
+        let on = |l| centres.at(l).map(|c| (c.c.map(|x| x - around), c.c.map(|x| x + around)));
+        Some(Here::Cells(centres.floor(), (centres.floor()..=MAX_LEVEL).map(on).collect::<Option<Vec<_>>>()?))
+    }
+
+    fn on(&self, level: i32) -> Option<&([i128; 3], [i128; 3])> {
+        let Here::Cells(floor, spans) = self else { return None };
+        spans.get(usize::try_from(level.checked_sub(*floor)?).ok()?)
+    }
+
+    fn holds(&self, c: &CellKey) -> bool {
+        self.all_in(c, c.level)
+    }
+
+    /// Whether every cell of the level `l` in the cube `c` is among them.
+    fn all_in(&self, c: &CellKey, l: i32) -> bool {
+        let span = cells_along(c, l);
+        *self == Here::All
+            || self.on(l).is_some_and(|(lo, hi)| (0..3).all(|a| span[a].0 >= lo[a] && span[a].1 <= hi[a]))
+    }
+
+    /// Whether none of them is.
+    fn none_in(&self, c: &CellKey, l: i32) -> bool {
+        let span = cells_along(c, l);
+        *self != Here::All && self.on(l).is_none_or(|(lo, hi)| (0..3).any(|a| span[a].1 < lo[a] || span[a].0 > hi[a]))
+    }
+
+    fn floor(&self) -> i32 {
+        match self {
+            Here::All => pe_core::coords::MIN_LEVEL,
+            Here::Cells(floor, _) => *floor,
+        }
+    }
+
+    /// The things of `w` that lie in a cell which only one of the two has. It costs the cubes at the ends of the two and what lies there.
+    fn others(&self, was: &Here, w: &World) -> BTreeSet<ObjectId> {
+        if self == was {
+            return BTreeSet::new();
+        }
+        let floor = self.floor().min(was.floor());
+        let differ = |level: &i32| self.on(*level) != was.on(*level) || (*self == Here::All) != (*was == Here::All);
+        let levels: Vec<i32> = (floor..=MAX_LEVEL).filter(differ).collect();
+        let meets = |c: &CellKey| {
+            c.level > MAX_LEVEL
+                || levels
+                    .iter()
+                    .take_while(|l| **l <= c.level)
+                    .any(|&l| !(self.all_in(c, l) && was.all_in(c, l) || self.none_in(c, l) && was.none_in(c, l)))
+        };
+        let now = w.cells_now();
+        let cells = now.cells_for(&meets, &|c| self.holds(c) != was.holds(c));
+        now.things_in(&cells.into_iter().map(|c| (c, false)).collect::<Vec<_>>())
+    }
 }
 
 impl Near {
-    /// What `w` has near `eye`, who had `was` near them; `None` where they have everything.
-    fn new(w: &World, eye: &Eye, was: Option<&Near>) -> Option<Near> {
+    /// What `w` has near `eye`; `None` where they have everything. It costs all there is, once.
+    fn new(w: &World, eye: &Eye) -> Option<Near> {
         // The cells that hold anything are only known where the state's root goes by them.
-        let Reach::Cells(around) = w.sim_range() else { return None };
         let at = eye.at.filter(|_| w.goes_by_cell())?;
-        let scale = if eye.scale.is_finite() && eye.scale > 0.0 { eye.scale } else { 1.0 };
-        // Past the end of the space they keep the cells they had.
-        let had = was.map(|n| &n.centres);
-        let centres = Going { at, speed: 0.0, scale }.centres(had).or_else(|| had.cloned())?;
-        let places = w.places();
-        let own = eye.own.iter().filter_map(|x| places.home(*x)?.thing).collect();
-        Some(Near { places, centres, around, own, stays: BTreeSet::new() })
+        let angle = w.drawn_from()?;
+        let here = Here::of(w, eye.me.as_ref(), at, eye.scale())?;
+        let (seen, due, when) = Default::default();
+        let mut near = Near { places: w.places(), here, at, gone: 0.0, angle, own: BTreeSet::new(), seen, due, when };
+        near.own = near.own_of(eye);
+        let all: Vec<ObjectId> = near.places.things().collect();
+        all.into_iter().for_each(|t| near.look(w, t));
+        Some(near)
     }
 
-    fn far(&self, c: &CellKey) -> Far {
-        let Some(at) = self.centres.at(c.level) else { return Far::Away };
-        let cells = (0..3).map(|a| c.c[a].abs_diff(at.c[a])).max().unwrap_or(0);
-        match cells.checked_sub(u128::from(self.around)) {
-            None | Some(0) => Far::InRange,
-            Some(1) => Far::JustPast,
-            Some(_) => Far::Away,
+    fn own_of(&self, eye: &Eye) -> BTreeSet<ObjectId> {
+        eye.own.iter().filter_map(|x| self.places.home(*x)?.thing).collect()
+    }
+
+    /// How far away something so wide is no longer drawn, m.
+    fn limit(&self, width: f64) -> f64 {
+        width / (f64::from(self.angle) / 1_000.0).to_radians()
+    }
+
+    /// How far from the player a lamp or a sound `x` is out: before its thing goes, wherever in that it is.
+    fn out_at(&self, w: &World, x: ObjectId) -> Option<f32> {
+        let width = self.places.width(w, self.places.home(x)?.thing?);
+        Some((self.limit(width) / COMES_IN - width / 2.0).max(0.0) as f32)
+    }
+
+    /// Looks whether `t` is in now, and notes when it has to be looked at again.
+    fn look(&mut self, w: &World, t: ObjectId) {
+        if let Some(at) = self.when.remove(&t) {
+            self.due.remove(&(at, t));
         }
+        let Some((is, for_m)) = self.is_seen(w, t) else {
+            self.seen.remove(&t);
+            return;
+        };
+        if is {
+            self.seen.insert(t);
+        } else {
+            self.seen.remove(&t);
+        }
+        if for_m.is_finite() {
+            let at = millimetres(self.gone + for_m.max(0.0));
+            self.when.insert(t, at);
+            self.due.insert((at, t));
+        }
+    }
+
+    /// Whether `t` is in, by its angle and by whether this machine works out what lies there; and how far the player can go before that may be otherwise. It comes in at 105 % of the angle and goes at the
+    /// angle itself, so nothing at the limit comes and goes. `None` for no such thing.
+    fn is_seen(&self, w: &World, t: ObjectId) -> Option<(bool, f64)> {
+        let thing = self.places.thing(t)?;
+        // Whatever comes into their range or leaves it is looked at then.
+        if !self.here.holds(&thing.cell) {
+            return Some((false, f64::INFINITY));
+        }
+        let Some(at) = thing.at.as_ref() else { return Some((true, f64::INFINITY)) };
+        let far = self.at.dist2(&at.pos).sqrt();
+        let (least, most) = self.places.width_between(w, t).map(|(a, b)| (self.limit(a), self.limit(b)))?;
+        if far <= least / COMES_IN {
+            return Some((true, least - far));
+        }
+        if far > most {
+            return Some((false, far - most / COMES_IN));
+        }
+        let limit = self.limit(self.places.width(w, t));
+        let is = far <= if self.seen.contains(&t) { limit } else { limit / COMES_IN };
+        Some((is, if is { limit - far } else { far - limit / COMES_IN }))
     }
 
     /// Whether `t`, a thing of this state, is theirs or hangs below something that is.
@@ -110,12 +254,7 @@ impl Near {
 
     /// Whether the view has `t`, a thing of this state.
     fn has(&self, t: ObjectId) -> bool {
-        let Some(thing) = self.places.thing(t) else { return false };
-        match self.far(&thing.cell) {
-            Far::InRange => true,
-            Far::JustPast => self.stays.contains(&t) || self.is_own(t),
-            Far::Away => self.is_own(t),
-        }
+        self.seen.contains(&t) || self.places.thing(t).is_some() && self.is_own(t)
     }
 
     /// Whether the view has `x`, as far as this goes: what lies in no place is in.
@@ -123,30 +262,11 @@ impl Near {
         self.places.home(x).and_then(|h| h.thing).is_none_or(|t| self.has(t))
     }
 
-    /// Whether every cell of the level `l` in the cube `c` is in range.
-    fn whole_in_range(&self, c: &CellKey, l: i32) -> bool {
-        let r = i128::from(self.around);
-        let span = cells_along(c, l);
-        self.centres.at(l).is_some_and(|m| (0..3).all(|a| span[a].0 >= m.c[a] - r && span[a].1 <= m.c[a] + r))
-    }
-
-    /// Whether every one of them is past the row of cells around the range.
-    fn whole_away(&self, c: &CellKey, l: i32) -> bool {
-        let r = i128::from(self.around) + 1;
-        let span = cells_along(c, l);
-        self.centres.at(l).is_none_or(|m| (0..3).any(|a| span[a].1 < m.c[a] - r || span[a].0 > m.c[a] + r))
-    }
-
-    /// All that is near in `w`, in id order. It costs that and what lies in no place, never what there is.
+    /// All that is near in `w`, in id order. It costs that and what lies in no place.
     fn all(&self, w: &World) -> Vec<ObjectId> {
-        let floor = self.centres.floor();
-        let meets = |c: &CellKey| c.level > MAX_LEVEL || (floor..=c.level).any(|l| !self.whole_away(c, l));
-        let now = w.cells_now();
-        let cells = now.cells_for(&meets, &|c| self.far(c) != Far::Away);
-        let things = now.things_in(&cells.into_iter().map(|c| (c, false)).collect::<Vec<_>>());
         let mut out: BTreeSet<ObjectId> = self.places.nowhere().collect();
-        for t in things.into_iter().filter(|t| self.has(*t)) {
-            out.extend(self.parts(w, t));
+        for t in &self.seen {
+            out.extend(self.parts(w, *t));
         }
         let (mut own, mut next) = (BTreeSet::new(), self.own.iter().copied().collect::<Vec<_>>());
         while let Some(x) = next.pop() {
@@ -158,76 +278,72 @@ impl Near {
         out.into_iter().collect()
     }
 
-    /// The things of `w` that lie in a cell which is farther or nearer for one of the two than for the other.
-    fn elsewhere_than(&self, was: &Near, w: &World) -> BTreeSet<ObjectId> {
-        if self.centres == was.centres && self.around == was.around {
-            return BTreeSet::new();
-        }
-        let floor = self.centres.floor().min(was.centres.floor());
-        let differ = |level: &i32| self.around != was.around || self.centres.at(*level) != was.centres.at(*level);
-        let levels: Vec<i32> = (floor..=MAX_LEVEL).filter(differ).collect();
-        let meets = |c: &CellKey| {
-            if c.level > MAX_LEVEL {
-                return true;
-            }
-            levels.iter().take_while(|l| **l <= c.level).any(|&l| {
-                let inside = |n: &Near| n.whole_in_range(c, l);
-                let apart = |n: &Near| n.whole_away(c, l);
-                !(inside(self) && inside(was) || apart(self) && apart(was))
-            })
-        };
-        let now = w.cells_now();
-        let cells = now.cells_for(&meets, &|c| self.far(c) != was.far(c));
-        now.things_in(&cells.into_iter().map(|c| (c, false)).collect::<Vec<_>>())
-    }
+    /// Goes on to `w`, seen by `eye`. What the view has of it now and hadn't before, and the other way round, of what is there in both states; with `true` for what came. `None` where it has to be
+    /// begun anew: they have everything now, or the angle is another.
+    ///
+    /// It costs what changed, what came into their range or left it, and on foot the things whose limit they come near.
+    fn follow(&mut self, w: &World, eye: &Eye) -> Option<BTreeMap<ObjectId, bool>> {
+        let at = eye.at.filter(|_| w.goes_by_cell() && w.drawn_from() == Some(self.angle))?;
+        // Past the end of the space they keep the cells they had.
+        let here = Here::of(w, eye.me.as_ref(), at, eye.scale()).unwrap_or_else(|| self.here.clone());
+        let mut look = here.others(&self.here, w);
+        self.here = here;
+        self.gone += self.at.dist2(&at).sqrt();
+        self.at = at;
+        let upto = (millimetres(self.gone), ObjectId::from_u128(u128::MAX));
+        look.extend(self.due.range(..=upto).map(|(_, t)| *t));
 
-    /// What the view has of `w` now and hadn't in `was`, and the other way round, of what is there in both states; with `true` for
-    /// what came. Notes what stays though it is past the range.
-    fn follow(&mut self, was: &Near, w: &World) -> BTreeMap<ObjectId, bool> {
-        let mut look = self.elsewhere_than(was, w);
-        self.stays.clone_from(&was.stays);
-        let (homes, things) = self.places.differ(&was.places);
-        let mut tops: Vec<ObjectId> = self.own.symmetric_difference(&was.own).copied().collect();
+        let was = std::mem::replace(&mut self.places, w.places());
+        let own = self.own_of(eye);
+        let had_own = std::mem::replace(&mut self.own, own);
+        let was_own = |t: ObjectId| {
+            !had_own.is_empty()
+                && std::iter::successors(Some(t), |t| was.hangs_below(*t)).take(1024).any(|t| had_own.contains(&t))
+        };
+        let (homes, things) = self.places.differ(&was);
+        let mut tops: Vec<ObjectId> = self.own.symmetric_difference(&had_own).copied().collect();
         for t in things {
             // What hangs below something else than before may be theirs now, or no more, with all below it.
-            if self.places.hangs_below(t) != was.places.hangs_below(t) {
+            if self.places.hangs_below(t) != was.hangs_below(t) {
                 tops.push(t);
             }
             look.insert(t);
         }
-        let mut seen = BTreeSet::new();
+        // How far one of its parts reaches says how wide a thing is.
+        look.extend(homes.iter().filter_map(|x| self.places.home(*x)?.thing));
+        let mut found = BTreeSet::new();
         while let Some(x) = tops.pop() {
-            if seen.insert(x) {
+            if found.insert(x) {
                 look.extend(self.places.home(x).and_then(|h| h.thing));
                 tops.extend(w.store().children(x));
             }
         }
+        // As it was, for those that a part of something else belongs to now.
+        let of = |places: &Places, x: ObjectId| places.home(x).map(|h| h.thing);
+        let had_shown: BTreeMap<ObjectId, bool> = homes
+            .iter()
+            .filter_map(|x| {
+                let t = of(&was, *x)?;
+                Some((*x, t.is_none_or(|t| self.seen.contains(&t) || was_own(t))))
+            })
+            .collect();
         let mut out = BTreeMap::new();
         for t in look {
-            let had = was.has(t);
-            let Some(thing) = self.places.thing(t) else {
-                self.stays.remove(&t);
-                continue;
-            };
-            if self.far(&thing.cell) == Far::JustPast && (had || self.is_own(t)) {
-                self.stays.insert(t);
-            } else {
-                self.stays.remove(&t);
-            }
+            let had = self.seen.contains(&t) || was_own(t);
+            self.look(w, t);
             let has = self.has(t);
-            if has != had && was.places.thing(t).is_some() {
+            if has != had && self.places.thing(t).is_some() && was.thing(t).is_some() {
                 out.extend(self.parts(w, t).into_iter().map(|x| (x, has)));
             }
         }
         // Those that were part of something else before.
         for x in homes {
-            let of = |n: &Near| n.places.home(x).map(|h| h.thing);
-            match (of(was), of(self)) {
-                (Some(_), Some(_)) if was.shows(x) != self.shows(x) => _ = out.insert(x, self.shows(x)),
+            match (had_shown.get(&x), of(&self.places, x)) {
+                (Some(had), Some(_)) if *had != self.shows(x) => _ = out.insert(x, self.shows(x)),
                 _ => _ = out.remove(&x),
             }
         }
-        out
+        Some(out)
     }
 
     /// `t`, a thing of `w`, with all that is a part of it.
@@ -293,18 +409,22 @@ impl ByPlace {
     ) -> Option<usize> {
         let was = self.near.take();
         let w = world.pe_world();
-        let near = w.and_then(|w| Near::new(w, &self.eye, was.as_ref()));
-        let (was, mut near, w) = match (was, near, w) {
-            (Some(was), Some(near), Some(w)) => (was, near, w),
-            (None, None, _) => return Some(0),
-            (_, near, _) => {
-                // Nobody saw the last one, or it had everything, or this one has: nothing waits, and nothing fades.
-                self.near = near;
-                self.arriving.all();
-                self.lately.clear();
-                self.with_place = Arc::default();
-                return None;
+        let followed = was.zip(w).and_then(|(mut near, w)| {
+            let turned = near.follow(w, &self.eye)?;
+            Some((near, turned, w))
+        });
+        let Some((near, turned, w)) = followed else {
+            let had = self.is_ranged;
+            self.near = w.and_then(|w| Near::new(w, &self.eye));
+            self.is_ranged = self.near.is_some();
+            if !had && !self.is_ranged {
+                return Some(0);
             }
+            // Nobody saw the last one, or it had everything, or this one has, or it goes by another angle: nothing waits, and nothing fades.
+            self.arriving.all();
+            self.lately.clear();
+            self.with_place = Arc::default();
+            return None;
         };
         let named = now.0.saturating_sub((NAMED_S * f64::from(hz)).ceil() as u64);
         let before = self.lately.len();
@@ -312,7 +432,6 @@ impl ByPlace {
             self.lately.pop_front();
         }
         let mut renamed = self.lately.len() != before;
-        let turned = near.follow(&was, w);
         self.arriving.go_by(level_for(self.eye.scale));
         if !self.arriving.is_empty() {
             // What is otherwise than it was waits no longer, unless it came or left just now.
@@ -372,7 +491,7 @@ impl ByPlace {
     /// Of the objects `ids` (in id order) the view now has `built`, in id order. It costs these, and a copy of the list where one of
     /// them is a light or a sound that lies in another cell than before. Where a thing gets a larger part or loses it, its lights
     /// that didn't change themselves keep the old cell until they are looked at in turn ([`crate::kept_view`]).
-    pub fn cells_of(&mut self, ids: &[ObjectId], built: &[ViewObject]) {
+    pub fn cells_of(&mut self, w: Option<&World>, ids: &[ObjectId], built: &[ViewObject]) {
         let Some(near) = &self.near else { return self.no_cells() };
         if !built.iter().any(lit) && (self.cells.is_empty() || !ids.iter().any(|x| self.cells.contains_key(x))) {
             return;
@@ -380,6 +499,14 @@ impl ByPlace {
         let mut built = built.iter().peekable();
         for id in ids {
             let cell = built.next_if(|o| o.id == *id).filter(|o| lit(o)).and_then(|_| near.places.cell(*id));
+            let end = cell.and_then(|_| near.out_at(w?, *id));
+            if self.ends.get(id) != end.as_ref() {
+                let ends = Arc::make_mut(&mut self.ends);
+                match end {
+                    Some(e) => _ = ends.insert(*id, e),
+                    None => _ = ends.remove(id),
+                }
+            }
             if self.cells.get(id) != cell.as_ref() {
                 let cells = Arc::make_mut(&mut self.cells);
                 match cell {
@@ -391,27 +518,34 @@ impl ByPlace {
     }
 
     /// [`Self::cells_of`] for a view of which every object was built.
-    pub fn all_cells(&mut self, built: &[ViewObject]) {
+    pub fn all_cells(&mut self, w: Option<&World>, built: &[ViewObject]) {
         let Some(near) = &self.near else { return self.no_cells() };
         // What waits to go may be elsewhere by now: it keeps the cell it had, as in [`Self::cells_of`].
         let cell = |x: ObjectId| if self.waits(x) { self.cells.get(&x).copied() } else { near.places.cell(x) };
         let cells: BTreeMap<_, _> = built.iter().filter(|o| lit(o)).filter_map(|o| Some((o.id, cell(o.id)?))).collect();
+        let end = |x: ObjectId| if self.waits(x) { self.ends.get(&x).copied() } else { near.out_at(w?, x) };
+        let ends: BTreeMap<_, _> = cells.keys().filter_map(|x| Some((*x, end(*x)?))).collect();
         if *self.cells != cells {
             self.cells = Arc::new(cells);
+        }
+        if *self.ends != ends {
+            self.ends = Arc::new(ends);
         }
     }
 
     fn no_cells(&mut self) {
         if !self.cells.is_empty() {
-            self.cells = Arc::default();
+            (self.cells, self.ends) = (Arc::default(), Arc::default());
         }
     }
 
     /// What a view says of it; `None` where it has everything.
     pub fn told(&self) -> Option<ViewPlaces> {
         let (near, me) = self.near.as_ref().zip(self.eye.at)?;
-        let (cells, with_place) = (self.cells.clone(), self.with_place.clone());
-        Some(ViewPlaces { me, ranged: true, around: u32::from(near.around), cells, with_place })
+        let (cells, ends, with_place) = (self.cells.clone(), self.ends.clone(), self.with_place.clone());
+        // The cells of an ordinary size that they have on every side; nothing fades at the end of those where they have all.
+        let around = near.here.on(ORDINARY).map_or(FAR_AROUND, |(lo, hi)| ((hi[0] - lo[0]) / 2) as u32);
+        Some(ViewPlaces { me, ranged: true, around, cells, ends, with_place })
     }
 }
 

@@ -63,7 +63,7 @@ fn middle(site: u32) -> f64 {
 /// What somebody at a site signs: they take part in it and in the ones beside it.
 fn stands(b: &mut EntryBuilder, f: u64, site: u32) -> SignedEntry {
     let centres = Centres::of(pos(middle(site)), SITE).expect("a place");
-    let here = Input::Present { centres, jumps: f > SIGNED };
+    let here = Input::Present { centres, jumps: f > SIGNED, angle: None };
     b.next(Class::Input, Frame(f), Bytes::from(here.encode()))
 }
 

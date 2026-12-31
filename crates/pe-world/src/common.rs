@@ -130,6 +130,7 @@ impl World {
             bodies: self.bodies.clone(),
             physics_global: self.physics_global,
             motion_at: self.motion_at,
+            digests: self.digests,
             rows_of: self.rows_of.clone(),
             brought_back: Arc::clone(&self.brought_back),
             stage_start: None,

@@ -378,7 +378,7 @@ pub(crate) mod tests {
     }
 
     /// The range after some steps, so that not all of it came at once.
-    pub(crate) fn walks(next: &mut impl FnMut(u64) -> u64, cells: u8, floor: i32) -> Range {
+    pub(crate) fn walks(next: &mut impl FnMut(u64) -> u64, cells: u32, floor: i32) -> Range {
         let mut t = Trail::new(60, Frame(0), Presences::default());
         t.add(Frame(0), 0, Event::Reach { reach: Reach::Cells(cells), members: vec![ME] });
         for f in 1..=4 {

@@ -71,6 +71,8 @@ pub(crate) struct Old {
     pub(crate) exact: Arc<(Frame, BTreeSet<ObjectId>)>,
     /// What is a guess only because it went by a copy ([`crate::leans`]).
     pub(crate) leans: crate::leans::Leans,
+    /// Places that somebody said were the same as here, and that were another as that went in again ([`World::not_as_said`]).
+    pub(crate) not_as_said: Arc<BTreeMap<CellKey, crate::far::NotAsSaid>>,
     /// Guesses because of something done to them that came too late to be stepped again: that is missing in how they are here, though this player was there ([`World::version_of`]).
     pub(crate) late: Arc<BTreeSet<ObjectId>>,
     /// The seed of the nonsense, and what has some already.
@@ -105,6 +107,11 @@ impl WasOld {
             Some(o) => o.since_anew(c, since),
             None => since.max(all),
         }
+    }
+
+    /// Whether nobody hears from `who`.
+    pub(crate) fn is_silent(&self, who: &MemberKey) -> bool {
+        self.others.as_ref().is_some_and(|o| o.is_silent(who))
     }
 
     /// Whether `x` was worked out here all the while since `at`.

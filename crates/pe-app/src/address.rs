@@ -32,7 +32,7 @@ use pe_net_crypto::identity::{Identity, Invite, Pin};
 use pe_net_crypto::status::{StatusCard, Tag, Visibility as CardVisibility};
 use pe_seams::world_api::{ApplyOpts, Caller, Query, RefusalCode, Status, Transaction, WorldApi};
 use pe_seams::{HostTime, LineId, MemberKey};
-use pe_world::components::{Reach, SimRange, Visibility, Who};
+use pe_world::components::{Reach, Visibility, Who};
 use serde_json::json;
 
 use crate::leave::player;
@@ -930,44 +930,16 @@ pub struct AccessNow {
     pub browsable: bool,
     /// (The Private item) Who may join or browse it.
     pub who: Who,
-    /// (Regions) How far things are there, in cells (pe-world's `SimRange`); `None` where nothing says so, which is all of it.
+    /// (Regions) How small something may look before it is gone, thousandths of a degree (pe-world's `SimRange`); `None` where nothing says so.
     pub range: Option<u32>,
 }
 
-/// (Regions) How far things are there, as the menu offers it. Another number of cells is an agent's or the console's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Distance {
-    Near,
-    Far,
-    Everything,
-}
+/// (Regions) The angles that the menu offers beside any other, thousandths of a degree across a thing's whole width; 0 for no limit.
+pub const ANGLES: [u32; 5] = [1_000, 500, 250, 100, 0];
 
-impl Distance {
-    pub const ALL: [Distance; 3] = [Distance::Near, Distance::Far, Distance::Everything];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Distance::Near => "Near",
-            Distance::Far => "Far",
-            Distance::Everything => "Everything",
-        }
-    }
-
-    /// Which of them `cells` is. All of it is 0, or the widest range where that was chosen while the domain ran.
-    pub fn of(cells: u32) -> Option<Distance> {
-        Distance::ALL.into_iter().find(|d| d.cells() == cells).or((cells == 0).then_some(Distance::Everything))
-    }
-
-    /// What choosing it writes: never 0, which no domain that runs can go back to.
-    fn cells(self) -> u32 {
-        use pe_seams::presence::Reach::{self, Cells};
-        let n = |r: Reach| if let Cells(n) = r { u32::from(n) } else { 0 };
-        match self {
-            Distance::Near => n(Reach::NEAR),
-            Distance::Far => n(Reach::FAR),
-            Distance::Everything => SimRange::WIDEST,
-        }
-    }
+/// An angle in thousandths of a degree as a player reads it.
+pub fn angle_label(angle: u32) -> String {
+    format!("{}°", f64::from(angle) / 1_000.0)
 }
 
 impl AccessNow {
@@ -1007,7 +979,7 @@ impl AccessField {
             AccessField::Reach => "reach",
             AccessField::Browsable => "browsable",
             AccessField::Who => "private",
-            AccessField::Range => "cells",
+            AccessField::Range => "angle",
         }
     }
 }
@@ -1448,7 +1420,7 @@ pub fn access() -> Option<Arc<AccessEdit>> {
 fn access_tx(label: &str, values: &[(AccessField, u32)], ranged: bool) -> Transaction {
     let set = |(f, v): &(AccessField, u32)| match f {
         AccessField::Range if !ranged => {
-            json!({"op": "add", "id": crate::spawn::SETTINGS, "component": "SimRange", "fields": {"cells": v}})
+            json!({"op": "add", "id": crate::spawn::SETTINGS, "component": "SimRange", "fields": {"angle": v}})
         }
         _ => {
             let row = if *f == AccessField::Range { "SimRange" } else { "Access" };
@@ -1470,8 +1442,8 @@ fn visibility_change(v: Visibility) -> Change {
 /// What a player reads for the network level, a switch (the user, 2026-12-22: "LAN toggle"): on is [`Reach::Lan`].
 pub const LAN_ONLY_ROW: &str = "LAN and VPN only";
 
-/// What a player reads for how far things are there ([`Distance`]).
-pub const RANGE_ROW: &str = "How far things are there";
+/// What a player reads for how small something may look before it is gone.
+pub const RANGE_ROW: &str = "Smallest size shown";
 
 /// On or off, as the page and the console say it.
 fn on_off(on: bool) -> &'static str {
@@ -1499,7 +1471,7 @@ fn access_row(api: &dyn WorldApi, caller: &Caller, ranges: bool) -> Option<Resul
         serde_json::from_value(json!({"where": {"path": crate::spawn::SETTINGS}, "fields": fields})).expect("a query");
     let found = api.query(caller, &q).ok()?;
     let rows = serde_json::to_value(&found).ok().map(|v| v["objects"][0]["components"].clone());
-    let range = rows.as_ref().and_then(|r| r["SimRange"]["cells"].as_u64()).and_then(|n| u32::try_from(n).ok());
+    let range = rows.as_ref().and_then(|r| r["SimRange"]["angle"].as_u64()).and_then(|n| u32::try_from(n).ok());
     let row = rows.map(|r| r["Access"].clone());
     let field = |name: &str| row.as_ref().and_then(|a| a[name].as_u64()).and_then(|c| u32::try_from(c).ok());
     let (reach, who) = (field("reach").and_then(Reach::of_code), field("private").and_then(Who::of_code));
@@ -1654,15 +1626,14 @@ impl AccessEdit {
         });
     }
 
-    /// (Regions) Change how far things are there, for everybody in the domain (an admin's edit). In a domain that is all there
-    /// "everything" changes nothing.
-    pub fn set_range(&self, to: Distance) {
+    /// (Regions) Change how small something may look, for everybody in the domain (an admin's edit).
+    pub fn set_range(&self, to: u32) {
         let now = self.cached().map(|a| a.range.unwrap_or(0));
-        if !self.ranges || (now, to) == (Some(0), Distance::Everything) {
+        if !self.ranges || now == Some(to) {
             return;
         }
-        let what = to.label();
-        let change = Change { label: format!("{RANGE_ROW}: {what}"), values: vec![(AccessField::Range, to.cells())] };
+        let what = angle_label(to);
+        let change = Change { label: format!("{RANGE_ROW}: {what}"), values: vec![(AccessField::Range, to)] };
         self.apply(change, AccessField::Range, format!("Setting {what}…"), move |r| match r {
             Ok(_) => format!("{RANGE_ROW}: {what} (every member takes it at this change's frame)"),
             Err(e) => refused(RANGE_ROW, e),

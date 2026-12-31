@@ -192,6 +192,11 @@ impl WorldSnapshot {
         self.world.wants_newest()
     }
 
+    /// The places that aren't as somebody's "the same" had them, each with the frame as of which that was said ([`World::not_as_said`]).
+    pub fn not_as_said(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, pe_core::Frame)> + '_ {
+        self.world.not_as_said().iter().map(|(c, n)| (*c, n.at))
+    }
+
     /// Up to where all that each of the others had is in ([`World::words`]).
     pub fn words(&self) -> &std::collections::BTreeMap<pe_core::MemberKey, pe_core::Frame> {
         self.world.words()
@@ -336,7 +341,7 @@ impl WorldSnapshot {
     }
 
     /// The cells that began so ([`World::starts`]).
-    pub fn starts(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, [u8; 3])> + '_ {
+    pub fn starts(&self) -> impl Iterator<Item = (pe_core::coords::CellKey, [u32; 3])> + '_ {
         self.world.starts()
     }
 
@@ -468,6 +473,16 @@ impl WorldSnapshot {
     /// machine's local scripts run over (logic.md 7.5).
     pub fn store(&self) -> &SimStore {
         &self.store
+    }
+
+    /// [`World::drawn_from`] at this frame.
+    pub fn drawn_from(&self) -> Option<u32> {
+        self.world.drawn_from()
+    }
+
+    /// [`World::top_cubes`] at this frame.
+    pub fn top_cubes(&self) -> std::collections::BTreeSet<pe_core::coords::CellKey> {
+        self.world.top_cubes()
     }
 
     /// [`World::has_ranges`] at this frame.

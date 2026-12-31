@@ -6,7 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{CellKey, Frame, Hash, MemberKey, ObjectId, Offset, Pos};
 
+mod boxes;
 mod sent;
+
+pub use boxes::{Boxes, Boxing};
 
 /// From a frame on, up to another one, that itself not in it. `None`: up to the meeting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -123,8 +126,21 @@ pub struct Noted {
     /// Up to this frame, not with it: from there on whoever noted it knew nothing yet ([`crate::returning::Returns::reached`]). As [`Noted::since`], it
     /// counts for one player's notes.
     pub reaches: Frame,
-    /// Where its players were present, by their signed presences.
+    /// Where its players were present, by their signed presences: each cell that is named one by one. While one of them was everywhere, those in which anything went on for them, or that aren't
+    /// certainly empty ([`Noted::everywhere`]).
     pub present: Vec<(CellKey, Span)>,
+    /// Where else they were present, all that was within somebody's range. **Of a cell in one of these that isn't named in [`Noted::now`] or [`Noted::unsaid`] this side says that nothing lies there and
+    /// nothing happened there:** ask [`Noted::says`], which knows it. Not so of whoever was everywhere, who only says that nothing went on.
+    pub boxes: Boxes,
+    /// Cells in those boxes of which this side doesn't say what it has.
+    pub unsaid: BTreeSet<CellKey>,
+    /// Where somebody was whose notes nobody gives, by their signed actions. **Of a cell in one of these it only says that they were there:** where they may have done something is named besides, as for whoever was everywhere, and
+    /// nothing is said of what lies there. It isn't sent: each works it out.
+    pub passed: Boxes,
+    /// For the log: how many places were named for somebody whose notes nobody gives, by what for. It isn't sent.
+    pub guessed: Vec<(&'static str, usize)>,
+    /// When one of its players was everywhere. A cell that isn't named anywhere here is one of which this side says: they were there, and nothing went on.
+    pub everywhere: Vec<Span>,
     /// Groups that lay in several cells: where time runs for one member, it does for all.
     pub groups: Vec<(Vec<CellKey>, Span)>,
     /// What happened in a cell, by what it was: an action, something that came in from another cell or waits beside one in which
@@ -133,6 +149,9 @@ pub struct Noted {
     /// Where something moved.
     pub moving: Vec<(CellKey, Span)>,
     pub changed: Vec<Change>,
+    /// The cells beside which it changed something and in which something lies. What lay there only for the other side was moved by one of the two, so one of them names it
+    /// anyway. Whoever was everywhere names no other cell in which nothing went on, and what lies there may hang in the air by now.
+    pub beside: BTreeSet<CellKey>,
     /// What was meant for an object, a call or a push, also if the object wasn't there: the two sides give the same one the same
     /// hash. On the other side the object may have lain in another cell than the one it was sent to.
     pub aimed: Vec<(ObjectId, Frame, Hash)>,
@@ -163,7 +182,7 @@ pub struct Noted {
     /// Of the cells the other side began so, how new what this one has is. That follows from the log, and isn't sent.
     pub real: BTreeMap<CellKey, HowNew>,
     /// Of every cell in which time may have run, or something happened: its hash now with that of all that happened in it. One that
-    /// neither side names here is known to nobody, and so isn't the same.
+    /// neither side names here is known to nobody, and so isn't the same. Whoever asks for one asks [`Noted::says`], since those that are empty in [`Noted::boxes`] aren't here.
     pub now: BTreeMap<CellKey, Hash>,
     /// What came and went of what guests made, in the whole domain: each frame's by maker and cube, each once. Everybody on a side has
     /// the same of it.
@@ -171,6 +190,22 @@ pub struct Noted {
 }
 
 impl Noted {
+    /// The cells in which something went on for this side, or may have come out otherwise than for whoever wasn't there: everything it names but where its players only were.
+    pub fn went_on(&self) -> BTreeSet<CellKey> {
+        let mut out: BTreeSet<CellKey> = self.happened.iter().map(|(c, ..)| *c).collect();
+        out.extend(self.moving.iter().map(|(c, _)| *c));
+        out.extend(self.groups.iter().flat_map(|(g, _)| g));
+        out.extend(self.lay.values().flatten().filter_map(|(_, c)| *c));
+        out.extend(self.lay_first.values().map(|(_, c)| *c));
+        out.extend(self.scripts.iter().map(|(c, ..)| *c));
+        out.extend(self.reads.iter().map(|(c, ..)| *c));
+        out.extend(self.searched.iter().map(|(c, ..)| *c));
+        out.extend(self.counted.iter().map(|(c, ..)| *c));
+        out.extend(self.acted.iter().chain(&self.made).map(|(c, ..)| *c));
+        out.extend(self.started.keys().chain(&self.lacks));
+        out
+    }
+
     /// [`Noted::since`] of somebody who never missed anybody, and so wrote nothing down.
     pub const NEVER: Frame = Frame(u64::MAX);
 
@@ -179,8 +214,16 @@ impl Noted {
         Hash::of("pe.noted.nothing.v1", &[])
     }
 
-    /// Whether whoever noted this can give the place, and doesn't only know of something that went there: that alone is in [`Noted::now`] too.
+    /// Whether whoever noted this can give the place, and doesn't only know of something that went there: that alone is in [`Noted::now`] too. Whoever was
+    /// everywhere has the whole domain, and names what they lack of it.
     pub fn gives(&self, cell: &CellKey) -> bool {
-        self.now.contains_key(cell) && !self.lacks.contains(cell)
+        let was_there = || !self.everywhere.is_empty() || self.passed.holds(cell);
+        (self.says(cell).is_some() || was_there()) && !self.lacks.contains(cell)
+    }
+
+    /// What this side has in `cell` now, with what happened there: [`Noted::now`], or [`Noted::nothing`] in one of its [`Noted::boxes`]. `None` if it doesn't say.
+    pub fn says(&self, cell: &CellKey) -> Option<Hash> {
+        let empty = || !self.unsaid.contains(cell) && self.boxes.holds(cell);
+        self.now.get(cell).copied().or_else(|| empty().then(Noted::nothing))
     }
 }

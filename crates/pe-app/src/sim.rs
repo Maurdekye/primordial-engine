@@ -1243,6 +1243,8 @@ pub struct Sim {
     last_admin: crate::last_admin::LastAdmin,
     /// What becomes of a return that never gets in.
     way_out: crate::way_out::WayOut,
+    /// (Regions) Whose machine couldn't build a script that runs, and whether it is this one.
+    own_version: crate::own_version::OwnVersion,
     /// How long everybody who was apart from this player has had to become one with them again ([`crate::clocks`]).
     clocks: crate::clocks::Clocks,
     /// What this player signs if nothing settles any more ([`crate::standstill`]), and when that is looked at again.
@@ -1845,6 +1847,10 @@ pub trait NetHook: Send {
     /// writes no `Admit` from here on, so the `Leave` waits only for the joins it has admitted already.
     fn leaving(&mut self, agree: &dyn Agreement) {
         let _ = agree;
+    }
+    /// (Regions) Whether this member plays on in a version of its own now ([`crate::own_version`]): nobody comes in through it then. Said as it changes.
+    fn is_apart(&mut self, apart: bool, agree: &dyn Agreement) {
+        let _ = (apart, agree);
     }
     /// This member's `Leave` went out (app.md 4): from here on the other members take it off their lists, and pe-net
     /// closes its links with code 9 (transport.md 6.6), which is its own leave, not a removal to show.
@@ -2460,6 +2466,7 @@ impl Sim {
             status_others: None,
             last_admin: Default::default(),
             way_out: Default::default(),
+            own_version: Default::default(),
             clocks: Default::default(),
             standstill: Default::default(),
             standstill_due: None,
@@ -3080,6 +3087,8 @@ impl Sim {
         let mut up: Vec<MemberKey> = (self.linked.iter().chain(&self.came_up))
             .copied()
             .filter(|k| !down.contains(k) && !quiet.contains(k) && !closed.contains(k))
+            // Nothing of the game goes over a line to somebody who plays on in a version of their own.
+            .filter(|k| !self.own_version.is_silent() && !self.own_version.is_apart(k))
             .collect();
         up.sort();
         up.dedup();
@@ -3702,6 +3711,11 @@ impl Sim {
                 let up_to = newest.to_mut().entry(c).or_insert(at);
                 *up_to = at.max(*up_to);
             }
+            // Somebody said of these that they are the same, and they aren't any more: they are asked for like what a guess rests on, though nothing waits for them (point 30).
+            for (c, at) in own.not_as_said() {
+                let up_to = newest.to_mut().entry(c).or_insert(at);
+                *up_to = at.max(*up_to);
+            }
             self.exchange.want(&self.looking.wants(&newest, |c| own.right_up_to(c), horizon, now));
             for c in self.on_their_way.named(&own.here().coming(), now) {
                 let up_to = own.wants_newest().get(&c).map(|f| f.0);
@@ -3717,6 +3731,28 @@ impl Sim {
                 self.walking.stays_as_it_is(from, cells);
             }
             let in_vain = self.exchange.nobody_gives(&all, (&me, step.linked), now);
+            // Whoever could say is gone: they stay as they are here. Not while somebody is there who only isn't heard: they may come back.
+            let left: std::collections::BTreeSet<_> = match own.not_as_said().next() {
+                None => Default::default(),
+                Some(_) => {
+                    let members = self.agree.present();
+                    let alone = |c: &pe_seams::CellKey| {
+                        in_vain.contains(c) && !all.in_cell(c).any(|(m, _)| members.contains(&m))
+                    };
+                    own.not_as_said().map(|(c, _)| c).filter(alone).collect()
+                }
+            };
+            if let Some(first) = left.first() {
+                crate::out!(
+                    "regions: {} places aren't as somebody said, and nobody who is here has them: they stay as this player has them, the first of level {} at {:?}",
+                    left.len(),
+                    first.level,
+                    first.c
+                );
+                if let Some(w) = self.replica.walks() {
+                    w.stay_as_they_are(&left);
+                }
+            }
             self.walking.go_without(&step, &in_vain, &mut *self.replica);
         }
         // A body in a place that is still waking doesn't move: to the player that is a wall that isn't there.
@@ -7781,6 +7817,75 @@ impl Sim {
         }
     }
 
+    /// (Regions) Whoever couldn't build a script that runs plays on in their own version ([`crate::own_version`]): this machine, or somebody who says so.
+    fn watch_own_version(&mut self, now: HostTime) {
+        let Some(me) = self.local_member().filter(|_| self.replica.in_parts() && !self.importing()) else { return };
+        let since: BTreeMap<MemberKey, Frame> =
+            self.agree.present_table().members().iter().map(|(k, m)| (*k, m.since)).collect();
+        for (by, scripts) in self.returning.take_cant_build() {
+            self.own_version.hears(by, since.get(&by).copied(), scripts);
+        }
+        // Somebody else's failure from before its start may still cancel it, until all actions from before that are here.
+        let certain = self.agree.stating().and_then(|s| s.complete()).unwrap_or_default().min(self.replica.frame());
+        let not_built = self.replica.scripts_not_built();
+        let failed: BTreeSet<[u8; 32]> = not_built.into_iter().filter(|(_, at)| *at <= certain).map(|x| x.0).collect();
+        let world = (!failed.is_empty()).then(|| crate::api::snapshot_of(&*self.replica)).flatten();
+        let named = |a: [u8; 32]| (a, world.as_ref().map_or(String::new(), |w| pe_api::removal::script_name(w, &a)));
+        let failed: pe_seams::returning::Scripts =
+            if world.is_some() { failed.into_iter().map(named).collect() } else { Default::default() };
+        let up = self.linked.iter().chain(&self.came_up).copied();
+        let up = up.filter(|k| *k != me && !self.down.contains(k) && !self.closed.contains(k));
+        let up = crate::own_version::there(up, &since, self.own_version.is_silent());
+        // Whoever is only coming in has no version of their own yet.
+        if !failed.is_empty() && self.arrives_since.is_some() && self.on_join_failed.is_some() {
+            self.fail_join(crate::own_version::ends_a_join(&failed), now);
+            return;
+        }
+        let (was, was_closed) = (self.own_version.is_silent(), self.own_version.is_closed());
+        let says = self.own_version.tick(crate::own_version::Seen { since: &since, up: &up, failed }, now);
+        if let (Some(scripts), Some(d)) = (says, &mut self.diverge) {
+            let line = self.agree.line();
+            up.iter().for_each(|k| d.d.apart().cant_build(line, *k, &scripts));
+        }
+        if self.own_version.is_silent() != was {
+            crate::out!(
+                "regions: this machine couldn't build a script that runs, and {}",
+                if was { "nobody else is there any more" } else { "says nothing of the game from now on" }
+            );
+        }
+        // Also for somebody who is alone as the build fails: they'd wait for what never comes.
+        let closed = self.own_version.is_closed();
+        if closed != was_closed {
+            self.replica.goes_on_without_them(closed);
+        }
+        if let Some(h) = self.net_hook.as_mut().filter(|_| closed != was_closed) {
+            h.is_apart(closed, &*self.agree);
+        }
+        if let Some(net) = &mut self.net {
+            // Whoever leaves says so to everybody, or they'd count as a player there for good.
+            match self.own_version.is_silent_to() {
+                (all, to) if self.leaving == Leaving::Staying => net.falls_silent(all, to),
+                _ => net.falls_silent(false, &BTreeSet::new()),
+            }
+        }
+        while let Some(line) = self.own_version.take_notice(&me) {
+            crate::out!("regions: {line}");
+            self.notices.push(line);
+        }
+    }
+
+    /// The player leaves their own version, which is saved first, and joins the others again, by a line that is up though nothing of the game goes over it.
+    fn join_again(&mut self) {
+        if !self.own_version.is_silent() {
+            return;
+        }
+        let up = self.linked.iter().chain(&self.came_up).copied();
+        let up: BTreeSet<MemberKey> = up.filter(|k| !self.down.contains(k) && !self.closed.contains(k)).collect();
+        if let Some(to) = crate::way_out::stays(&self.agree.present_table(), up.iter().copied()) {
+            self.way_out.joins_again(to);
+        }
+    }
+
     /// (Regions, step 4) A return that never gets in ends for this player in the others' world ([`crate::way_out`]). It costs nothing while
     /// everybody is one.
     fn watch_way_out(&mut self, now: HostTime) {
@@ -7910,6 +8015,9 @@ impl Sim {
                 }
                 let end = match behind.flatten() {
                     Some(all_there) => crate::join::OwnEnd::FarBehind { all_there, saved: place.is_some(), to },
+                    None if self.way_out.is_to_join_again() => {
+                        crate::join::OwnEnd::JoinsAgain { saved: place.is_some(), to }
+                    }
                     None => crate::join::OwnEnd::Apart { saved: place.is_some(), later, to },
                 };
                 self.goes_on_there(end);
@@ -8111,6 +8219,7 @@ impl Sim {
             begins,
             heard: self.anew_heard.begins(),
             comes_in,
+            builds: self.replica.without_a_script().filter(|(_, failed)| !failed).map(|(from, _)| from),
         };
         let to_do = self.standstill.next(&seen, now);
         if let Some(what) = to_do.sign
@@ -8127,6 +8236,9 @@ impl Sim {
                 ),
                 Stands::TakenBack => "something settles after all, so this player takes their word back".to_string(),
                 Stands::NotYet => "this player can't say yet that nothing settles".to_string(),
+                Stands::Busy { from, .. } => {
+                    format!("this machine still has to build a script that runs from frame {} on, and says so", from.0)
+                }
             };
             let took = local::stands(&mut l.chain, &mut *self.agree, self.replica.domain(), stamp, what).is_some();
             crate::out!("standstill: {line}{}", if took { "" } else { ": not taken" });
@@ -8205,6 +8317,10 @@ impl Sim {
                 joins: (world.joins_since(&who))
                     .map(|f| Duration::from_secs_f64(stamp.0.saturating_sub(f.0) as f64 / hz)),
                 signed: world.stands().get(&who).is_some_and(pe_world::stands::Said::stands),
+                busy: world.stands().get(&who).is_some_and(|s| {
+                    let lasts = (crate::standstill::BUSY.as_secs_f64() * hz) as u64;
+                    matches!(s.what, pe_world::stands::Stands::Busy { .. }) && stamp.0 < s.at.0 + lasts
+                }),
                 hangs: hangs.then(|| agree.stating()?.last_act_of(&who)).flatten(),
                 settled: settled.iter().find(|(k, _)| *k == who).map(|(_, f)| *f),
                 who,
@@ -10148,6 +10264,7 @@ impl Sim {
         self.watch_arriving(now);
         self.watch_entering(now);
         self.watch_admins(&events, now);
+        self.watch_own_version(now);
         self.watch_way_out(now);
         self.watch_what_follows(p, now);
         self.stats.phases.events_counts_ns += phases::since(part);
@@ -10485,7 +10602,10 @@ impl Sim {
                     net.send(*to, Lane::Pose, bytes.clone());
                 }
             }
-            self.blobs.peers(peers);
+            // Files are asked only of those who'd answer.
+            let is_silent = self.own_version.is_silent();
+            let answers = |k: &MemberKey| !is_silent && !self.own_version.is_apart(k);
+            self.blobs.peers(peers.into_iter().filter(answers).collect());
             for (to, bytes) in self.blobs.poll(now, &*self.replica) {
                 net.send(to, Lane::Bulk, bytes);
             }
@@ -10818,6 +10938,15 @@ impl Sim {
                 settled.0
             );
         }
+        if let Some((at, cells)) = &report.stays_old {
+            crate::out!(
+                "regions: {} places around this player are still old at frame {}, though somebody who was there first is in them; the first of level {} at {:?}",
+                cells.len(),
+                at.0,
+                cells[0].level,
+                cells[0].c
+            );
+        }
         if let Some((at, n)) = report.unnamed {
             crate::out!(
                 "regions: {n} guesses more than a statement names, of frame {}: they can't end before others have",
@@ -11012,6 +11141,9 @@ impl Sim {
         };
         if !self.replica.in_parts() {
             return;
+        }
+        if let Some(all) = self.agree.stating().and_then(|s| s.settled()) {
+            log.settled_upto(all.0);
         }
         let mut waiting = log.waiting();
         let nothing_left = self.diverge.as_ref().is_none_or(|d| d.d.ended.is_empty());
@@ -11241,6 +11373,9 @@ struct Shared {
     unlinked: std::sync::Mutex<crate::unlinked::Unlinked>,
     /// (Regions) Whether something its player should have around them is still on its way, as of the latest tick.
     coming: AtomicBool,
+    /// (Regions) What its player reads of a script that somebody couldn't build ([`crate::own_version`]), as of the latest tick, and whether they pressed what is offered then.
+    own_version: std::sync::Mutex<Option<crate::own_version::Shown>>,
+    join_again: AtomicBool,
     /// (The slow member's jump) The player pressed "catch up": taken at the loop's next pass.
     catch_up: AtomicBool,
     /// (Regions) The loop has ended and may be writing what nobody else has ([`crate::left_apart`]).
@@ -11311,6 +11446,17 @@ impl SimThread {
     /// (Regions) Whether something its player should have around them is still on its way, as of its latest tick.
     pub fn coming(&self) -> bool {
         self.shared.coming.load(Ordering::Acquire)
+    }
+
+    /// (Regions) What its player reads of a script that somebody couldn't build, as of its latest tick ([`crate::own_version`]).
+    pub fn own_version(&self) -> Option<crate::own_version::Shown> {
+        self.shared.own_version.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The player leaves their own version and joins again ([`Sim::join_again`]), at the loop's next pass.
+    pub fn join_again(&self) {
+        self.shared.join_again.store(true, Ordering::Release);
+        self.join.thread().unpark();
     }
 
     /// (The slow member's jump) The player pressed "catch up" ([`Sim::catch_up_now`]), at the loop's next pass.
@@ -11481,6 +11627,9 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         if shared.catch_up.swap(false, Ordering::AcqRel) {
             sim.catch_up_now();
         }
+        if shared.join_again.swap(false, Ordering::AcqRel) {
+            sim.join_again();
+        }
         // (B2) Travel: another presentation, taken here, before the tick, so no tick sees half of each.
         let handed = shared.swap.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(p) = handed {
@@ -11498,6 +11647,12 @@ fn run(mut sim: Sim, host: &HostClock, stop: &AtomicBool, shared: &Shared) -> Si
         *shared.behind.lock().unwrap_or_else(|e| e.into_inner()) = sim.behind();
         *shared.unlinked.lock().unwrap_or_else(|e| e.into_inner()) = sim.unlinked(now);
         shared.coming.store(sim.walking.lacks_some(), Ordering::Release);
+        {
+            let mut shown = shared.own_version.lock().unwrap_or_else(|e| e.into_inner());
+            if shown.as_ref() != sim.own_version.shown() {
+                *shown = sim.own_version.shown().cloned();
+            }
+        }
         if let Some(gap) = crate::responding::stuck_for(wait_ended, Instant::now()) {
             sim.notices.push(crate::responding::was_stuck(gap.as_secs_f64()));
         }
@@ -13168,6 +13323,7 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 parts_to: None,
+                settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
                 budget_frames: None,
                 recheck_late: None,
                 recheck_due: None,
@@ -13231,6 +13387,7 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             parts_to: None,
+            settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             budget_frames: None,
             recheck_late: None,
             recheck_due: None,
@@ -13384,6 +13541,7 @@ pub(crate) mod tests {
             half_base: None,
             rewind: Some((Frame(300), 200)),
             parts_to: None,
+            settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             budget_frames: Some(60),
             recheck_late: None,
             recheck_due: None,
@@ -16238,6 +16396,8 @@ pub(crate) mod tests {
         rewind: Option<(Frame, u64)>,
         /// Parts are held only up to this frame, as while everything from there on is being stepped again.
         parts_to: Option<Frame>,
+        /// It hears of no frame after this one that it has settled, so all since then can still be stepped again.
+        settles_to: Arc<std::sync::atomic::AtomicU64>,
         /// The most simulated time one call may step, in frames, whatever the Sim's budget: a deep rollback then
         /// takes a few ticks.
         budget_frames: Option<u64>,
@@ -16484,7 +16644,8 @@ pub(crate) mod tests {
             self.inner.part_at(frame)
         }
         fn states_as(&mut self, me: pe_seams::MemberKey, every: u64, settled: Option<Frame>) {
-            self.inner.states_as(me, every, settled);
+            let most = Frame(self.settles_to.load(Ordering::SeqCst));
+            self.inner.states_as(me, every, settled.map(|f| f.min(most)));
         }
         fn tells(&mut self) -> Option<&mut dyn pe_seams::told::Tells> {
             self.inner.tells()
@@ -16888,6 +17049,18 @@ pub(crate) mod tests {
             self.inner.module(hash)
         }
 
+        fn without_a_script(&self) -> Option<(Frame, bool)> {
+            self.inner.without_a_script()
+        }
+
+        fn scripts_not_built(&self) -> Vec<([u8; 32], Frame)> {
+            self.inner.scripts_not_built()
+        }
+
+        fn goes_on_without_them(&mut self, on: bool) {
+            self.inner.goes_on_without_them(on);
+        }
+
         fn script_notes(&self) -> pe_seams::replica::ScriptNotes {
             self.inner.script_notes()
         }
@@ -16939,6 +17112,7 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 parts_to: None,
+                settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
                 budget_frames: None,
                 recheck_late: None,
                 recheck_due: None,
@@ -17146,6 +17320,7 @@ pub(crate) mod tests {
             half_base: None,
             rewind: None,
             parts_to: None,
+            settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
             budget_frames: None,
             recheck_late: None,
             recheck_due: None,
@@ -19884,7 +20059,7 @@ pub(crate) mod tests {
                 }
                 return false;
             };
-            let is = b.replica.view().objects.get(id).map(|o| (o.pos - Pos::ORIGIN).0);
+            let is = lies_at(b, id).map(|o| (o.pos - Pos::ORIGIN).0);
             if is.is_some_and(|is| (0..3).all(|n| (is[n] - left[n]).abs() < 0.001)) {
                 right.get_or_insert(f);
             } else if right.is_some() {
@@ -20150,7 +20325,7 @@ pub(crate) mod tests {
         };
         let mut sims: Vec<Sim> = [0, 1].map(founder).into();
         let z = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
-        let place = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim, n: i32| lies_at(s, crate_at(n)).map(|o| (o.pos, o.rot));
         let is_in = |s: &Sim, who: MemberKey, p: Pos| {
             let w = crate::api::snapshot_of(&*s.replica).expect("a world");
             let cell = p.cell(pe_seams::presence::ORDINARY).expect("a cell");
@@ -20260,7 +20435,7 @@ pub(crate) mod tests {
             };
             let mut sims: Vec<Sim> = [0, 1].map(founder).into();
             let z = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
-            let place = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim, n: i32| lies_at(s, crate_at(n)).map(|o| (o.pos, o.rot));
             let (mut signed, mut has_body, end) = (0, None, (let_in_s + 40) * hz);
             for f in 1..=end {
                 let now = clock.host_time_of(Frame(f));
@@ -20570,8 +20745,9 @@ pub(crate) mod tests {
         let failed: Vec<_> = sims.iter().map(|s| s.returned().failed).collect();
         assert_eq!(failed, [0, 0, 0], "it came to nothing, and was tried again");
         // Whoever got an action in time and whoever got it seconds later have the same.
-        let lies: Vec<_> =
-            sims.iter().map(|s| s.replica.view().objects.get(crate_at(1)).map(|o| (o.pos, o.rotation))).collect();
+        // One of them has walked on by then, and nothing moves there for them.
+        let worlds = sims.iter().map(|s| crate::api::snapshot_of(&*s.replica).expect("a world"));
+        let lies: Vec<_> = worlds.map(|w| w.world_transform(crate_at(1)).map(|o| (o.pos, o.rot))).collect();
         assert!(
             lies[0].is_some() && lies.iter().all(|l| *l == lies[0]),
             "the crate that was pushed all along: {lies:?}"
@@ -21997,7 +22173,7 @@ pub(crate) mod tests {
         // Loose ones around where they all stand. Who pushes which, and how many seconds after the parting.
         let pushes = [(0, 8, 99), (1, 9, 126), (0, 14, 114), (1, 16, 114), (2, 30, 96), (1, 32, 129)];
         assert!(pushes.iter().all(|p| p.2 % 3 == 0), "a loose one");
-        let place = |s: &Sim, k: u64| s.replica.view().objects.get(box_id(k)).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim, k: u64| lies_at(s, box_id(k)).map(|o| (o.pos, o.rot));
         let first: BTreeMap<u64, Pos> = pushes.iter().map(|p| (p.2, place(&sims[0], p.2).expect("a box").0)).collect();
         // Two returns, one after the other, and then all has to settle: in one minute the second one had only just gone in (batch 690).
         let (mut joined, end) = (None, back + 150 * hz);
@@ -22118,7 +22294,7 @@ pub(crate) mod tests {
             set.founder_on(i, hook, hands, crate::world::threaded_in_sim_time, world.clone()).with_returns_in_the_tick()
         };
         let mut sims: Vec<Sim> = [0, 1, 2].map(founder).into();
-        let place = |s: &Sim| s.replica.view().objects.get(box_id(99)).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, box_id(99)).map(|o| (o.pos, o.rot));
         let first = place(&sims[0]).expect("a box").0;
         let (mut put_in, mut joined, end) = ([None; 2], None, comes + 60 * hz);
         for f in 1..=end {
@@ -25153,6 +25329,7 @@ pub(crate) mod tests {
                 half_base: None,
                 rewind: None,
                 parts_to: None,
+                settles_to: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)),
                 budget_frames: None,
                 recheck_late: late.filter(|_| wrong.contains(&i)),
                 recheck_due: None,
@@ -26822,7 +26999,7 @@ pub(crate) mod tests {
         };
         let last = 15 * hz;
         (1..=last).for_each(|f| tick(&mut sims, f));
-        let pos = |s: &Sim| s.replica.view().objects.get(x).map(|o| o.pos);
+        let pos = |s: &Sim| lies_at(s, x).map(|o| o.pos);
         let before = [1, 2].map(|i: usize| pos(&sims[i]));
         assert!(before[1].is_some(), "the crate is where the third player is");
         // The third hears nothing more of the first.
@@ -26880,7 +27057,7 @@ pub(crate) mod tests {
         let push = pe_world::Input::Push { object: crate_at(5), impulse: [1.0, 0.0, 0.0], at: None };
         let there = Pos::ORIGIN.checked_add(pe_seams::Offset([3.0, 0.5, -112.0])).expect("in range");
         let centres = pe_seams::presence::Centres::of(there, pe_seams::presence::ORDINARY).expect("a place");
-        let goes = pe_world::Input::Present { centres, jumps: true };
+        let goes = pe_world::Input::Present { centres, jumps: true, angle: None };
         for (what, act) in [("a push", push), ("where they stand", goes)] {
             let (sims, moved) = after_a_last_act([-80.0, 16.0, 80.0], -16.0, 5, (Class::Input, act.encode()));
             assert_eq!(moved[0], moved[1], "{what}");
@@ -26937,7 +27114,7 @@ pub(crate) mod tests {
                 a_game_over(reruns, budget, i, world, &keys, (&hub, &clock), Strolls(0.0, f64::INFINITY), true)
             };
             let mut sims: Vec<Sim> = (0..4).map(game).collect();
-            let place = |s: &Sim| s.replica.view().objects.get(crate_at(0)).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, crate_at(0)).map(|o| (o.pos, o.rot));
             let (mut other, end) = (0, wrong + 40 * hz);
             for f in 1..=end {
                 let now = clock.host_time_of(Frame(f));
@@ -27006,12 +27183,28 @@ pub(crate) mod tests {
         (goes_on, stray): (u64, Option<(usize, Frame, ObjectId)>),
         each: &mut dyn FnMut(u64, &mut [Sim]),
     ) -> CutOff {
+        let row: RowOf<'_> = &|members| a_row_to_push(pe_world::preset::m1_line(), members);
+        apart_among(row, n, cuts, pushes, odd, goes, (goes_on, stray), each)
+    }
+
+    /// The same in the world that `row` makes for its members.
+    #[allow(clippy::too_many_arguments, reason = "each is another thing that may go wrong")]
+    fn apart_among(
+        row: RowOf<'_>,
+        n: usize,
+        cuts: &[(usize, usize, (u64, u64))],
+        pushes: &[(usize, u64, i32, f32)],
+        odd: [Odd; 3],
+        goes: &[(usize, GoesAndComes)],
+        (goes_on, stray): (u64, Option<(usize, Frame, ObjectId)>),
+        each: &mut dyn FnMut(u64, &mut [Sim]),
+    ) -> CutOff {
         use pe_seams::test_util::TestKeys;
         let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
         let (keys, hub) = (TestKeys::new(14, n as u32), Hub::default());
         *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
         let members: Vec<_> = (0..n).map(|i| (keys.key(i), 2.0 * i as f64)).collect();
-        let world = a_row_to_push(pe_world::preset::m1_line(), &members);
+        let world = row(&members);
         let game = |i: usize| {
             let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
             let mut world = crate::fault::FaultWorld::new(world, None);
@@ -27046,10 +27239,11 @@ pub(crate) mod tests {
         let first = until(cuts.iter().map(|c| c.2.1).min());
         let until = until(cuts.iter().map(|c| c.2.1).max());
         let moved = |s: &Sim| -> BTreeMap<i32, f64> {
-            let v = s.replica.view();
+            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
             let of = |c: i32| {
                 let first = Pos::ORIGIN.checked_add(pe_seams::Offset([3.0, 0.5, 8.0 * f64::from(c) + 4.0]));
-                Some((c, (v.objects.get(crate_at(c))?.pos - first.expect("in range")).0[0]))
+                let at = Some(crate_at(c)).filter(|x| is_worked_out(s, &w, *x)).and_then(|x| w.world_transform(x))?;
+                Some((c, (at.pos - first.expect("in range")).0[0]))
             };
             (-CRATES..=CRATES).filter_map(of).collect()
         };
@@ -27163,6 +27357,9 @@ pub(crate) mod tests {
         nothing_is_lost(&sims[..stay]);
         CutOff { sims, before, after }
     }
+
+    /// Makes a row of crates for these members, each so far along it.
+    type RowOf<'a> = &'a dyn Fn(&[(MemberKey, f64)]) -> pe_world::World;
 
     /// What came of [`cut_off_and_back`].
     struct CutOff {
@@ -27590,7 +27787,7 @@ pub(crate) mod tests {
             let link = (keys.key(1 - i), keys.key(i));
             hub.dark.lock().expect("the dark windows").insert(link, (at(from + more * hz), at(back)));
         }
-        let along = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
+        let along = |s: &Sim| lies_at(s, x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
         let (mut before, mut there) = ([None; 2], None);
         // Which places are on their way in whose world, each since when, and how many each had fetched when that began.
         let mut coming = [BTreeMap::new(), BTreeMap::new()];
@@ -27740,7 +27937,7 @@ pub(crate) mod tests {
                 let mut all = hub.dark.lock().expect("the dark windows");
                 all.extend([((k, keys.key(2)), dark), ((keys.key(2), k), dark)]);
             }
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             // As it lies before the third player falls silent: it moves a little until it is at rest.
             let mut first = place(&sims[0]).expect("the crate");
             let mut told = 0;
@@ -27809,7 +28006,7 @@ pub(crate) mod tests {
         };
         let mut sims: Vec<Sim> = (0..3).map(game).collect();
         let x = crate_at(2);
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
         let (comes, sure, end) = (15 * hz, 19 * hz, 40 * hz);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -28035,7 +28232,7 @@ pub(crate) mod tests {
                 if f == from + leaves + hz {
                     assert!(matches!(sims[2].leaving, Leaving::Left { .. }), "they never left: it tests nothing");
                 }
-                let at = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+                let at = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
                 let far = |s: &Sim| at(s).map(|(pos, _)| far_apart(pos, pos_of_crate(4)));
                 if f >= from && (f.is_multiple_of(20 * hz) || f == end || f < from + 30 * hz && f.is_multiple_of(hz)) {
                     let lies: Vec<_> = sims.iter().map(far).collect();
@@ -29813,7 +30010,7 @@ pub(crate) mod tests {
                         preconditions: vec![],
                         ops: vec![pe_world::edit::Op::SetRow {
                             id: pe_world::edit::Target::Existing(settings),
-                            row: pe_world::edit::Row::of(&pe_world::components::SimRange { cells: 1, largest: 0 }),
+                            row: pe_world::edit::Row::of(&pe_world::components::SimRange::of_cells(1)),
                         }],
                         blobs: vec![],
                     };
@@ -29864,7 +30061,7 @@ pub(crate) mod tests {
             preconditions: vec![],
             ops: vec![pe_world::edit::Op::SetRow {
                 id: pe_world::edit::Target::Existing(settings),
-                row: pe_world::edit::Row::of(&pe_world::components::SimRange { cells: 1, largest: 0 }),
+                row: pe_world::edit::Row::of(&pe_world::components::SimRange::of_cells(1)),
             }],
             blobs: vec![],
         };
@@ -29873,7 +30070,7 @@ pub(crate) mod tests {
             (Class::Input, push.encode())
         };
         let acts = [(0, 20, (Class::Edit, range.encode())), (0, 25, push(2)), (1, 30, push(-2))];
-        let place = |s: &Sim, c: i32| s.replica.view().objects.get(crate_at(c)).map(|o| o.pos);
+        let place = |s: &Sim, c: i32| lies_at(s, crate_at(c)).map(|o| o.pos);
         let mut before = Vec::new();
         let end = 110 * hz;
         for f in 1..=end {
@@ -29993,7 +30190,7 @@ pub(crate) mod tests {
             lacked
         };
         let reach = |s: &Sim| s.world().expect("a world").ranges().map_or(Reach::Everything, |r| r.reach());
-        let at = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0);
+        let at = |s: &Sim, n: i32| lies_at(s, crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0);
         // Beside the first player, and beside the second.
         let (here, there) = (0, 18);
         let to = |n: i32, x: f64| {
@@ -30007,7 +30204,7 @@ pub(crate) mod tests {
 
         let near =
             |sims: &mut [Sim; 2], x: [f64; 2], was: f64, run: &mut dyn FnMut(&mut [Sim; 2], u64) -> [bool; 2]| {
-                writes(&mut sims[0], settings, SimRange { cells: 2, largest: 0 });
+                writes(&mut sims[0], settings, SimRange::of_cells(2));
                 run(sims, 10);
                 for (i, s) in sims.iter().enumerate() {
                     assert_eq!(reach(s), Reach::NEAR, "game {i}");
@@ -30023,17 +30220,17 @@ pub(crate) mod tests {
             };
         near(&mut sims, [6.0, 7.0], 3.0, &mut run);
 
-        writes(&mut sims[1], settings, SimRange { cells: SimRange::WIDEST, largest: 0 });
+        writes(&mut sims[1], settings, SimRange::of_cells(8));
         let lacked = run(&mut sims, 20);
         assert_eq!(lacked, [true; 2], "it takes a moment, and they are told so");
         for (i, s) in sims.iter().enumerate() {
-            assert_eq!(reach(s), Reach::WIDEST, "game {i}");
+            assert_eq!(reach(s), Reach::Cells(8), "game {i}");
             assert!(!s.walking.lacks_some(), "game {i}: all of it came");
             assert!(lies(s, here, 6.0) && lies(s, there, 7.0), "game {i}: {:?}, {:?}", at(s, here), at(s, there));
         }
-        writes(&mut sims[0], settings, SimRange { cells: 0, largest: 0 });
+        writes(&mut sims[0], settings, SimRange::default());
         run(&mut sims, 3);
-        assert!(sims.iter().all(|s| reach(s) == Reach::WIDEST), "never all of it, where each has a part");
+        assert!(sims.iter().all(|s| reach(s) == Reach::All), "no limit");
         writes(&mut sims[1], crate_at(here), to(here, 5.0));
         writes(&mut sims[1], crate_at(there), to(there, 5.0));
         run(&mut sims, 5);
@@ -30068,14 +30265,14 @@ pub(crate) mod tests {
             let mut sims = [0, 1].map(|i| a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true));
             const FAR: i32 = -20;
             let near = [-1, 0, 1].map(crate_at);
-            let has = |s: &Sim| near.map(|id| s.replica.view().objects.get(id).map(|o| (o.pos - Pos::ORIGIN).0));
+            let has = |s: &Sim| near.map(|id| lies_at(s, id).map(|o| (o.pos - Pos::ORIGIN).0));
             // The frame from which on the domain has a range, and the one in which the place was ready.
             let (mut set, mut ready, mut right) = (None, None, None);
             for f in 1..=30 * hz {
                 let now = clock.host_time_of(Frame(f));
                 hub.now.store(now.0, Ordering::SeqCst);
                 if f == 5 * hz {
-                    writes(&mut sims[0], settings.expect("its settings"), SimRange { cells: 2, largest: 0 });
+                    writes(&mut sims[0], settings.expect("its settings"), SimRange::of_cells(2));
                 }
                 if f == 5 * hz + 2 {
                     puts_crate(&mut sims[1], FAR, [6.0, 0.5, 8.0 * f64::from(FAR) + 4.0]);
@@ -30113,8 +30310,7 @@ pub(crate) mod tests {
                 sims[1].walk_counts()
             );
             assert!(ready.is_some_and(|r| r < 5 * hz), "{ready:?}");
-            let far = [0, 1]
-                .map(|i: usize| sims[i].replica.view().objects.get(crate_at(FAR)).map(|o| (o.pos - Pos::ORIGIN).0));
+            let far = [0, 1].map(|i: usize| lies_at(&sims[i], crate_at(FAR)).map(|o| (o.pos - Pos::ORIGIN).0));
             assert!(far[0].is_some_and(|p| (p[0] - 6.0).abs() < 0.05) && far[0] == far[1], "{far:?}");
             // As long as they aim there they get what happens there, too.
             assert_eq!(has(&sims[1]), has(&sims[0]));
@@ -30297,6 +30493,137 @@ pub(crate) mod tests {
         assert!(wrong.is_empty(), "not right: {wrong:#?}");
     }
 
+    /// (Point 30, @engine-architect, @chunks-reviewer) Two stand beside a crate that falls, and the third one is 150 m away. The first one gives them the crate as it landed, and then the second one says that the
+    /// place is the same there. After that the game of the third one loses all that was sent, and steps everything since then again: the crate hangs in the air for them, though it was said to be the same.
+    /// - If the two are there, it's asked for again, and lies where it landed within 10 s.
+    /// - If it only steps everything again and loses nothing, no place is asked for (@chunks-reviewer).
+    /// - If both have left by then, nobody can say. It stays wrong, a minute later nobody asks any more, and settling goes on all the while.
+    ///
+    /// Red without a second look at what was the same, and if nobody asks for the place: in the first case it hangs there for good.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn a_place_that_isn_t_as_somebody_said_any_more_is_asked_for_again() {
+        let hz = u64::from(RATE.hz());
+        for (gone, loses) in [(false, true), (true, true), (false, false)] {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 3), Hub::default());
+            // Not in the crate's place, but beside it: where somebody stands something changes all the time, so every list names that place, and with it comes right whatever was wrong there, within half a minute.
+            let members = [(keys.key(0), 10.0), (keys.key(1), 150.0), (keys.key(2), 20.0)];
+            let mut world = a_whole_row_of_crates(pe_world::preset::m1_line(), &members);
+            world.set_sim_range(2).expect("a settings object");
+            const FAR: usize = 1;
+            const CRATE: i32 = -1;
+            let falls = 15 * hz;
+            // So long after the far one has it all is at rest there, and the first one has nothing more to name: else their next list would bring it again by chance.
+            let rests = 15 * hz;
+            // Until it has lost them nothing settles for the far one's replica, or it couldn't step that far back any more: as while somebody else is silent.
+            let settles_to = Arc::new(std::sync::atomic::AtomicU64::new(falls - hz));
+            let game = |i: usize| {
+                let settles_to = Arc::clone(&settles_to);
+                let made = |config| -> Box<dyn Replica> {
+                    let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
+                    let world = crate::fault::FaultWorld::new(world, None);
+                    let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
+                    let replica = crate::world::with_reruns(replica).with_runner(runner());
+                    match i {
+                        FAR => Box::new(Damaged { settles_to, ..counted(replica) }),
+                        _ => Box::new(replica),
+                    }
+                };
+                a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
+            };
+            let mut sims = [game(0), game(1), game(2)];
+            sims[2].exchange.says_nothing_before = Frame(u64::MAX);
+            let noted = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world").not_as_said().count();
+            let has = |sims: &[Sim]| [0, 1, 2].map(|i: usize| in_world(&sims[i], CRATE).expect("it is there"));
+            // When the far one had it, when they were told that it's the same, when the others were gone, when they lost it, and since when it is right again.
+            let [mut had, mut told, mut left, mut lost, mut again] = [None::<u64>; 5];
+            let (mut seen, mut same) = (0, 0);
+            let mut end = 120 * hz;
+            for f in 1..=300 * hz {
+                if f > end {
+                    break;
+                }
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                if f == falls {
+                    puts_crate(&mut sims[0], CRATE, [3.0, 3.5, -4.0]);
+                }
+                // So that it doesn't take half a minute until they are asked.
+                if f > falls + 3 * hz && f.is_multiple_of(hz) && told.is_none() {
+                    sims[FAR].exchange.hurry(now);
+                }
+                // Once the far one knows that both have left.
+                let others = [0, 2].map(|i| keys.key(i));
+                if gone && left.is_none() && told.is_some_and(|t| f > t) {
+                    let there = sims[FAR].agree.present();
+                    if others.iter().all(|m| !there.contains(m)) {
+                        sims[FAR].down.extend(others);
+                        left = Some(f);
+                    }
+                }
+                for (i, s) in sims.iter_mut().enumerate() {
+                    if i == FAR || left.is_none() {
+                        s.tick(now).expect("ticked");
+                    }
+                }
+                let is = has(&sims);
+                if had.is_none() && f > falls + 2 * hz && is[0] == is[FAR] && is[0][1] < 0.6 {
+                    had = Some(f);
+                    println!("gone {gone}: the far one has it at {:.1} s: {is:?}", f as f64 / hz as f64);
+                }
+                if had == Some(f.saturating_sub(rests)) {
+                    same = sims[FAR].exchange.counts().same;
+                    sims[2].exchange.says_nothing_before = Frame(0);
+                }
+                if had.is_some_and(|h| f > h + rests) && told.is_none() && sims[FAR].exchange.counts().same > same {
+                    told = Some(f);
+                    if gone {
+                        [0, 2].into_iter().for_each(|i| sims[i].leave());
+                    }
+                }
+                if if gone { left } else { told }.is_some_and(|t| f == t + 10) {
+                    let n = sims[FAR].replica.walks().expect("it walks").loses_what_came(loses);
+                    assert!(n > 0, "gone {gone}: it lost nothing, or can't step that again");
+                    settles_to.store(u64::MAX, Ordering::SeqCst);
+                    lost = Some(f);
+                    end = f + if gone { 90 } else { 45 } * hz;
+                    println!(
+                        "gone {gone}: at {:.1} s it stepped again with {n} answers, lost {loses}",
+                        f as f64 / hz as f64
+                    );
+                }
+                if lost.is_some() {
+                    seen = seen.max(noted(&sims[FAR]));
+                    let is_right = is[FAR][1] < 0.6;
+                    again = if is_right && seen > 0 { again.or(Some(f)) } else { None };
+                }
+            }
+            let is = has(&sims);
+            let settled = settled_s(&mut sims[FAR]);
+            println!(
+                "gone {gone}: {is:?}, noted {seen}, right again {again:?}, lost {lost:?}, settled {settled} s of {}",
+                end / hz
+            );
+            let lost = lost.expect("nobody said that it is the same, so this tests nothing");
+            if !loses {
+                assert_eq!((seen, is[FAR]), (0, is[0]), "nothing was missing, so nothing is asked for again");
+                assert!(settled + 10 > end / hz, "nothing was missing, settled up to {settled} s only");
+                continue;
+            }
+            // First of all what it's about: without a second look it hangs there for good.
+            assert_eq!(is[0] == is[FAR], !gone, "gone {gone}: whether it is right again: {is:?}, noted {seen}");
+            assert!(seen > 0, "gone {gone}: it went in again without a look, or this tests nothing: {is:?}");
+            assert_eq!(noted(&sims[FAR]), 0, "gone {gone}: it is still asked for");
+            assert!(settled + 10 > end / hz, "gone {gone}: settled up to {settled} s only");
+            if gone {
+                assert!(is[FAR][1] > 1.0, "nobody could say, so it stays: {is:?}");
+            } else {
+                assert!(again.is_some_and(|a| a < lost + 10 * hz), "within 10 s: {again:?} after {lost}");
+            }
+        }
+    }
+
     /// Walks along the row for as long as this isn't 0: down with 1, and up with -1.
     struct Steered(Arc<std::sync::atomic::AtomicI32>);
 
@@ -30466,7 +30793,7 @@ pub(crate) mod tests {
 
         /// Player `i` sets how far things are there.
         fn set_range(&mut self, i: usize, cells: u32) {
-            writes(&mut self.sims[i], self.settings, pe_world::components::SimRange { cells, largest: 0 });
+            writes(&mut self.sims[i], self.settings, pe_world::components::SimRange::of_cells(cells));
         }
 
         /// Player `i` moves crate `n` 3 m to the side.
@@ -30482,7 +30809,7 @@ pub(crate) mod tests {
 
         /// Where game `i` has crate `n`.
         fn at(&self, i: usize, n: i32) -> Option<[f64; 3]> {
-            self.sims[i].replica.view().objects.get(crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0)
+            lies_at(&self.sims[i], crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0)
         }
 
         /// Both worlds and the file, saved just now, have every crate where it was left.
@@ -30587,7 +30914,7 @@ pub(crate) mod tests {
         d.moves(1, behind);
         d.moves(0, ahead);
         d.run(2);
-        for (by, cells) in [(0, 2), (1, pe_world::components::SimRange::WIDEST)] {
+        for (by, cells) in [(0, 2), (1, 8)] {
             d.set_range(by, cells);
             for _ in 0..6 {
                 d.run(10);
@@ -30690,7 +31017,7 @@ pub(crate) mod tests {
         let mut d = RowWithFile::set_to_near("set-everything");
         let [behind, ahead] = RowWithFile::FAR;
         assert!((0..2).all(|i| d.at(i, behind).is_none() && d.at(i, ahead).is_none()), "nobody has them");
-        d.set_range(1, pe_world::components::SimRange::WIDEST);
+        d.set_range(1, 8);
         d.run(40);
         for (i, z) in [0.0, 150.0].into_iter().enumerate() {
             assert!(!d.sims[i].walking.lacks_some(), "game {i}: all of it came");
@@ -31263,7 +31590,7 @@ pub(crate) mod tests {
     #[derive(Clone, Debug, PartialEq)]
     struct CameTo {
         /// Everything that lies there: where, how it is turned, how large.
-        lies: Vec<(ObjectId, Pos, [f32; 4], f32)>,
+        lies: Vec<(ObjectId, Pos, [f32; 4], [f32; 3])>,
         counts: crate::walking::WalkCounts,
         /// The last frame at which everybody's place fits, against the last one stepped.
         behind: u64,
@@ -31367,9 +31694,15 @@ pub(crate) mod tests {
             }
         }
         let came = sims.iter_mut().zip(read).enumerate().map(|(i, (s, read))| {
-            let view = s.replica.view();
-            let all = view.objects.iter().filter(|o| o.hand_of.is_none() && o.body_of.is_none());
-            let lies = all.map(|o| (o.id, o.pos, o.rotation, o.radius)).collect();
+            use pe_world::components::{Collider, Hand, Player};
+            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+            let is_a_players = |x: ObjectId| w.store().get::<Hand>(x).is_some() || w.store().get::<Player>(x).is_some();
+            let all = w.store().objects().filter(|x| !is_a_players(*x) && is_worked_out(s, &w, *x));
+            let lies = all.filter_map(|x| {
+                let (at, size) = (w.world_transform(x)?, w.store().get::<Collider>(x).map_or([0.0; 3], |c| c.size));
+                Some((x, at.pos, at.rot, [0, 1, 2].map(|a: usize| size[a] * at.scale[a])))
+            });
+            let lies = lies.collect();
             let settled = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
             let c = CameTo { lies, counts: s.walk_counts(), behind: (end * hz).saturating_sub(settled), read };
             println!("{i}: {} behind, {:?}, reads {:?}", c.behind, c.counts, c.read);
@@ -31704,7 +32037,7 @@ pub(crate) mod tests {
         // They are about to go back to where they started: it is here before they are, as the first one has it, and goes again when
         // they stay after all. Red with a place that is called ready at once.
         let near = [-2, -1, 0, 1].map(crate_at);
-        let has = |s: &Sim| near.map(|id| s.replica.view().objects.get(id).map(|o| (o.pos, o.rotation)));
+        let has = |s: &Sim| near.map(|id| lies_at(s, id).map(|o| (o.pos, o.rot)));
         assert_eq!(has(&sims[1]), [None; 4], "{far:.0} m away");
         let (mut ready, mut f) = (None, 120 * hz);
         while f < 150 * hz {
@@ -31921,7 +32254,7 @@ pub(crate) mod tests {
             game(0).with_elsewhere(Box::new(file.elsewhere())).with_places_going(),
             game(1).with_letting_go(Box::new(|_| true)),
         ];
-        let place = |s: &Sim| s.replica.view().objects.get(pebble).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, pebble).map(|o| (o.pos, o.rot));
         let (stands, end, mut lay, mut without) = (18 * hz, 30 * hz, None, [false; 2]);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -32286,7 +32619,7 @@ pub(crate) mod tests {
         hub.delay.lock().expect("the delays").insert((other, me), 1_500_000_000);
         let on = (&clock, &hub);
         let x = crate_at(37);
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| o.pos);
+        let place = |s: &Sim| lies_at(s, x).map(|o| o.pos);
         run_games(&mut sims, on, 0, 1);
         let before = place(&sims[0]).expect("the crate");
         pushes(&mut sims[0], x, hz);
@@ -32294,14 +32627,28 @@ pub(crate) mod tests {
         let lay = place(&sims[0]).expect("the crate");
         assert!(lay.dist2(&before) > 0.25, "it was pushed");
         let had = sims[0].agree.stating().expect("it states").settled().expect("something settled");
-        run_games(&mut sims, on, 9, 100);
+        // On their way time stands still for them, and what lies there says nothing. One try takes up to a minute, and half a minute later comes the next one.
+        let mut end = 100;
+        run_games(&mut sims, on, 9, end);
+        while end < 200 && sims[0].leap.is_some() {
+            run_games(&mut sims, on, end, end + 5);
+            end += 5;
+        }
         let ends = sims[0].replica.ends();
         let ended = ends.of(&me).last().expect("their part ended").last;
         let settled = [0, 1].map(|i| settled_s(&mut sims[i]));
-        println!("settled for them up to {} at 9 s; their part ended at {}; settled {settled:?} s", had.0, ended.0);
+        println!(
+            "settled for them up to {} at 9 s; their part ended at {}; at {end} s settled {settled:?} s; {} tries, {} of them failed, the crate {:?}",
+            had.0,
+            ended.0,
+            sims[0].stats().jump_asks,
+            sims[0].stats().jumps_failed,
+            in_world(&sims[0], 37)
+        );
+        assert!(sims[0].leap.is_none() && sims[0].stats().jump_asks > 0, "they never got over");
         assert!(ended.0 > had.0 + hz, "it ended later than anything they kept: {} and {}", ended.0, had.0);
-        assert_eq!((sims[0].stats().jump_asks, place(&sims[0])), (1, Some(lay)), "settled {settled:?}");
-        assert!(settled.iter().all(|s| *s >= 85), "{settled:?}");
+        assert_eq!(place(&sims[0]), Some(lay), "settled {settled:?}");
+        assert!(settled.iter().all(|s| *s + 15 >= end), "{settled:?} of {end}");
     }
 
     /// (Regions; divergence.md 4.5q; @chunks-reviewer) Something in the first one's world couldn't be stepped again in time. They were there from
@@ -32602,7 +32949,7 @@ pub(crate) mod tests {
         let through = |s: &Sim| s.leap.is_none() && !s.replica.lacks_from_before();
         assert!(sims.iter().all(through), "{when:?}: nobody is on their way any more");
         assert!(settled.iter().all(|s| *s >= 135), "{when:?}: {settled:?}");
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation)).expect("the crate");
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot)).expect("the crate");
         assert!(sims.iter().all(|s| place(s) == place(&sims[0])), "{when:?}");
     }
 
@@ -33875,7 +34222,7 @@ pub(crate) mod tests {
             if f == push_at.0 {
                 let z = sims[1].replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
                 let n = ((z.expect("a head") - 4.0) / 8.0).round() as i32;
-                let lay = sims[1].replica.view().objects.get(crate_at(n)).map(|o| o.pos).expect("a crate");
+                let lay = lies_at(&sims[1], crate_at(n)).map(|o| o.pos).expect("a crate");
                 pushed = Some((n, lay));
                 let s = &mut sims[1];
                 let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
@@ -33913,7 +34260,10 @@ pub(crate) mod tests {
         for n in -CRATES..=CRATES {
             if (8.0 * f64::from(n) + 4.0 - z).abs() < 24.0 {
                 let at = |v: &pe_seams::FrameView| v.objects.get(crate_at(n)).map(|o| (o.pos, o.rotation));
-                assert!(at(&now).is_some() && at(&now) == at(&before), "crate {n}, as they see it");
+                // A crate is drawn up to some 22 m from them in this domain.
+                let is_drawn = (8.0 * f64::from(n) + 4.0 - z).abs() < 20.0;
+                assert!(at(&now).is_some() || !is_drawn, "crate {n}, as they see it");
+                assert!(at(&now) == at(&before) || !is_drawn, "crate {n}, as they saw it before");
                 let lies = |w: &pe_world::WorldSnapshot| w.store().get::<pe_sim::Transform>(crate_at(n)).copied();
                 assert!(
                     lies(&worlds[0]).is_some() && lies(&worlds[0]) == lies(&worlds[1]),
@@ -34277,7 +34627,7 @@ pub(crate) mod tests {
             // At 180 m.
             let x = crate_at(-23);
             let (from, free, end) = (15 * hz, 150 * hz, 210 * hz);
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             let head = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
             let first = place(&sims[0]).expect("the crate");
             let (mut ended, mut gone, mut seen, mut least, mut gave, mut late) = (None, false, None, u64::MAX, 0, 0);
@@ -34381,7 +34731,7 @@ pub(crate) mod tests {
             world.set_input_settings(settings).expect("within what is allowed");
             // At 180 m: A has it from the beginning and until they have walked on, and the others from 128 m on.
             let x = crate_at(-23);
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             let walks = [(12.0, 34.0), (42.0, 60.0), (104.0, 122.0), (106.0, 124.0)];
             let mut sims: Vec<Sim> = (0..4)
                 .map(|i| {
@@ -34477,7 +34827,7 @@ pub(crate) mod tests {
             world.set_input_settings(settings).expect("within what is allowed");
             // At 180 m.
             let x = crate_at(-23);
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             let game = |i: usize| {
                 let s = a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), false);
                 let at = place(&s).expect("the crate").0;
@@ -34673,7 +35023,7 @@ pub(crate) mod tests {
         };
         // The guest is far on before the owner comes.
         let mut sims = [game(0, Arc::new(SetsOut(45.0))), game(1, Arc::new(SetsOut(12.0)))];
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| o.pos);
+        let place = |s: &Sim| lies_at(s, x).map(|o| o.pos);
         let first = place(&sims[0]).expect("the crate");
         let (mut came, mut before) = (None::<u64>, None);
         for f in 1..=200 * hz {
@@ -36443,7 +36793,7 @@ pub(crate) mod tests {
                 if stood.is_none() && sims[1].walking.stands_in(&beyond).is_some() {
                     stood = Some(f);
                 }
-                let its = sims[1].replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
+                let its = lies_at(&sims[1], x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
                 if crossed.is_none() && its.is_some_and(|z| z < -192.0) {
                     crossed = Some(f);
                 }
@@ -36463,7 +36813,7 @@ pub(crate) mod tests {
             }
             let (_, before) = thrown.expect("thrown");
             let (w, counts, behind) = (snap(&sims[1]), sims[1].walk_counts(), 60 - least / hz);
-            let at = sims[1].replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0);
+            let at = lies_at(&sims[1], x).map(|o| (o.pos - Pos::ORIGIN).0);
             let cell =
                 at.and_then(|p| Pos::ORIGIN.checked_add(pe_seams::Offset(p)).ok()?.cell(pe_seams::presence::ORDINARY));
             println!(
@@ -36477,7 +36827,7 @@ pub(crate) mod tests {
             assert_eq!(crossed < stood, early, "crossed the border at {crossed}, and the place stood in at {stood}");
             assert!(w.starts().count() <= before + usize::try_from(counts.used).expect("few"), "and of no other");
             assert!(behind < 12, "{behind} s");
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             assert!(!both || place(&sims[0]) == place(&sims[1]), "{:?}", place(&sims[0]));
             assert!(sims.iter().all(|s| s.stats().desync_episodes == 0));
         }
@@ -36615,7 +36965,7 @@ pub(crate) mod tests {
         let snap = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
         // At 188 m, 4 m before the place.
         let x = crate_at(-24);
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
         let settled = |s: &mut Sim| s.agree.stating().expect("it states").settled().map_or(0, |s| s.0);
         // When the second one is beside the place that they go to last, the first one beside the place, and the second one sets off.
         let (mut near, mut there, mut sets_off) = (None, None, None::<u64>);
@@ -37791,6 +38141,504 @@ pub(crate) mod tests {
         assert!(counted.iter().all(|c| c == &counted[0]), "{counted:?}");
     }
 
+    /// How the third one's machine comes to lack a script that the two others run.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Lacks {
+        /// It can't build it, and the script is there from the beginning.
+        FromTheStart,
+        /// The first one puts it in at second 20, and this machine can't build it.
+        PutInLater,
+        /// The same at second 1, before the third one has said anything of what is there.
+        PutInAtOnce,
+        /// The same, but it only takes so many seconds to build it.
+        Slow(u64),
+        /// It takes so many seconds until the build fails, and the game goes on for ten minutes after that.
+        Fails(u64),
+    }
+
+    /// (@step4-scripts; `cant-build-v040.md`) One of three who were there from the beginning can't build the script that the two others run. A door counts on in every step, since a cup lies beside it all along. The others aren't held up by
+    /// that player and lose nothing by them: at every moment their door has counted as often as they have stepped with it, and everything settles for them. With two players it can't come to that: both have to have built a script before it starts.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_can_t_build_a_script_changes_nothing_for_the_others() {
+        one_can_t_build(4.0, Lacks::FromTheStart);
+    }
+
+    /// The same with the second one 100 m away: then it is one against one beside the door, and whose version of a place counts goes by its hash.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_can_t_build_a_script_changes_nothing_for_the_only_one_beside_them() {
+        one_can_t_build(100.0, Lacks::FromTheStart);
+    }
+
+    /// The same with the script put in while they play.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_others() {
+        one_can_t_build(4.0, Lacks::PutInLater);
+    }
+
+    /// The same with the second one 100 m away.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_can_t_build_a_script_that_is_put_in_later_changes_nothing_for_the_only_one_beside_them() {
+        one_can_t_build(100.0, Lacks::PutInLater);
+    }
+
+    /// The same with the script put in so early that whoever can't build it has said nothing yet of what is there, as with somebody who has only just come in.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_can_t_build_a_script_that_is_put_in_at_once_changes_nothing_for_the_others() {
+        one_can_t_build(4.0, Lacks::PutInAtOnce);
+    }
+
+    /// The same, but it builds for a minute and then fails. What this player pushed meanwhile lies there for the others, who go on for ten minutes after that and settle. Red with one that falls silent as long as it builds, and with
+    /// one that never does.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_builds_a_script_until_it_fails_leaves_the_others_what_they_did() {
+        one_can_t_build(4.0, Lacks::Fails(60));
+    }
+
+    /// (@coordinator-opus) The same, but its build takes four minutes and then works. Nobody begins anew for it, and in the end all three have the same.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_takes_four_minutes_to_build_a_script_makes_nobody_begin_anew() {
+        one_can_t_build(4.0, Lacks::Slow(240));
+    }
+
+    /// (@chunks-reviewer) The same with the script put in while they play, and the second one 100 m away: once the third one has fallen silent, the second one walks up to the door. It was in places there that the third one was in before,
+    /// and nobody will ever say how those are. Both who are left have the same door, and everything settles on for both.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn whoever_walks_up_to_a_door_beside_somebody_who_can_t_build_it_settles_on() {
+        one_can_t_build_and(100.0, Lacks::PutInLater, true);
+    }
+
+    /// Walks straight on for as long as this is set.
+    struct WhileSet(Arc<AtomicBool>);
+
+    impl pe_seams::MoveFeed for WhileSet {
+        fn move_at(&self, at: HostTime) -> Option<MoveInput> {
+            Strolls(if self.0.load(Ordering::SeqCst) { 1.0 } else { 0.0 }, f64::INFINITY).move_at(at)
+        }
+    }
+
+    /// `second`: where the second one stands along the row, in metres from the first one, who is beside the door. The third one is 8 m from it.
+    fn one_can_t_build(second: f64, lacks: Lacks) {
+        one_can_t_build_and(second, lacks, false);
+    }
+
+    /// `comes`: whether the second one walks up to the door at second 45.
+    fn one_can_t_build_and(second: f64, lacks: Lacks, comes: bool) {
+        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
+        let all =
+            std::thread::Builder::new().stack_size(stack).spawn(move || beside_one_who_lacks(second, lacks, comes));
+        all.expect("a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn beside_one_who_lacks(second: f64, lacks: Lacks, comes: bool) {
+        use pe_seams::test_util::TestKeys;
+        use pe_world::edit::{AssetTarget, Op, Row, Target};
+        use pe_world::script::tag_desc;
+        /// When the door closes, if the second one comes.
+        const CLOSES: u64 = 120;
+        let put_in: u64 = if lacks == Lacks::PutInAtOnce { 1 } else { 20 };
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (TestKeys::new(12, 3), Hub::default());
+        let members = [(keys.key(0), 0.0), (keys.key(1), second), (keys.key(2), 8.0)];
+        let cup = [-2.0, 0.03, 1.0];
+        let (world, wasm, script, source) = if lacks == Lacks::FromTheStart {
+            let (w, wasm, script) = a_door_and_a_cup(&keys, &members, cup, 2.5);
+            (w, wasm, script, None)
+        } else {
+            let mut w = a_row_with_a_cup(&members, cup);
+            w.create(DOOR, None, MemberKey::LOGIC, pe_world::GENESIS).expect("made");
+            let at = Pos::ORIGIN.checked_add(pe_seams::Offset([-2.0, 1.0, 0.0])).expect("in range");
+            w.insert(DOOR, pe_sim::Transform::at(at)).expect("placed");
+            let (wasm, source, script) = the_doorway("pe-app-doorway-later");
+            (w, wasm, script, Some(source))
+        };
+        let mut inboxes = Vec::new();
+        let mut game = |i: usize| {
+            let (settings, run) = crate::net::runner_settings();
+            let mut runner = pe_replica::logic::LogicRunner::new(settings, run).expect("a runner");
+            match lacks {
+                _ if i < 2 => {
+                    runner.insert(&wasm).expect("it loads");
+                }
+                Lacks::FromTheStart => runner.inbox().builds_nothing("no compiler".into()),
+                Lacks::PutInLater | Lacks::PutInAtOnce | Lacks::Slow(_) | Lacks::Fails(_) => {}
+            }
+            inboxes.push(runner.inbox());
+            let made = |config| -> Box<dyn Replica> {
+                let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
+                let world = crate::fault::FaultWorld::new(world, None);
+                let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
+                Box::new(crate::world::with_reruns(replica).with_runner(Box::new(runner)))
+            };
+            a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
+        };
+        let dir =
+            std::env::temp_dir().join(format!("pe-own-version-{}-{lacks:?}-{second}-{comes}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let place = crate::joining::Place {
+            versions: crate::home::versions::Versions::at(dir.clone()),
+            settings: crate::home::Settings { domain: Some([7; 16]), ..Default::default() },
+            built: (pe_world::preset::m1_line(), 7),
+        };
+        let gone = Arc::new(std::sync::Mutex::new(None));
+        let goes = gone.clone();
+        // In this order: `inboxes` is by player.
+        let (one, two, third) = (game(0), game(1), game(2));
+        let third = third.with_place_versions(place);
+        let third = third.with_on_removed(Box::new(move |end, _| *goes.lock().expect("the end") = Some(end)));
+        let walks = Arc::new(AtomicBool::new(false));
+        let two = if comes { two.with_moves(Arc::new(WhileSet(walks.clone()))) } else { two };
+        let mut sims = [one, two, third];
+        let of = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
+        let door = |s: &Sim| -> Option<[u32; 3]> {
+            let w = of(s);
+            let row = w.store().get_raw(door_component(&script, "Door"), DOOR)?;
+            Some([4, 8, 12].map(|at| u32::from_le_bytes(row[at..at + 4].try_into().expect("four bytes"))))
+        };
+        let steps = |s: &Sim| door(s).map(|d| d[2]);
+        let anew = |s: &Sim| of(s).anew().map(|a| a.from.0);
+        let end = match lacks {
+            Lacks::Slow(takes) => put_in + takes + 120,
+            Lacks::Fails(takes) => put_in + takes + 600,
+            _ => 150,
+        };
+        // Those beside the door: whoever is far away has an old copy of it. How far its count is behind their frame, at least and at most.
+        let beside = if second > 50.0 { 1 } else { 2 };
+        let mut behind = [[u64::MAX, 0]; 2];
+        let (mut voted, mut on) = ([false; 3], false);
+        let mut held = 0;
+        // Whether the others had heard a word of the third one on what is there, as that one fell silent.
+        let mut had_word = None;
+        // Since when the second one is there, and whether the door was a guess for them then.
+        let (mut there, mut guessed) = (None, false);
+        // What the first one sends the third one.
+        let sent = |s: &Sim| {
+            let told = s.net.as_ref().map(|n| n.told()).unwrap_or_default();
+            let to = pe_seams::world_api::MemberId::from(keys.key(2));
+            told.into_iter().find(|m| m.member == to).map(|m| m.sent.messages).unwrap_or_default()
+        };
+        let mut sent_as_it_fails = Default::default();
+        for t in 0..end {
+            if let Some(source) = source.clone().filter(|_| t == put_in) {
+                match lacks {
+                    Lacks::Slow(_) | Lacks::Fails(_) => inboxes[2].build_started(script.module),
+                    _ => inboxes[2].fail(script.module, "no compiler".into()),
+                }
+                let version = pe_seams::Hash(pe_world::BlobRef::of(&source).hash);
+                let mut components = vec![tag_desc(&version)];
+                components.extend(script.components.iter().cloned());
+                let ids = [1, 2].map(|k| pe_seams::Hash([k; 32]));
+                let commit = Op::commit_script(AssetTarget::New(0), None, source, ids[0], ids[1], script.module, 0);
+                edits(&mut sims[0], vec![Op::Register { components, modes: vec![] }, commit]);
+            }
+            if t == 60 && matches!(lacks, Lacks::Slow(_) | Lacks::Fails(_)) {
+                // Whoever builds goes on playing: they push the crate beside them.
+                pushes_the_crate(&mut sims[2]);
+            }
+            if comes && t == CLOSES {
+                // The cup is pushed away and the door closes, so what it has counted stays. Before that, whoever isn't in its place may hear of its newest step a moment later.
+                let s = &mut sims[0];
+                let (domain, stamp) = (s.replica.domain(), Frame(s.replica.frame().0 + 6));
+                let l = s.local.as_mut().expect("a player");
+                let impulse = [0.0, 0.0, 5.0 * 400.0 * 0.06f32.powi(3)];
+                let push = pe_world::Input::Push { object: CUP, impulse, at: None }.encode();
+                let entry = l.chain.entry(domain, stamp, Class::Input, push);
+                l.chain.submit(&mut *s.agree, entry).expect("its own");
+            }
+            if t == 100 && lacks == Lacks::PutInLater {
+                assert!(sims[2].own_version.is_silent(), "it tests nothing");
+                pushes_the_crate(&mut sims[2]);
+            }
+            if lacks == Lacks::Fails(t.wrapping_sub(put_in)) {
+                sent_as_it_fails = sent(&sims[0]);
+            }
+            if lacks == Lacks::Slow(t.wrapping_sub(put_in)) {
+                inboxes[2].load(&wasm).expect("it loads");
+            }
+            if lacks == Lacks::Fails(t.wrapping_sub(put_in)) {
+                assert!(!sims[2].own_version.is_silent(), "silent for a build that only takes long");
+                inboxes[2].fail(script.module, "no compiler".into());
+            }
+            for f in t * u64::from(RATE.hz()) + 1..=(t + 1) * u64::from(RATE.hz()) {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+                if had_word.is_none() && sims[2].own_version.is_silent() {
+                    had_word = Some(sims[..2].iter().any(|s| of(s).words().contains_key(&keys.key(2))));
+                }
+                for (i, s) in sims.iter_mut().enumerate().take(2) {
+                    if voted[i] {
+                        continue;
+                    }
+                    let w = of(s);
+                    let waits = w.pending().iter().find(|(_, p)| p.void.is_none() && p.voters.contains(&keys.key(i)));
+                    if let Some((asset, p)) = waits {
+                        let op = Op::AttestBuild { script: *asset, version: p.v(), module: p.author_module };
+                        makes(s, vec![op]);
+                        voted[i] = true;
+                    }
+                }
+                let runs = of(&sims[0]).modules().values().next().map(|m| m.v());
+                if let Some(v) = runs.filter(|_| lacks != Lacks::FromTheStart && !on) {
+                    on = true;
+                    println!("the script runs from about frame {f} on");
+                    let door: Vec<u8> = [2.5f32.to_bits(), 0, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let set = |id, component, bytes| Op::SetRow {
+                        id: Target::Existing(id),
+                        row: Row { component, instance: 0, bytes },
+                    };
+                    let tag = tag_desc(&v).id();
+                    let rows = vec![
+                        set(DOOR, tag, vec![]),
+                        set(DOOR, door_component(&script, "Door"), door),
+                        set(CUP, tag, vec![]),
+                        set(CUP, door_component(&script, "Knocks"), vec![0; 4]),
+                    ];
+                    makes(&mut sims[0], rows);
+                }
+                for (s, b) in sims.iter().zip(&mut behind).filter(|_| !comes || t < CLOSES) {
+                    let Some(n) = steps(s).filter(|n| *n > 0) else { continue };
+                    let is = s.replica.frame().0.saturating_sub(u64::from(n));
+                    *b = [is.min(b[0]), is.max(b[1])];
+                }
+            }
+            for s in &mut sims[..beside] {
+                held = held.max((t + 1).saturating_sub(settled_s(s)));
+            }
+            if comes && t == 45 {
+                assert!(sims[2].own_version.is_silent(), "it tests nothing");
+                walks.store(true, Ordering::SeqCst);
+            }
+            // The third one stands in their way.
+            let head = sims[1].replica.view().heads.iter().find(|h| h.own).map(|h| h.pos);
+            if comes && there.is_none() && head.is_some_and(|h| (h - Pos::ORIGIN).0[2] < 14.0) {
+                walks.store(false, Ordering::SeqCst);
+                there = Some(t);
+            }
+            guessed |= there.is_some() && of(&sims[1]).open().things.contains_key(&DOOR);
+            if t % 10 == 9 {
+                for (i, s) in sims.iter_mut().enumerate() {
+                    let (frame, counted, settled) = (s.replica.frame().0, steps(s), settled_s(s));
+                    println!(
+                        "{} s, player {i}: at frame {frame}, the door has counted {counted:?}, settled {settled} s, goes over: {}, all began anew: {:?}, {} guesses, plays on alone: {}, kept from {:?}",
+                        t + 1,
+                        s.leap.is_some(),
+                        anew(s),
+                        of(s).open().things.len(),
+                        s.own_version.is_silent(),
+                        s.agree.kept_from().0
+                    );
+                    // What the door goes by, if it is a guess.
+                    let w = of(s);
+                    let bodies = (0..3).filter_map(|k| w.body_of(keys.key(k)));
+                    for x in [DOOR, CUP].into_iter().chain(bodies).filter(|_| w.open().things.contains_key(&DOOR)) {
+                        let cell = w.places().cell(x);
+                        println!(
+                            "    {x:?} in {cell:?}: a guess {:?}, old {}, its place old {:?}, right up to {:?}",
+                            w.open().things.get(&x),
+                            w.is_old_thing(x),
+                            cell.map(|c| w.is_old(&c)),
+                            cell.map(|c| w.right_up_to(&c))
+                        );
+                    }
+                }
+            }
+        }
+        let lost = behind[..beside].iter().map(|b| b[1].saturating_sub(b[0])).max().unwrap_or_default();
+        let settled = settled_s(&mut sims[0]);
+        println!(
+            "{lacks:?}: the others lost up to {lost} steps of the door's, {behind:?}; settled up to {settled} s of {end}, and at most {held} s behind"
+        );
+        assert!(behind[0][1] > 0 && (on || lacks == Lacks::FromTheStart), "it tests nothing");
+        assert!(
+            sims.iter().all(|s| anew(s).is_none()),
+            "all began anew: {:?}",
+            sims.iter().map(anew).collect::<Vec<_>>()
+        );
+        assert!(lost < 10, "a version without the script counted: {lost} steps");
+        assert!(settled + 15 > end, "nothing settles any more for the others: {settled}");
+        if matches!(lacks, Lacks::FromTheStart | Lacks::PutInAtOnce) {
+            assert_eq!(had_word, Some(false), "somebody had the third one's word already: it tests nothing");
+        }
+        if comes {
+            let of_second = settled_s(&mut sims[1]);
+            println!("the second one is there from second {there:?} on, a guess: {guessed}, settled {of_second} s");
+            assert!(there.is_some_and(|t| t < 90), "they never got to the door: {there:?}");
+            assert!(of_second + 15 > end, "nothing settles any more for whoever came: {of_second}");
+            assert!(guessed, "the door was no guess for whoever came: it tests nothing");
+            println!("the doors in the end: {:?} and {:?}", door(&sims[0]), door(&sims[1]));
+            assert!(
+                door(&sims[0]).is_some_and(|d| d[..2] == [0, 1]),
+                "it didn't open and close once: it tests nothing"
+            );
+            assert_eq!(door(&sims[0]), door(&sims[1]), "not the same door for both");
+        }
+        if let Lacks::Slow(_) = lacks {
+            assert_eq!(steps(&sims[0]), steps(&sims[2]), "not the same door for whoever took longer");
+            let lies = |s: &Sim| of(s).store().world_transform(crate_at(1)).expect("a crate").pos;
+            let went = (lies(&sims[0]) - pos_of_crate(1)).0[0].abs();
+            assert!(went > 0.5, "what they pushed meanwhile lies where it was: {went}");
+            assert!(sims.iter().all(|s| lies(s) == lies(&sims[0])), "the crate lies elsewhere for one of them");
+        } else {
+            assert!(!sims[2].replica.script_notes().not_run.is_empty(), "it tests nothing");
+            let apart = [0, 1, 2].map(|i: usize| sims[i].own_version.is_silent());
+            assert_eq!(apart, [false, false, true], "only whoever can't build it plays on in their own version");
+            assert!(sims[..2].iter().all(|s| s.own_version.is_apart(&keys.key(2))), "somebody still waits for them");
+            let reads = [0, 1, 2].map(|i: usize| sims[i].own_version.shown().map(|x| (x.line.clone(), x.joins_again)));
+            println!("they read: {reads:?}");
+            assert_eq!(reads.map(|x| x.map(|x| x.1)), [Some(false), Some(false), Some(true)]);
+            assert!(sims[2].leap.is_none(), "they are sent round");
+            let alone = settled_s(&mut sims[2]);
+            assert!(alone + 15 > end, "nothing settles in their own version: {alone}");
+        }
+        if let Lacks::Fails(_) = lacks {
+            println!(
+                "to whoever is silent the first one sent {:?}, and before that {sent_as_it_fails:?}",
+                sent(&sims[0])
+            );
+            let lies = |s: &Sim| of(s).store().world_transform(crate_at(1)).expect("a crate").pos;
+            let went = (lies(&sims[0]) - pos_of_crate(1)).0[0].abs();
+            assert!(went > 0.5, "what they pushed before their build failed lies where it was: {went}");
+            assert!(lies(&sims[0]) == lies(&sims[1]), "the crate lies elsewhere for one of the others");
+        }
+        if lacks == Lacks::PutInLater {
+            // They leave and join again: their version is saved, and only then their game ends. The others hear that they left.
+            assert!(gone.lock().expect("the end").is_none(), "they go by themselves: {gone:?}");
+            let lies = |s: &Sim| of(s).store().world_transform(crate_at(1)).expect("a crate").pos;
+            let went = |s: &Sim| (lies(s) - pos_of_crate(1)).0[0].abs();
+            assert!(went(&sims[2]) > 0.5, "they pushed nothing in their own version: {}", went(&sims[2]));
+            sims[2].join_again();
+            let is_in = |s: &Sim| s.agree.present_table().members().contains_key(&keys.key(2));
+            assert!(is_in(&sims[0]) && is_in(&sims[1]), "it tests nothing");
+            let mut left = false;
+            for f in end * u64::from(RATE.hz()) + 1..=(end + 20) * u64::from(RATE.hz()) {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+                if !left && gone.lock().expect("the end").is_some() {
+                    left = true;
+                    let saved = crate::home::versions::Versions::at(dir.clone()).list().expect("the versions");
+                    assert_eq!(saved.len(), 1, "theirs is saved before they go");
+                    // As the manager does it.
+                    sims[2].leave();
+                } else if !left {
+                    // The version is written on a thread in real time.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            // All three were there from the beginning: then it is whoever has the lowest key.
+            let to = keys.key(0).min(keys.key(1));
+            assert_eq!(*gone.lock().expect("the end"), Some(crate::join::OwnEnd::JoinsAgain { saved: true, to }));
+            assert!(!is_in(&sims[0]) && !is_in(&sims[1]), "the others don't know that they left");
+            // As they go everything goes out again, their own actions too. What they did alone stays in their version.
+            for s in &sims[..2] {
+                assert!(went(s) < 0.05, "what they pushed in their own version moved it for the others: {}", went(s));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The player pushes the crate beside them, by half a metre at least.
+    fn pushes_the_crate(s: &mut Sim) {
+        let (domain, stamp) = (s.replica.domain(), Frame(s.replica.frame().0 + 6));
+        let l = s.local.as_mut().expect("a player");
+        let push = pe_world::Input::Push { object: crate_at(1), impulse: [500.0, 0.0, 0.0], at: None }.encode();
+        let entry = l.chain.entry(domain, stamp, Class::Input, push);
+        l.chain.submit(&mut *s.agree, entry).expect("its own");
+    }
+
+    /// (@chunks-reviewer) Two were there, and the second one leaves while the first one's machine still builds the script that runs. Then the build fails, and nobody is there to fall silent to.
+    /// - **Everything settles for whoever is alone,** in the version they have. Red with one that goes on without the script only once it falls silent.
+    /// - **They put another one in that nobody begins to build, and only then take the first one out.** From the second one's start on nothing is stated here, though nobody ever said that it can't be built, and the first one isn't missed
+    ///   any more. Red with one that goes on without scripts for good, and with one that goes on without every script that started before their own version ended.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of a game on scripted time (run with --release)")]
+    fn whoever_is_alone_as_their_build_fails_settles_and_waits_for_the_next_script() {
+        let stack = crate::replay::MIN_STACK.max(crate::net::runner_settings().0.thread_stack());
+        let all = std::thread::Builder::new().stack_size(stack).spawn(alone_as_it_fails);
+        all.expect("a thread").join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    }
+
+    fn alone_as_it_fails() {
+        use pe_seams::test_util::TestKeys;
+        use pe_world::edit::{AssetTarget, Op};
+        use pe_world::script::tag_desc;
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (TestKeys::new(12, 2), Hub::default());
+        let members = [(keys.key(0), 0.0), (keys.key(1), 8.0)];
+        let (world, wasm, script) = a_door_and_a_cup(&keys, &members, [-2.0, 0.03, 1.0], 2.5);
+        let mut inboxes = Vec::new();
+        let mut game = |i: usize| {
+            let (settings, run) = crate::net::runner_settings();
+            let mut runner = pe_replica::logic::LogicRunner::new(settings, run).expect("a runner");
+            if i == 1 {
+                runner.insert(&wasm).expect("it loads");
+            }
+            inboxes.push(runner.inbox());
+            let made = |config| -> Box<dyn Replica> {
+                let world = pe_replica::PeWorld::new(world.clone(), pe_seams::DomainId(0));
+                let world = crate::fault::FaultWorld::new(world, None);
+                let replica = pe_replica::ReplicaImpl::new(world, config).expect("a replica");
+                Box::new(crate::world::with_reruns(replica).with_runner(Box::new(runner)))
+            };
+            a_game_on(made, Budget::new(RATE), i, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
+        };
+        let mut sims = [game(0), game(1)];
+        let of = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
+        inboxes[0].build_started(script.module);
+        run_games(&mut sims, (&clock, &hub), 0, 20);
+        sims[1].leave();
+        // Whoever leaves may take 15 s to have stored what only they have.
+        run_games(&mut sims, (&clock, &hub), 20, 38);
+        assert!(!sims[0].agree.present_table().members().contains_key(&keys.key(1)), "they are still there");
+        // From here on the other game doesn't run any more.
+        let one = &mut sims[..1];
+        run_games(one, (&clock, &hub), 38, 40);
+        let building = settled_s(&mut one[0]);
+        inboxes[0].fail(script.module, "no compiler".into());
+        run_games(one, (&clock, &hub), 40, 80);
+        let settled = settled_s(&mut one[0]);
+        println!("settled {building} s as it failed at 40 s, and {settled} s at 80 s");
+        assert!(one[0].own_version.is_closed() && !one[0].own_version.is_silent(), "it tests nothing");
+        assert!(settled > 65, "nothing settles for whoever is alone: {settled} s of 80");
+
+        // One without components, whose module nobody has.
+        let source = pe_world::script::pack_source(&[("src/lib.rs", b"// another one".as_slice())]).expect("one");
+        let source: bytes::Bytes = source.into();
+        let version = pe_seams::Hash(pe_world::BlobRef::of(&source).hash);
+        let [toolchain, sdk, module] = [1, 2, 9].map(|k| pe_seams::Hash([k; 32]));
+        let commit = Op::commit_script(AssetTarget::New(0), None, source, toolchain, sdk, module, 0);
+        edits(&mut one[0], vec![Op::Register { components: vec![tag_desc(&version)], modes: vec![] }, commit]);
+        run_games(one, (&clock, &hub), 80, 82);
+        let w = of(&one[0]);
+        if let Some((asset, p)) = w.pending().iter().find(|(_, p)| p.void.is_none()) {
+            makes(&mut one[0], vec![Op::AttestBuild { script: *asset, version: p.v(), module: p.author_module }]);
+        }
+        run_games(one, (&clock, &hub), 82, 85);
+        let w = of(&one[0]);
+        assert_eq!(w.modules().len(), 2, "it doesn't run: {:?}", w.pending());
+        // It may still come, for as long as a build may wait for its turn: they take the first one out before that is over.
+        let first = w.modules().iter().find(|(_, m)| m.author_module == script.module);
+        let (asset, base) = first.map(|(a, m)| (*a, m.version)).expect("the first one");
+        makes(&mut one[0], vec![Op::RemoveScript { script: asset, base }]);
+        run_games(one, (&clock, &hub), 85, 90);
+        assert_eq!(of(&one[0]).modules().len(), 1, "the first one is still there");
+        assert!(!one[0].own_version.is_closed(), "their version is still closed");
+        run_games(one, (&clock, &hub), 90, 150);
+        let (settled, without) = (settled_s(&mut one[0]), one[0].replica.without_a_script());
+        println!("settled {settled} s at 150 s, without: {without:?}");
+        assert!(settled <= 85, "a world without the second script is stated: settled {settled} s");
+        let from = without.filter(|(_, failed)| !failed).map(|(from, _)| from.0 / u64::from(RATE.hz()));
+        assert!(from.is_some_and(|s| (80..=85).contains(&s)), "it isn't the second one that is missed: {without:?}");
+    }
+
     /// Two at a door in the middle, along the row: where they stand, where the cup lies at first, how far the door looks, and how fast the second one pushes the cup, there and back.
     #[derive(Clone, Copy)]
     struct AtDoor {
@@ -37970,7 +38818,7 @@ pub(crate) mod tests {
         };
         let mut sims = [game(0, 25.0), game(1, 5.0)];
         let (x, pushed) = (crate_at(-2), 25 * hz + hz / 2);
-        let place = |s: &Sim, x| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim, x| lies_at(s, x).map(|o| (o.pos, o.rot));
         let first = place(&sims[0], x).expect("the crate").0;
         let (mut unlike, mut longest, mut far, mut had) = (0, 0, 0.0f64, [false; 2]);
         for f in 1..=40 * hz {
@@ -38014,6 +38862,133 @@ pub(crate) mod tests {
         }
     }
 
+    /// How the first one of [`settles_as_they_go`] is gone, in which second.
+    #[derive(Clone, Copy, Debug)]
+    enum Away {
+        Leaves(u64),
+        Crashes(f64),
+    }
+
+    /// Players who start at `from` along the row of crates and walk as `goes` says, how fast and in which seconds. From second 5 on settling is never more than eight seconds behind for anybody, and at second
+    /// `end`, when all have stood still for a while, everybody has every crate in the same spot. `goes_away`: the first one does, and if they left, what they have then is compared as well.
+    fn settles_as_they_go(from: &[f64], goes: &[(f32, [f64; 2])], end: u64, goes_away: Option<Away>) {
+        use pe_seams::test_util::TestKeys;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (TestKeys::new(12, from.len() as u32), Hub::default());
+        let members: Vec<_> = from.iter().enumerate().map(|(i, z)| (keys.key(i), *z)).collect();
+        let world = a_row_to_push(pe_world::preset::m1_line(), &members);
+        let game = |(i, (speed, during)): (usize, &(f32, [f64; 2]))| {
+            a_game_at(Budget::new(RATE), i, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), true)
+                .with_moves(Arc::new(SetsOff(*speed, *during)))
+        };
+        let mut sims: Vec<Sim> = goes.iter().enumerate().map(game).collect();
+        let (mut behind, mut gone) = (vec![(0, 0); sims.len()], false);
+        for f in 1..=end * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            match goes_away {
+                Some(Away::Leaves(s)) if f == s * hz => sims[0].leave(),
+                Some(Away::Crashes(at)) if !gone && f as f64 >= at * hz as f64 => {
+                    gone = true;
+                    sims[1..].iter_mut().for_each(|s| _ = s.down.insert(keys.key(0)));
+                }
+                _ => {}
+            }
+            for (i, s) in sims.iter_mut().enumerate().filter(|(i, _)| *i > 0 || !gone) {
+                s.tick(now).expect("ticked");
+                let settled = s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
+                if f > 5 * hz {
+                    behind[i] = behind[i].max((f - settled.min(f), f));
+                }
+            }
+            if !gone && matches!(sims[0].leaving, Leaving::Left { .. }) {
+                gone = true;
+                sims[1..].iter_mut().for_each(|s| _ = s.down.insert(keys.key(0)));
+            }
+        }
+        assert_eq!(gone, goes_away.is_some(), "whether the first one is gone");
+        println!(
+            "heads {:?}, behind at most {behind:?}",
+            sims[usize::from(gone)..].iter().map(along_the_row).collect::<Vec<_>>()
+        );
+        // Whoever crashed may have been the only one who knew something.
+        let from = usize::from(matches!(goes_away, Some(Away::Crashes(_))));
+        let other: Vec<_> = (-CRATES..=CRATES)
+            .map(|n| (n, sims[from..].iter().map(|s| in_world(s, n)).collect::<Vec<_>>()))
+            .filter(|(_, is)| is.iter().any(|at| *at != is[0]))
+            .collect();
+        assert!(other.is_empty(), "not the same for all: {other:?}");
+        let settled: Vec<u64> = sims[usize::from(gone)..].iter_mut().map(settled_s).collect();
+        assert!(settled.iter().all(|s| s + 8 > end), "settled up to {settled:?} of {end} s");
+        // Nobody knows at once that somebody has crashed.
+        let crashed = matches!(goes_away, Some(Away::Crashes(_)));
+        assert!(crashed || behind.iter().all(|(most, _)| *most < 8 * hz), "settling is {behind:?} frames behind");
+    }
+
+    /// (@engine-architect; found on `two_who_run_side_by_side_…`) Two run side by side along a row of crates, 3 m apart, for 50 s, and it goes on settling. Whoever is behind comes into each new place a moment after
+    /// the other one, for whom time runs there already, and has an old copy of it until they are told. Red with that stated as if it were right: the two differ at that frame, and nothing settles past it for ten seconds,
+    /// but the next place comes after six.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+    fn it_goes_on_settling_while_two_run_side_by_side() {
+        settles_as_they_go(&[-9.0, -6.0], &[(1.0, [10.0, 60.0]); 2], 75, None);
+    }
+
+    /// The same at walking speed.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+    fn it_goes_on_settling_while_two_walk_side_by_side() {
+        settles_as_they_go(&[-9.0, -6.0], &[(0.3, [10.0, 80.0]); 2], 95, None);
+    }
+
+    /// The same with three, each 3 m behind the one before.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only: a minute of three games on scripted time (run with --release)"
+    )]
+    fn it_goes_on_settling_while_three_run_side_by_side() {
+        settles_as_they_go(&[-9.0, -6.0, -3.0], &[(1.0, [10.0, 60.0]); 3], 75, None);
+    }
+
+    /// (@engine-architect) Two come into the same new place from two sides at about the same moment, where nobody was before. If both named it as old, nothing would settle for as long as neither can tell the other.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only: half a minute of two games on scripted time (run with --release)"
+    )]
+    fn it_goes_on_settling_while_two_come_into_a_place_from_two_sides() {
+        // The place is from 64 m to 96 m, and those who arrive stand 1.5 m further on.
+        for late in [0.0, 0.1, 0.5] {
+            println!("the second one {late} s later");
+            settles_as_they_go(&[-11.5, -151.5], &[(1.0, [10.0, 18.0]), (-1.0, [10.0 + late, 18.0 + late])], 40, None);
+        }
+    }
+
+    /// (@engine-architect) Whoever comes second stops as soon as they have come into a new place, and the first one goes on and is gone from there, or leaves the game a second later. The place is right for whoever stayed
+    /// all the same, and it settles.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+    fn a_place_somebody_came_to_second_is_right_in_the_end() {
+        for goes_away in [None, Some(Away::Leaves(19))] {
+            println!("the first one: {goes_away:?}");
+            settles_as_they_go(&[-9.0, -6.0], &[(1.0, [10.0, 40.0]), (1.0, [10.0, 17.5])], 60, goes_away);
+        }
+    }
+
+    /// (@chunks-reviewer) Three run into new places one after the other, and the first one's game breaks down a few steps after the second one has come into a place that only the first one has as it is by then. Nobody
+    /// can say any more how it was. The other two end up with the same, and it settles.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: minutes of three games on scripted time (run with --release)")]
+    fn a_place_whose_first_one_crashed_is_the_same_for_the_others() {
+        for at in [17.0, 17.3, 17.6, 18.0] {
+            println!("the first one crashes after {at} s");
+            let goes = [(1.0, [10.0, 40.0]), (1.0, [10.0, 20.0]), (1.0, [10.0, 20.0])];
+            settles_as_they_go(&[-9.0, -6.0, -3.0], &goes, 100, Some(Away::Crashes(at)));
+        }
+    }
+
     /// Player `s` pushes `x` by that much, a tenth of a second from now.
     fn pushes_with(s: &mut Sim, x: ObjectId, impulse: [f32; 3], now: u64) {
         let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
@@ -38054,7 +39029,7 @@ pub(crate) mod tests {
         };
         let mut sims = [game(0, stays), game(1, moves)];
         let x = crate_at(-2);
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
         let (first, end) = (place(&sims[0]).expect("the crate").0, 40 * hz);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -38113,7 +39088,7 @@ pub(crate) mod tests {
                 pushes_with(&mut sims[1], CUP, [0.05, 0.0, 0.0], f);
             }
             if f == 8 * hz {
-                let at = sims[1].replica.view().objects.get(CUP).map(|o| (o.pos - Pos::ORIGIN).0);
+                let at = lies_at(&sims[1], CUP).map(|o| (o.pos - Pos::ORIGIN).0);
                 println!("the cup is moved to {at:?}");
                 assert!(at.is_some_and(|at| (at[0] - 3.0).abs() > 0.02), "it tests nothing: {at:?}");
             }
@@ -38157,7 +39132,7 @@ pub(crate) mod tests {
         let mut s = a_game_at(Budget::new(RATE), 0, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), false)
             .with_elsewhere(Box::new(file.elsewhere()))
             .with_places_going();
-        let z = |s: &Sim, x| s.replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
+        let z = |s: &Sim, x| lies_at(s, x).map(|o| (o.pos - Pos::ORIGIN).0[2]);
         let end = 30 * hz;
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -38261,7 +39236,7 @@ pub(crate) mod tests {
                     dark.insert((keys.key(a), keys.key(b)), (time[0], time[1]));
                 }
             }
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             let head = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
             let began = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world").began(&cell).is_some();
             let first = place(&sims[0]).expect("the crate").0;
@@ -38341,7 +39316,7 @@ pub(crate) mod tests {
             let mut sims = [game(0), game(1), game(2)];
             sims[2].walking.mute = true;
             let left = 15 * hz;
-            let place = |s: &Sim, x| s.replica.view().objects.get(x).map(|o| (o.pos - Pos::ORIGIN).0);
+            let place = |s: &Sim, x| lies_at(s, x).map(|o| (o.pos - Pos::ORIGIN).0);
             let head = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
             let snap = |s: &Sim| crate::api::snapshot_of(&*s.replica).expect("a world");
             let (mut asked, mut f, mut then, mut before) = (None, 0, None, 0);
@@ -38443,7 +39418,7 @@ pub(crate) mod tests {
             let mut sims = [game(0).with_elsewhere(Box::new(file.elsewhere())), game(1), game(2)];
             // Nobody gets anything from the guests, nor does the file.
             sims[1..].iter_mut().for_each(|s| s.walking.mute = true);
-            let at = |s: &Sim, n: i32| s.replica.view().objects.get(crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0);
+            let at = |s: &Sim, n: i32| lies_at(s, crate_at(n)).map(|o| (o.pos - Pos::ORIGIN).0);
             let moved = |p: Option<[f64; 3]>, n: i32| p.map(|p| (0..3).all(|a| (p[a] - to(n)[a]).abs() < 0.05));
             let head =
                 |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map_or(0.0, |h| (h.pos - Pos::ORIGIN).0[2]);
@@ -38624,7 +39599,7 @@ pub(crate) mod tests {
                 .with_moves(if i == 2 { Arc::new(SetsOut(45.0)) } else { stays.clone() })
         };
         let mut sims = [game(0), game(1), game(2)];
-        let place = |s: &Sim, x| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim, x| lies_at(s, x).map(|o| (o.pos, o.rot));
         let both = |s: &Sim| thrown.map(|(x, _)| place(s, x));
         let head = |s: &Sim| s.replica.view().heads.iter().find(|h| h.own).map(|h| (h.pos - Pos::ORIGIN).0[2]);
         let settled = |s: &mut Sim| s.agree.stating().expect("it states").settled().map_or(0, |s| s.0);
@@ -38729,7 +39704,7 @@ pub(crate) mod tests {
         let mut sims = [game(0, two_at_a_time()), game(1, two_at_a_time()), game(2, Budget::new(RATE))];
         // What the others did where they are is asked for before they go on: for up to a minute ([`crate::leap::WHOLE`]).
         let (from, end, x) = (15 * hz, 300 * hz, crate_at(5));
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
         let (mut ended, mut before) = (None, None);
         let mut lies = [Pushed { back_for: 120 * hz, ..Pushed::default() }, Pushed::default()];
         for f in 1..=end {
@@ -38835,7 +39810,7 @@ pub(crate) mod tests {
         let (from, end, x) = (15 * hz, 240 * hz, crate_at(3));
         // They fall behind by a third of the time for 60 s, stay as far behind for 60 more, and are fast again from then on.
         let (slowest, slow) = (from + 60 * hz, from + 120 * hz);
-        let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
         let (mut before, mut lies, mut behind) = (None, [Pushed::default(), Pushed::default()], [0; 2]);
         for f in 1..=end {
             let now = clock.host_time_of(Frame(f));
@@ -39097,7 +40072,7 @@ pub(crate) mod tests {
             let game = |i: usize, budget| a_game_at(budget, i, &world, &keys, (&hub, &clock), Strolls(0.0, 0.0), true);
             let mut sims = [game(0, two_at_a_time()), game(1, two_at_a_time()), game(2, Budget::new(RATE))];
             let (from, end, x) = (15 * hz, all * hz, crate_at(1));
-            let place = |s: &Sim| s.replica.view().objects.get(x).map(|o| (o.pos, o.rotation));
+            let place = |s: &Sim| lies_at(s, x).map(|o| (o.pos, o.rot));
             let before = place(&sims[0]).expect("the crate");
             let mut ends = [None::<u64>; 2];
             for f in 1..=end {
@@ -39218,7 +40193,8 @@ pub(crate) mod tests {
         assert!(sims[2].their_world.is_none() && sims[2].replica.looked_at().is_none(), "that is over");
         for whose in 0..3 {
             let body = body(&sims[whose]);
-            let at = [0, 1, 2].map(|i: usize| place(&sims[i], body));
+            // In their world, as nobody is drawn from so far away in this domain.
+            let at = [0, 1, 2].map(|i: usize| lies_at(&sims[i], body).map(|t| t.pos));
             assert!(at[0].is_some() && at.iter().all(|a| *a == at[0]), "player {whose}: {at:?}");
         }
         for (i, s) in sims.iter_mut().enumerate() {
@@ -39292,6 +40268,155 @@ pub(crate) mod tests {
         IsOff(u64),
     }
 
+    /// (@chunks-reviewer, @engine-architect) Two who hear nobody for a minute, the first one present from 96 to 192 m along the row and the second one from 32 to 128 m. The first one throws a crate from where only they are, at 140 m, and
+    /// gives no notes: to another place where only they are, to where both are, to where nobody is, and to where only the other one is. A minute after they hear each other again both have it in the same place, to the last bit.
+    /// The same with notes. It says after how many seconds that was so, how many places each worked out at most, and how long the return took.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: eight times two games on scripted time (run with --release)")]
+    fn what_is_thrown_out_of_a_place_by_whoever_gives_no_notes_is_there_for_both() {
+        let of = [false, true].into_iter().flat_map(|mute| WAYS.map(|way| (way, mute)));
+        let wrong: Vec<_> = of.filter(|(way, mute)| comes_to_both(*way, *mute, None).is_none()).collect();
+        assert!(wrong.is_empty(), "it isn't there for both, without notes or with them: {wrong:?}");
+    }
+
+    /// The same if whoever threw it crashes as soon as the other one's return is in: then nobody is left to say where it is. It ends up where it does if they stay, which needn't be where it was for them: what flies out of their range hangs in
+    /// the air there.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: eight times two games on scripted time (run with --release)")]
+    fn what_was_thrown_by_whoever_gives_no_notes_and_crashes_is_there_for_the_other_one() {
+        let lost = |way: &(&str, f64)| {
+            let stays = comes_to_both(*way, true, None).expect("it is there for both if nobody crashes");
+            comes_to_both(*way, true, Some(stays)).is_none()
+        };
+        let wrong: Vec<_> = WAYS.into_iter().filter(lost).collect();
+        assert!(wrong.is_empty(), "it isn't there: {wrong:?}");
+    }
+
+    /// Where it is thrown to, and about how far along the row that is, metres.
+    const WAYS: [(&str, f64); 4] = [
+        ("where only they are, too", 176.0),
+        ("where both are", 112.0),
+        ("where nobody is", 208.0),
+        ("where only the other one is", 76.0),
+    ];
+
+    /// Where something lies, and how it is turned.
+    type Lies = (Pos, [f32; 4]);
+
+    /// Where the crate lies at the end, if it's the same for both. `crashes`: whoever threw it does, once the return is in, and the other one is to have it there.
+    fn comes_to_both((name, to): (&str, f64), mute: bool, crashes: Option<Lies>) -> Option<Lies> {
+        let hz = u64::from(RATE.hz());
+        let form = format!(
+            "{name}, {}{}",
+            if mute { "no notes" } else { "with notes" },
+            if crashes.is_some() { ", and they crash" } else { "" }
+        );
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
+        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
+        let mut world = a_row_to_push(pe_world::preset::m1_line(), &[(keys.key(0), 144.0), (keys.key(1), 80.0)]);
+        // At 140 m.
+        let (thrown, from_z) = (crate_at(17), 140.0);
+        let light = *world.store().get::<pe_world::components::RigidBody>(thrown).expect("a crate");
+        world.insert(thrown, pe_world::components::RigidBody { density: 20.0, ..light }).expect("a body");
+        let time = |s: u64| clock.host_time_of(Frame(s * hz)).0;
+        let (from, back, end) = (15, 75, 200);
+        for link in [(0, 1), (1, 0)].map(|(a, b)| (keys.key(a), keys.key(b))) {
+            hub.dark.lock().expect("the dark windows").insert(link, (time(from), time(back)));
+        }
+        let mut sims = [0, 1].map(|i| {
+            let mut s = a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true).with_returns_in_the_tick();
+            s.returning.odd = Odd { mute: mute && i == 0, ..Odd::default() };
+            s
+        });
+        let lies = |s: &Sim| {
+            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+            w.world_transform(thrown).map(|t| (t.pos, t.rot))
+        };
+        let along = |at: Option<Lies>| at.map(|(p, _)| (p - Pos::ORIGIN).0);
+        let (mut same_since, mut joined, mut worked) = (None::<u64>, [None::<u64>; 2], [0; 2]);
+        // From when on whoever threw it is gone.
+        let mut gone = None::<u64>;
+        for f in 1..=end * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            for (i, s) in sims.iter_mut().enumerate() {
+                let other = keys.key(1 - i);
+                if gone.is_some_and(|g| i == 0 || f == g + hz) {
+                    if i == 0 {
+                        continue;
+                    }
+                    s.quiet.insert(other);
+                }
+                if f == (from + 1) * hz {
+                    s.quiet.insert(other);
+                } else if f == back * hz {
+                    s.quiet.remove(&other);
+                }
+                s.tick(now).expect("ticked");
+                if let Some(c) = s.returning.course() {
+                    worked[i] = c.job().map_or(0, |j| j.work.len()).max(worked[i]);
+                }
+                if joined[i].is_none() && s.returned().joined > 0 {
+                    joined[i] = Some(f);
+                }
+            }
+            if f == 14 * hz {
+                assert_eq!(lies(&sims[0]), lies(&sims[1]), "{form}: before");
+            }
+            if f == 25 * hz {
+                // It weighs 20 kg, and is some three seconds in the air, over the others in the row and beside them.
+                let along = ((to - from_z) / 3.0 * 20.0) as f32;
+                let push = pe_world::Input::Push { object: thrown, impulse: [20.0, 300.0, along], at: None };
+                let s = &mut sims[0];
+                let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+                let entry = l.chain.entry(domain, Frame(f + hz / 10), Class::Input, push.encode());
+                l.chain.submit(&mut *s.agree, entry).expect("its own");
+            }
+            if f + 1 < back * hz {
+                continue;
+            }
+            let mut both = sims.each_ref().map(lies);
+            if crashes.is_some() && gone.is_none() && joined[1].is_some() {
+                gone = Some(f);
+            }
+            if f == back * hz - 1 {
+                println!(
+                    "{form}: as they hear each other again it lies at {:?} for the first one, and {:?} for the other",
+                    along(both[0]),
+                    along(both[1])
+                );
+                let is_at = along(both[0]).expect("they have it")[2];
+                // Of which places it is: 32 m each, so another one than it came from.
+                assert_eq!((is_at / 32.0).floor(), (to / 32.0).floor(), "{form}: it tests nothing");
+                assert_ne!(both[0], both[1], "{form}: it tests nothing");
+            }
+            if f >= back * hz {
+                both[0] = crashes.or(both[0]);
+                same_since = if both[0] == both[1] && both[0].is_some() { same_since.or(Some(f)) } else { None };
+            }
+        }
+        assert_eq!(gone.is_some(), crashes.is_some(), "{form}: it tests nothing");
+        let after = |f: Option<u64>| f.map(|f| (f as f64) / hz as f64 - back as f64);
+        for (i, s) in sims.iter_mut().enumerate() {
+            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+            println!(
+                "{form}, player {i}: it lies at {:?}; {} things and {} places are a guess, {} on their way; {:?}",
+                along(lies(s)),
+                w.open().things.len(),
+                w.open().cells.len(),
+                w.here().coming().len(),
+                s.returned()
+            );
+        }
+        println!(
+            "{form}: the same for both {:?} s after they heard each other, the return in after {:?} s, {worked:?} places worked out at most",
+            after(same_since),
+            joined.map(after)
+        );
+        same_since.and_then(|_| lies(&sims[1]))
+    }
+
     /// `n` games in one place, the second one too slow: it walks off for `walks` seconds, and `after` seconds after it has set off to the others' world the first one `goes`.
     fn left_on_the_way(n: usize, after: u64, walks: f64, goes: Goes) {
         use pe_seams::presence::walking::{Says, Wanted};
@@ -39314,7 +40439,7 @@ pub(crate) mod tests {
         };
         let mut sims: Vec<Sim> = (0..n).map(game).collect();
         let settled = |s: &mut Sim| s.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
-        let place = |s: &Sim, c: i32| s.replica.view().objects.get(crate_at(c)).map(|o| (o.pos, o.rotation));
+        let place = |s: &Sim, c: i32| lies_at(s, crate_at(c)).map(|o| (o.pos, o.rot));
         // Each pushes the crate next to them, the second one the one after that if both are in one place.
         let next_to = |s: &Sim, i: usize| {
             let v = s.replica.view();
@@ -39566,6 +40691,18 @@ pub(crate) mod tests {
         let looks = pe_world::components::Renderer { mesh, ..Default::default() };
         sets_of_crate(s, n, pe_world::edit::Row::of(&looks));
         mesh
+    }
+
+    /// Whether this game works out what becomes of `x` for its player, also if they are shown nothing of it since it looks too small from where they are.
+    fn is_worked_out(s: &Sim, w: &pe_world::WorldSnapshot, x: ObjectId) -> bool {
+        let who = s.local_member().expect("a player");
+        w.places().cell(x).is_some_and(|c| w.ranges().is_none_or(|all| all.present(&who, &c).is_some()))
+    }
+
+    /// Where `x` is, if this game works it out for its player ([`is_worked_out`]).
+    fn lies_at(s: &Sim, x: ObjectId) -> Option<pe_sim::WorldTransform> {
+        let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+        w.world_transform(x).filter(|_| is_worked_out(s, &w, x))
     }
 
     /// Where crate `n` is in this game's whole world, also where its player is shown nothing of it.
@@ -47715,5 +48852,391 @@ pub(crate) mod tests {
         assert!(span(795, 900).starts_with("a swap's replaced frames from 795"));
         let with_lack = not_yet_term(Frame(900), Some(Frame(700)), None, Some((Frame(795), Frame(1010))), true);
         assert!(with_lack.contains("lacks entries from frame 700") && with_lack.contains("from 795"), "{with_lack}");
+    }
+
+    /// (The user, 2026-12-26: "no support for region-less worlds") A home that v0.2.1 saved, and one of v0.3.0, open with ranges, and everybody is everywhere. Two whole games of it: nothing in it is
+    /// another than it was, for either of them, and it settles. Red with such a home opened with the angle of a new one, and with whoever is everywhere lacking all there is.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two games on scripted time, twice (run with --release)")]
+    fn a_home_from_before_there_was_an_angle_opens_with_everybody_everywhere() {
+        use pe_seams::presence::Reach;
+        use pe_world::preset::{HomeAccess, Preset, Session, m1_session_home};
+        let hz = u64::from(RATE.hz());
+        let scenery = pe_world::preset::home::scenery_ids().to_vec();
+        for (version, content) in crate::home::tests::as_older_versions_saved() {
+            let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+            let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
+            let all = pe_world::perm::ADMIN | pe_world::perm::EDITOR | pe_world::perm::AGENT;
+            let session = Session {
+                seed: 7,
+                origin: Pos::ORIGIN,
+                preset: Preset::Home,
+                line: pe_world::preset::m1_line(),
+                rate: RATE,
+                gravity: [0.0, -9.81, 0.0],
+                agree: Vec::new(),
+                members: keys.sorted_keys().into_iter().map(|k| (k, all)).collect(),
+            };
+            let access = HomeAccess { angle: Some(0), ..Default::default() };
+            let blobs = pe_world::BlobStore::default();
+            let (world, left) = m1_session_home(&session, blobs, Some(&content), Some(&access)).expect("it opens");
+            assert!(left.left.is_empty(), "{version}: nothing is left out");
+            // Every object of the home, with its rows and where it is.
+            let things = |w: &pe_world::WorldSnapshot| {
+                let below = w.content_roots(&scenery).into_iter().flat_map(|x| w.store().subtree(x));
+                below.collect::<std::collections::BTreeSet<ObjectId>>()
+            };
+            let was = Arc::new(world.snapshot(Frame(0)));
+            let had = things(&was);
+            assert!(had.len() > 5, "{version}: {}", had.len());
+            let mut sims = [0, 1].map(|i| a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true));
+            let end = 20 * hz;
+            for f in 1..=end {
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+            }
+            for (i, s) in sims.iter().enumerate() {
+                let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+                let ranges = w.ranges().expect("it has ranges");
+                assert_eq!(ranges.reach(), Reach::All, "{version}, {i}");
+                assert!(
+                    ranges.ranges().count() == 2 && ranges.ranges().all(|(_, r)| r.is_everywhere()),
+                    "{version}, {i}"
+                );
+                assert_eq!(things(&w), had, "{version}, {i}: the same things");
+                for &x in &had {
+                    let at =
+                        |w: &pe_world::WorldSnapshot| w.store().world_transform(x).map(|t| (t.pos - Pos::ORIGIN).0);
+                    let (is, before) = (at(&w), at(&was));
+                    let same = is.zip(before).map_or(is == before, |(a, b)| (0..3).all(|k| (a[k] - b[k]).abs() < 0.02));
+                    assert!(same, "{version}, {i}: {x:?} is at {is:?}, not {before:?}");
+                    // Where it is and how it moves is all that may be otherwise.
+                    let rows = w.store().registry().iter();
+                    let others = rows.filter(|d| w.raw_row(x, d.id()) != was.raw_row(x, d.id())).map(|d| d.name());
+                    let others: Vec<&str> = others.filter(|n| !matches!(*n, "Transform" | "BodyState")).collect();
+                    assert!(others.is_empty(), "{version}, {i}: {x:?} has another {others:?}");
+                }
+                assert!(!s.walking.lacks_some(), "{version}, {i}");
+            }
+            nothing_apart(&mut sims, end);
+        }
+    }
+
+    /// (The same) Two players stand 150 m apart in a domain without a limit. What each does beside themselves is with the other at once, also where nobody ever was, and nobody asks
+    /// anybody for a place. Red with a place far from both that stands still.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two games on scripted time (run with --release)")]
+    fn without_a_limit_everything_moves_for_everybody() {
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
+        let mut world = a_row_of_crates(pe_world::preset::m1_line(), &[(keys.key(0), 0.0), (keys.key(1), 150.0)]);
+        world.set_angle(pe_world::components::SimRange::default()).expect("a settings object");
+        let mut sims = [0, 1].map(|i| a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true));
+        let mut f = 0;
+        let mut run = |sims: &mut [Sim; 2], seconds: u64| {
+            for _ in 0..seconds * hz {
+                f += 1;
+                let now = clock.host_time_of(Frame(f));
+                hub.now.store(now.0, Ordering::SeqCst);
+                sims.iter_mut().for_each(|s| drop(s.tick(now).expect("ticked")));
+            }
+            f
+        };
+        run(&mut sims, 10);
+        let before = sims.each_ref().map(|s| s.exchange.counts().fetched);
+        // Beside each of them, and 200 m from both: that one is let fall.
+        let (here, there, far) = (0, 18, -25);
+        let to = |n: i32, x: f64, y: f64| [x, y, 8.0 * f64::from(n) + 4.0];
+        puts_crate(&mut sims[0], here, to(here, 6.0, 0.5));
+        puts_crate(&mut sims[1], there, to(there, 7.0, 0.5));
+        puts_crate(&mut sims[1], far, to(far, 6.0, 6.0));
+        let end = run(&mut sims, 5);
+        for (i, s) in sims.iter().enumerate() {
+            let near =
+                |n: i32, at: [f64; 3]| in_world(s, n).is_some_and(|p| (0..3).all(|a| (p[a] - at[a]).abs() < 0.05));
+            assert!(near(here, to(here, 6.0, 0.5)) && near(there, to(there, 7.0, 0.5)), "game {i}");
+            assert!(near(far, to(far, 6.0, 0.5)), "game {i}: it fell, and is at {:?}", in_world(s, far));
+            assert_eq!(s.exchange.counts().fetched, before[i], "game {i}");
+        }
+        assert_eq!(in_world(&sims[0], far), in_world(&sims[1], far));
+        nothing_apart(&mut sims, end);
+    }
+
+    /// (@engine-architect) Two players in a domain without a limit, so both are everywhere, and they don't hear each other for ten seconds. One moves a crate beside them, the other one a crate 300 m
+    /// away. Each counts for both, and what one of them did far from the other stays to the bit as it was for whoever did it. Red with everything there is taken for what somebody did who was
+    /// everywhere, and with nothing of it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: a minute of two games on scripted time (run with --release)")]
+    fn what_two_did_apart_who_are_everywhere_counts_for_both() {
+        let row: RowOf<'_> = &|members| {
+            let mut w = a_row_to_push(pe_world::preset::m1_line(), members);
+            w.set_angle(pe_world::components::SimRange::default()).expect("a settings object");
+            w
+        };
+        let pushes = [(1, 2, 0, 400.0), (0, 3, 37, 400.0)];
+        let cuts = [(0, 1, (0, 10))];
+        let CutOff { before, after, .. } =
+            apart_among(row, 2, &cuts, &pushes, [Odd::default(); 3], &[], (60, None), &mut |_, _| ());
+        assert!(before[1][&0] > 0.3 && before[0][&37] > 0.3, "{before:?}");
+        assert!(before[0][&0].abs() < 0.01 && before[1][&37].abs() < 0.01, "{before:?}");
+        assert_eq!((after[0][&0], after[0][&37]), (before[1][&0], before[0][&37]));
+        let others =
+            |m: &BTreeMap<i32, f64>| m.iter().filter(|(n, _)| !matches!(**n, 0 | 37)).any(|(_, x)| x.abs() > 0.01);
+        assert!(!others(&after[0]) && !others(&after[1]), "nothing else moved: {after:?}");
+    }
+
+    /// (@engine-architect) A third player joins a domain without a limit, while one who is there moves a box far away each second. Until the newcomer has everybody's word on what was done before they came
+    /// they say that they lack it all, so no two ever seem to differ, and they have every box where it is. Red with only what is on its way taken for lacking.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only: a domain of 1,000 things on scripted time (run with --release)"
+    )]
+    fn whoever_joins_a_domain_without_a_limit_never_seems_to_differ() {
+        joins_without_a_limit(false);
+    }
+
+    /// (@engine-architect) The same, and another player who is there falls silent for good in the moment in which the newcomer is let in, before they have said what they did. The newcomer doesn't wait for
+    /// them: it settles, and they lack nothing any more. Red with somebody whose time has ended counted among those who owe a word.
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only: a domain of 1,000 things on scripted time (run with --release)"
+    )]
+    fn whoever_joins_without_a_limit_doesn_t_wait_for_somebody_who_is_gone() {
+        joins_without_a_limit(true);
+    }
+
+    fn joins_without_a_limit(gone: bool) {
+        let hz = u64::from(RATE.hz());
+        // As [`come_in_set`] has them. Nobody hears the third one from the second at which the newcomer is let in.
+        let keys = pe_seams::test_util::TestKeys::new(71, 3);
+        let hub = Hub::default();
+        if gone {
+            let mut dark = hub.dark.lock().expect("the dark windows");
+            for other in [0, 1] {
+                for link in [(keys.key(2), keys.key(other)), (keys.key(other), keys.key(2))] {
+                    dark.insert(link, (5_100_000_000, i64::MAX));
+                }
+            }
+        }
+        // How long it takes until somebody counts as gone, too.
+        let rest = if gone { 60 } else { 20 };
+        const THINGS: u64 = 1_000;
+        let mut w = plane_with(THINGS);
+        w.set_angle(pe_world::components::SimRange::default()).expect("a settings object");
+        // What they say that they lack, as of their newest frame.
+        let lacking = |s: &Sim| {
+            let newest = s.replica.parts_held().last().map(|(f, _)| *f);
+            let part = newest.and_then(|f| s.replica.part_at(f));
+            part.map(|(_, p)| p.lacks(&s.local_member().expect("a player"))).unwrap_or_default()
+        };
+        let (mut in_at, mut lacked, mut moved) = (None, 0u64, 0u64);
+        let (founders, mut b, asked, _) = come_in_to(hub, &w, true, 150_000, true, |a, b, _, f, _| {
+            if f.is_multiple_of(hz) && in_at.is_none_or(|at| f < at + 5 * hz) {
+                // Every third one is loose. The last ones lie at the far end.
+                let k = THINGS - 1 - 3 * (moved % 40);
+                let lies =
+                    crate::api::snapshot_of(&*a.replica).and_then(|w| w.world_transform(box_id(k))).expect("there");
+                let to = lies.pos.checked_add(pe_seams::Offset([0.0, 0.6, 0.0])).expect("in range");
+                writes(a, box_id(k), pe_sim::Transform::at(to));
+                moved += 1;
+            }
+            if b.arrives_since.is_none() && b.replica.view().heads.iter().any(|h| h.own) {
+                in_at.get_or_insert(f);
+            }
+            for s in [&mut *a, &mut *b] {
+                let newest = s.replica.parts_held().last().map(|(f, _)| *f);
+                if let (Some(newest), Some(t)) = (newest, s.agree.stating()) {
+                    let apart = t.apart(newest);
+                    assert!(apart.is_empty(), "at {f}, as of {}: {apart:?}", newest.0);
+                }
+            }
+            if in_at.is_some() && !lacking(b).is_empty() {
+                lacked += 1;
+            }
+            in_at.is_some_and(|at| f >= at + rest * hz)
+        });
+        let in_at = in_at.expect("in");
+        println!(
+            "in after {:.1} s; lacked something for {:.1} s after that; {moved} boxes moved",
+            (in_at - asked) as f64 / hz as f64,
+            lacked as f64 / hz as f64
+        );
+        let [a, b_world] = [&founders[0], &b].map(|s| crate::api::snapshot_of(&*s.replica).expect("a world"));
+        let at = |w: &pe_world::WorldSnapshot, k| w.world_transform(box_id(k)).map(|t| (t.pos, t.rot));
+        let other: Vec<u64> = (0..THINGS).filter(|k| at(&a, *k) != at(&b_world, *k)).collect();
+        assert!(other.is_empty(), "{} otherwise: {other:?}", other.len());
+        assert!(moved > 5 && (gone || lacked < 15 * hz), "{moved}, {lacked}");
+        let lacks = lacking(&b);
+        assert!(lacks.is_empty(), "at the end: {lacks:?}");
+        let last = b.agree.stating().expect("it states").settled().map_or(0, |f| f.0);
+        assert!(last + 6 * hz > b.replica.frame().0, "settled {last}, at {}", b.replica.frame().0);
+    }
+
+    /// (The first test of coming back where somebody was everywhere; @engine-architect, @chunks-reviewer) Two players stand together in a domain without a limit and don't hear each other for a minute. One of them throws a
+    /// crate 90 m into a tower. Nobody was near it, nobody named it, and nobody asks for it: both have the same fallen tower afterwards, and the crate where it came to lie. In three forms: both
+    /// noted what they did; whoever threw it gives no notes; and the other one had been set to an angle of 1° meanwhile. It says how many rounds that took, how many tries came to nothing, and how
+    /// long each of them saw the tower otherwise than it is in the end. Red with a list of all places that somebody was in for what they did, with none of it, and with the tower's place turned
+    /// away because "they never were there".
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        ignore = "release only: six minutes of two games on scripted time (run with --release)"
+    )]
+    fn a_crate_thrown_into_a_far_tower_while_apart_fells_it_for_both() {
+        for (form, mute, sets) in [
+            ("both have notes", false, false),
+            ("no notes of whoever threw", true, false),
+            ("1° meanwhile", false, true),
+        ] {
+            throws_into_a_tower(form, (mute, sets), None);
+        }
+    }
+
+    /// The same without the notes of whoever threw, in a domain set to 1°: a thousand boxes at rest in the range of both, in 25 places, cost nothing. Red with all that lies in their range named for them.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "release only: two games on scripted time, twice (run with --release)")]
+    fn what_rests_in_their_range_isnt_worked_out_for_whoever_gives_no_notes() {
+        let [few, many] = [false, true].map(|rest| throws_into_a_tower("no notes, 1°", (true, false), Some(rest)));
+        assert!(many.iter().zip(few).all(|(many, few)| *many < few + 10), "without them {few:?}, with them {many:?}");
+    }
+
+    /// Gives how many places each of them worked out at most. `near`: the domain is set to 1° from the start, and whether a thousand boxes rest around them.
+    fn throws_into_a_tower(form: &str, (mute, sets): (bool, bool), near: Option<bool>) -> [usize; 2] {
+        let rest = near == Some(true);
+        use pe_world::components::{Collider, RigidBody, SimRange, body_kind, shape_kind};
+        const HIGH: u128 = 5;
+        let hz = u64::from(RATE.hz());
+        let clock: Arc<dyn FrameClock> = Arc::new(LocalClock::new(HostTime(0), RATE));
+        let (keys, hub) = (pe_seams::test_util::TestKeys::new(12, 2), Hub::default());
+        *hub.dark_keeps.lock().expect("the dark windows' cap") = Some(pe_net::core::ORPHAN_CAP);
+        let mut world = a_row_to_push(pe_world::preset::m1_line(), &[(keys.key(0), 0.0), (keys.key(1), 2.0)]);
+        let angle = if near.is_some() { SimRange::of_angle(1_000) } else { SimRange::default() };
+        world.set_angle(angle).expect("a settings object");
+        let box_of = |k: u128| ObjectId::from_u128(REAL + 0xf300_0000 + k);
+        for k in 0..HIGH {
+            // In the gap between two crates of the row, 92 m from the one that is thrown.
+            let at = Pos::ORIGIN.checked_add(pe_seams::Offset([3.0, 0.5 + k as f64, 96.0])).expect("in range");
+            world.create(box_of(k), None, MemberKey::LOGIC, pe_world::GENESIS).expect("made");
+            world.insert(box_of(k), pe_sim::Transform::at(at)).expect("placed");
+            let body =
+                RigidBody { kind: body_kind::DYNAMIC, density: 100.0, may_sleep: 1, ..RigidBody::DYNAMIC_DEFAULT };
+            world.insert(box_of(k), body).expect("a body");
+            let shape = Collider { kind: shape_kind::BOX, size: [0.5; 3], ..Collider::default() };
+            world.insert(box_of(k), shape).expect("a shape");
+        }
+        for n in 0..if rest { 1_001 } else { 0u32 } {
+            // On a floor of their own beside the row.
+            let id = ObjectId::from_u128(REAL + 0xf500_0000 + u128::from(n));
+            let (x, z) = (f64::from(n % 25) * 4.0 + 36.0, f64::from(n / 25) * 4.0 - 78.0);
+            let (at, half, body) = match n {
+                1_000 => ([84.0, -0.5, 0.0], [50.0, 0.5, 82.0], RigidBody::STATIC_DEFAULT),
+                _ => ([x, 0.5, z], [0.5; 3], RigidBody { may_sleep: 1, ..RigidBody::DYNAMIC_DEFAULT }),
+            };
+            let at = Pos::ORIGIN.checked_add(pe_seams::Offset(at)).expect("in range");
+            world.create(id, None, MemberKey::LOGIC, pe_world::GENESIS).expect("made");
+            world.insert(id, pe_sim::Transform::at(at)).expect("placed");
+            world.insert(id, body).expect("a body");
+            let shape = Collider { kind: shape_kind::BOX, size: half, ..Collider::default() };
+            world.insert(id, shape).expect("a shape");
+        }
+        // Light enough to be thrown that far: a player may push with 1,000 N s in a second at most ([`a_row_to_push`]).
+        let light = *world.store().get::<RigidBody>(crate_at(0)).expect("a crate");
+        world.insert(crate_at(0), RigidBody { density: 20.0, ..light }).expect("a body");
+        let settings = world.store().iter::<pe_world::components::Access>().map(|(id, _)| id).min();
+        let settings = settings.expect("one with the settings");
+        let time = |s: u64| clock.host_time_of(Frame(s * hz)).0;
+        let (from, back, end) = (15, 75, 200);
+        for link in [(0, 1), (1, 0)].map(|(a, b)| (keys.key(a), keys.key(b))) {
+            hub.dark.lock().expect("the dark windows").insert(link, (time(from), time(back)));
+        }
+        let mut sims = [0, 1].map(|i| {
+            let mut s = a_game_among_crates(i, &world, &keys, (&hub, &clock), 0.0, true).with_returns_in_the_tick();
+            s.returning.odd = Odd { mute: mute && i == 0, ..Odd::default() };
+            s
+        });
+        let lies = |s: &Sim| -> Vec<Option<(Pos, [f32; 4])>> {
+            let w = crate::api::snapshot_of(&*s.replica).expect("a world");
+            let of = (0..HIGH).map(box_of).chain([crate_at(0)]);
+            of.map(|x| w.world_transform(x).map(|t| (t.pos, t.rot))).collect()
+        };
+        let mut had = Vec::new();
+        let (mut counts, mut were, mut worked) = ([None; 2], [Vec::new(), Vec::new()], [0; 2]);
+        for f in 1..=end * hz {
+            let now = clock.host_time_of(Frame(f));
+            hub.now.store(now.0, Ordering::SeqCst);
+            // The transport says so of a link that nothing comes over any more.
+            for (i, s) in sims.iter_mut().enumerate() {
+                let other = keys.key(1 - i);
+                if f == (from + 1) * hz {
+                    s.quiet.insert(other);
+                } else if f == back * hz {
+                    s.quiet.remove(&other);
+                }
+                s.tick(now).expect("ticked");
+                if let Some(c) = s.returning.course() {
+                    counts[i] = Some(c.counts);
+                    worked[i] = c.job().map_or(0, |j| j.work.len()).max(worked[i]);
+                }
+                if f >= back * hz {
+                    were[i].push(lies(s));
+                }
+            }
+            if f == 14 * hz {
+                had = lies(&sims[0]);
+                assert_eq!(had, lies(&sims[1]), "{form}: before");
+            }
+            if sets && f == 20 * hz {
+                writes(&mut sims[1], settings, SimRange::of_angle(1_000));
+            }
+            if f == 25 * hz {
+                // It weighs 20 kg and comes to the tower at some 30 m/s, 4 m above the ground, after three seconds. Thrown lower it hits what stands in the way 13 m along.
+                let push = pe_world::Input::Push { object: crate_at(0), impulse: [0.0, 300.0, 800.0], at: None };
+                let s = &mut sims[0];
+                let (domain, l) = (s.replica.domain(), s.local.as_mut().expect("a player"));
+                let entry = l.chain.entry(domain, Frame(f + hz / 10), Class::Input, push.encode());
+                l.chain.submit(&mut *s.agree, entry).expect("its own");
+            }
+            if f == 28 * hz {
+                println!("{form}: three seconds after the throw it is at {:?}", lies(&sims[0])[HIGH as usize]);
+            }
+            if f == back * hz - 1 {
+                let [a, b] = sims.each_ref().map(lies);
+                let fell = |of: &[Option<(Pos, [f32; 4])>]| {
+                    let top = HIGH as usize - 1;
+                    of[top].zip(had[top]).is_some_and(|(is, was)| (is.0 - was.0).length() > 1.0)
+                };
+                assert!(
+                    fell(&a) && !fell(&b),
+                    "{form}: it is to fall for whoever threw, and for nobody else yet: {a:?}, {b:?}"
+                );
+            }
+        }
+        for (i, s) in sims.iter_mut().enumerate() {
+            let last = were[i].last().expect("a state").clone();
+            let old = were[i].iter().rposition(|w| *w != last).map_or(0, |n| n + 1);
+            println!(
+                "{form}, player {i}: the tower was as it is in the end {:.1} s after they heard each other; {:?}, {:?}",
+                old as f64 / hz as f64,
+                s.returned(),
+                counts[i]
+            );
+        }
+        let [a, b] = sims.each_ref().map(lies);
+        assert_eq!(a, b, "{form}: both have the same");
+        for k in [HIGH as usize - 1, HIGH as usize] {
+            let (is, was) = a[k].zip(had[k]).expect("it is there");
+            assert!((is.0 - was.0).length() > 1.0, "{form}: what was thrown and what fell of it counts");
+        }
+        for s in &sims {
+            assert!(s.returned().joined > 0 && s.returned().failed == 0, "{form}: {:?}", s.returned());
+        }
+        nothing_apart(&mut sims, end * hz);
+        println!("{form}, {rest}: {worked:?} places worked out at most");
+        assert!(worked.iter().all(|n| *n < 2_000), "{form}: {worked:?}");
+        worked
     }
 }

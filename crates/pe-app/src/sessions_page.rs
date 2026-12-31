@@ -38,9 +38,9 @@ use pe_render::menu::{Button, Typed};
 use pe_render::page_list::{DomainMarks, Field, ListPage, ListSpec, Row, Section};
 use pe_seams::MemberKey;
 use pe_world::agreed::Answer;
-use pe_world::components::{Reach, SimRange, Who};
+use pe_world::components::{Reach, Who};
 
-use crate::address::Distance;
+use crate::address::ANGLES;
 
 use crate::address::LAN_ONLY_ROW;
 use crate::browse::{Listing, Row as Domain};
@@ -112,8 +112,19 @@ const ENTER_HOME: u32 = BASE + 28;
 /// Open or reopen the home without its scripts, and start the present domain's (crate::held).
 const NO_SCRIPTS: u32 = BASE + 30;
 const START_SCRIPTS: u32 = BASE + 31;
-/// (Regions) How far things are there, in [`Distance::ALL`]'s order.
+/// (Regions) How small something may look, in the order of [`ANGLES`].
 const RANGE: u32 = BASE + 34;
+/// (Regions) Leave one's own version and join the others again ([`crate::own_version`]).
+/// Not 35 to 38: the buttons of [`RANGE`] go on there.
+const JOIN_AGAIN: u32 = BASE + 41;
+/// Any other angle: opens a box for it, and what takes the number in it.
+const RANGE_OTHER: u32 = BASE + 39;
+const RANGE_SET: u32 = BASE + 40;
+/// The most characters of an angle.
+const MAX_ANGLE: usize = 9;
+/// What the box says while it is open, and to anything that is no such angle (@gnosarium-ux).
+const AN_ANGLE: &str = "0 to 15 degrees. The larger the angle, the sooner things disappear.";
+const NO_ANGLE: &str = "Enter an angle from 0 to 15.";
 /// Who joins as what, and the domain's roles (crate::roles_page).
 pub(crate) const JOINS_AS: u32 = BASE + 33;
 /// What this player, who is no admin, may do here.
@@ -165,15 +176,28 @@ pub fn who_says(w: Who) -> &'static str {
         Who::Anyone => "Within the settings below",
     }
 }
-/// (Regions) What a player notices of how far things are there, under the row that says it. The metres are what one can count
-/// on for a thing of ordinary size: the cells of 32 m, less the 4 m one may go past a border before saying so.
-pub fn range_says(cells: u32) -> String {
-    match (Distance::of(cells), cells) {
-        (_, 0) => "The whole domain is always there. Good for small domains, slow for large ones.".into(),
-        (Some(Distance::Near), _) => "Most things are there within about 60 m, large ones farther. Past that you don't see them, and where nobody is, time stands still.".into(),
-        (Some(Distance::Far), _) => "Most things are there within about 120 m, large ones farther. Slower PCs may struggle.".into(),
-        (_, SimRange::WIDEST) => "Most things are there within about 250 m, large ones farther. Slower PCs will struggle.".into(),
-        (_, n) => format!("Most things are there within about {} m, large ones farther.", n * 32 - 4),
+/// The angle that somebody typed, thousandths of a degree, with or without the sign; `None` for anything below 0 or above 15. One that is
+/// smaller than a thousandth, but for 0, is a thousandth: 0 is no limit.
+fn angle_of(text: &str) -> Option<u32> {
+    let t = text.trim();
+    let digits = t.strip_suffix('°').unwrap_or(t).trim_end().replace(',', ".");
+    let most = f64::from(pe_seams::presence::Reach::MOST_ANGLE);
+    let is = digits.parse::<f64>().ok().map(|d| d * 1_000.0).filter(|a| (0.0..=most).contains(a))?;
+    Some(if is > 0.0 { is.round().max(1.0) as u32 } else { 0 })
+}
+
+/// (Regions) What a player notices of how small something may look, under the row that says it (@gnosarium-ux). The metres are those of a thing a metre across, as which every
+/// smaller one counts. Whether time stands still far away goes by the range that follows from the angle.
+pub fn range_says(angle: u32) -> String {
+    let far = 1.0 / (f64::from(angle) / 1_000.0).to_radians().tan();
+    match (angle, pe_seams::presence::Reach::of_angle(angle)) {
+        (0, _) => "Everything is shown and moves for everybody, however far away. A large domain can get slow.".into(),
+        (_, pe_seams::presence::Reach::Cells(_)) => format!(
+            "What looks smaller than this isn't shown, and far from every player it stands still. Small things show up to {far:.0} m from you, larger ones farther."
+        ),
+        _ => format!(
+            "What looks smaller than this isn't shown. Small things show up to {far:.0} m from you, larger ones farther. The whole domain moves for everybody, so a large one can get slow."
+        ),
     }
 }
 /// (Regions) While things that belong around the player are still on their way.
@@ -245,6 +269,8 @@ pub struct Ctx<'a> {
     /// player is still on its way.
     pub ranges: bool,
     pub coming: bool,
+    /// (Regions) What stands on top as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    pub own_version: Option<crate::own_version::Shown>,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
     /// The temporary courtyard of a safe-mode run, where entering home would just start it over.
@@ -333,6 +359,8 @@ pub enum Action {
     WithoutScripts,
     /// Start the present domain's scripts, which are held back (an admin's edit).
     StartScripts,
+    /// (Regions) Leave one's own version, which is saved first, and join the others again.
+    JoinAgain,
     /// Leave this domain for a world that comes with the game.
     Open(Shipped),
     /// Leave this domain for a saved version of one, which opens as a session of its own.
@@ -361,8 +389,8 @@ pub enum Action {
     SetAnswers(bool),
     /// (The Private item) Make this domain Private or not (an admin's edit).
     SetWho(Who),
-    /// (Regions) How far things are there, for everybody (an admin's edit).
-    SetRange(Distance),
+    /// (Regions) How small something may look, for everybody (an admin's edit): thousandths of a degree.
+    SetRange(u32),
     /// (The Private item) Put this key on the domain's invited list, or take it off (an admin's input).
     Invite(MemberKey),
     Uninvite(MemberKey),
@@ -408,6 +436,8 @@ pub struct SessionsPage {
     pub(crate) pager: crate::menu::Pager,
     shared: Arc<Mutex<ListPage>>,
     typed: TextField,
+    /// The box for another angle, while it is open. It is the one that has the keyboard then.
+    angle: Option<TextField>,
     /// The address box has the keyboard (the window's).
     focused: bool,
     message: Option<String>,
@@ -470,6 +500,7 @@ impl Default for SessionsPage {
             pager: Default::default(),
             shared: Arc::new(Mutex::new(ListPage::new(ListSpec::default(), 1.0))),
             typed: TextField::new(MAX_TYPED),
+            angle: None,
             focused: false,
             message: None,
             confirm: None,
@@ -887,6 +918,7 @@ impl SessionsPage {
         self.pane = LIST;
         self.pager = Default::default();
         self.focused = false;
+        self.angle = None;
         self.confirm = None;
         self.roles = None;
     }
@@ -944,6 +976,7 @@ impl SessionsPage {
                 (spec.title, spec.sections) = (page.title, page.sections);
                 spec.lines = page.lines.into_iter().chain(self.message.clone()).collect();
             } else if self.pane == ACCESS {
+                spec.field = self.angle_field(ctx);
                 spec.sections = access;
             } else {
                 let mut selected = domains;
@@ -962,6 +995,16 @@ impl SessionsPage {
             let (cards, says) = self.join_cards(ctx);
             spec.sections.splice(0..0, cards);
             spec.lines.splice(0..0, says);
+            if let Some(shown) = &ctx.own_version {
+                // By name first: a player's key isn't found any more once it is cut in two.
+                let pieces = wrapped(&crate::player_name::dress(&shown.line), LINE_CHARS);
+                let mut rows: Vec<Row> = pieces.into_iter().map(|text| Row { text, ..Default::default() }).collect();
+                if shown.joins_again {
+                    let again = Button::new(JOIN_AGAIN, "Leave and join again");
+                    rows.push(Row { buttons: vec![again], ..Default::default() });
+                }
+                spec.sections.insert(0, Section { rows, ..Default::default() });
+            }
         }
         spec.fill = self.fill;
         let ready = |s: &crate::put_back::Step| matches!(s, crate::put_back::Step::Ready { .. });
@@ -1107,14 +1150,20 @@ impl SessionsPage {
                 buttons: pick(BROWSE, u32::from(a.browsable), &["Off", "On"]),
             });
             if ctx.ranges {
-                let cells = a.range.unwrap_or(0);
-                let is = Distance::of(cells);
-                let now = Distance::ALL.iter().position(|d| Some(*d) == is).map_or(u32::MAX, |k| k as u32);
-                let says = if ctx.coming { COMING_SAYS.into() } else { range_says(cells) };
-                let is = is.map_or_else(|| format!("{cells} cells"), |d| d.label().into());
+                let angle = a.range.unwrap_or(0);
+                let now = ANGLES.iter().position(|d| *d == angle).map_or(u32::MAX, |k| k as u32);
+                let says = if ctx.coming { COMING_SAYS.into() } else { range_says(angle) };
+                let is = crate::address::angle_label(angle);
+                let is = if angle == 0 { format!("{is} (everything)") } else { is };
+                let mut buttons =
+                    pick(RANGE, now, &ANGLES.map(crate::address::angle_label).each_ref().map(String::as_str));
+                // Also where it is another one already: it can be changed.
+                let label = if now == u32::MAX { "• Other…" } else { "Other…" };
+                let enabled = !ctx.busy && admin && ctx.keyboard;
+                buttons.push(Button { id: RANGE_OTHER, label: label.into(), enabled });
                 distance.push(Row {
                     text: format!("{}: {is}", crate::address::RANGE_ROW),
-                    buttons: pick(RANGE, now, &Distance::ALL.map(Distance::label)),
+                    buttons,
                     ..Default::default()
                 });
                 // It is too long for the place beside the buttons: two lines of their own.
@@ -1480,6 +1529,30 @@ impl SessionsPage {
         Catalogue { domains, access, find }
     }
 
+    /// The box for another angle, while it is open.
+    fn angle_field(&self, ctx: &Ctx) -> Option<Field> {
+        let text = self.angle.as_ref().filter(|_| ctx.access.is_some() && ctx.ranges)?;
+        let set = Button { id: RANGE_SET, label: "Set".into(), enabled: angle_of(text.text()).is_some() && !ctx.busy };
+        Some(Field {
+            label: "Angle in degrees".into(),
+            text: text.text().into(),
+            caret: text.caret(),
+            placeholder: "1".into(),
+            buttons: vec![
+                set,
+                Button { id: CLEAR_TYPED, label: "Clear".into(), enabled: !text.text().is_empty() },
+                Button { id: PASTE, label: "Paste".into(), enabled: true },
+            ],
+            id: ctx.keyboard.then_some(FIELD),
+            focused: self.focused && ctx.keyboard,
+        })
+    }
+
+    /// The box that has the keyboard, or gets it.
+    fn text_box(&mut self) -> &mut TextField {
+        self.angle.as_mut().unwrap_or(&mut self.typed)
+    }
+
     /// A press of `id` on the pages of roles ([`crate::roles_page::owns`]): the change to sign, if it asks for one.
     pub fn press_roles(&mut self, id: u32, gov: Option<&crate::people_page::Gov>, fresh: u32) -> Option<Change> {
         self.message = None;
@@ -1498,8 +1571,9 @@ impl SessionsPage {
     /// The player pressed `id` (one of the page's): what the menu is to do, if anything.
     pub fn press(&mut self, id: u32, now_unix: u64) -> Option<Action> {
         // The box and its own buttons keep the keyboard; any other press lets go.
-        self.focused = matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | BROWSE_TYPED | ADD | CLEAR_TYPED | PASTE)
-            && (self.focused || id == FIELD);
+        self.focused =
+            matches!(id, FIELD | JOIN_TYPED | CONNECT_TYPED | BROWSE_TYPED | ADD | CLEAR_TYPED | PASTE | RANGE_SET)
+                && (self.focused || id == FIELD);
         let asked = self.confirm.take().is_some_and(|(c, until)| c == id && now_unix <= until);
         let ask_first = |s: &mut Self| {
             s.confirm = Some((id, now_unix + 10));
@@ -1534,11 +1608,13 @@ impl SessionsPage {
                 None
             }
             START_SCRIPTS => Some(Action::StartScripts),
+            JOIN_AGAIN => Some(Action::JoinAgain),
             i if navigation(i) => {
                 if matches!(i, PREVIOUS | NEXT) {
                     self.pager.turn(i == NEXT);
                 } else {
                     self.pane = i;
+                    self.angle = None;
                     self.pager = Default::default();
                     self.roles = None;
                 }
@@ -1554,14 +1630,35 @@ impl SessionsPage {
             FIELD => None,
             PASTE => Some(Action::Paste),
             CLEAR_TYPED => {
-                self.typed.set("");
+                self.text_box().set("");
                 None
+            }
+            RANGE_OTHER => {
+                self.angle = Some(TextField::new(MAX_ANGLE));
+                (self.focused, self.message) = (true, Some(AN_ANGLE.into()));
+                None
+            }
+            RANGE_SET => {
+                let to = self.angle.as_ref().and_then(|t| angle_of(t.text()));
+                match to {
+                    Some(m) => {
+                        (self.angle, self.focused, self.message) = (None, false, None);
+                        Some(Action::SetRange(m))
+                    }
+                    None => {
+                        self.message = Some(NO_ANGLE.into());
+                        None
+                    }
+                }
             }
             v if v == JOIN || v == JOIN + 1 => Some(Action::SetJoinable(v == JOIN + 1)),
             v if v == NET || v == NET + 1 => Some(Action::SetReach(if v == NET { Reach::Anyone } else { Reach::Lan })),
             v if v == BROWSE || v == BROWSE + 1 => Some(Action::SetBrowsable(v == BROWSE + 1)),
             v if (WHO..WHO + 3).contains(&v) => Some(Action::SetWho(Who::ALL[(v - WHO) as usize])),
-            v if (RANGE..RANGE + 3).contains(&v) => Some(Action::SetRange(Distance::ALL[(v - RANGE) as usize])),
+            v if (RANGE..RANGE + ANGLES.len() as u32).contains(&v) => {
+                (self.angle, self.message) = (None, None);
+                Some(Action::SetRange(ANGLES[(v - RANGE) as usize]))
+            }
             i if (INV_REMOVE..INV_REMOVE + SLOTS).contains(&i) => {
                 self.invited.iter().find(|(slot, _)| *slot == i - INV_REMOVE).map(|(_, k)| Action::Uninvite(*k))
             }
@@ -1753,6 +1850,13 @@ impl SessionsPage {
     pub fn paste(&mut self, text: &str) {
         use crate::address::{Target, parse_target};
         let whole = text.trim();
+        if let Some(angle) = &mut self.angle {
+            match angle_of(whole) {
+                Some(a) => angle.set(&(f64::from(a) / 1_000.0).to_string()),
+                None => self.message = Some(NO_ANGLE.into()),
+            }
+            return;
+        }
         // A clipboard of one word may be a bare name (`sam-pc`). In a sentence any word is a valid name, so take an
         // IP address first, then a name with a port, then a dotted name.
         let pick = if !whole.contains(char::is_whitespace) && parse_target(whole).is_ok() {
@@ -1786,14 +1890,17 @@ impl SessionsPage {
         for k in keys {
             match k {
                 Typed::Enter if busy => {}
-                Typed::Enter => return self.press(JOIN_TYPED, now_unix),
+                Typed::Enter => {
+                    let id = if self.angle.is_some() { RANGE_SET } else { JOIN_TYPED };
+                    return self.press(id, now_unix);
+                }
                 Typed::Escape => {
                     self.focused = false;
                     return None;
                 }
                 Typed::Paste => return self.press(PASTE, now_unix),
                 edit => {
-                    if self.typed.key(edit) && self.confirm.take().is_some() {
+                    if self.text_box().key(edit) && self.confirm.take().is_some() {
                         self.message = None;
                     }
                 }
@@ -1804,7 +1911,11 @@ impl SessionsPage {
 
     /// The box's name, its text and its caret, for the in-game keyboard's own line.
     pub fn shown(&self) -> pe_render::keyboard::Shown {
-        pe_render::keyboard::Shown { name: "Address".into(), text: self.typed.text().into(), caret: self.typed.caret() }
+        let (name, text) = match &self.angle {
+            Some(m) => ("Angle", m),
+            None => ("Address", &self.typed),
+        };
+        pe_render::keyboard::Shown { name: name.into(), text: text.text().into(), caret: text.caret() }
     }
 
     /// Whether the address box has the keyboard.
@@ -1881,6 +1992,7 @@ mod tests {
             access_status: Default::default(),
             ranges: false,
             coming: false,
+            own_version: None,
             home: false,
             in_safe: false,
             own_reach: None,
@@ -2493,30 +2605,35 @@ mod tests {
         );
     }
 
-    /// (Regions) How far things are there is a section of its own after Access: three choices, each with its own sentence, the
+    /// (Regions) How small something may look is a section of its own after Access: five choices and any other, each with its own sentence, the
     /// present one marked and not to be pressed. Greyed for whoever is no admin; not there in a game that has no such domains.
     #[test]
-    fn how_far_things_are_there_is_three_choices_with_a_sentence_each() {
+    fn how_small_something_may_look_is_five_choices_with_a_sentence_each() {
         let l = Listing::default();
         let mut p = SessionsPage::default();
         let with = |range| crate::address::AccessNow { range, ..ctx(&l).access.unwrap() };
         let section = |s: &ListSpec| s.sections.iter().find(|s| s.heading == "Distance").cloned();
-        assert!(section(&p.spec(&Ctx { access: Some(with(Some(2))), ..ctx(&l) })).is_none(), "no regions, no section");
+        assert!(
+            section(&p.spec(&Ctx { access: Some(with(Some(500))), ..ctx(&l) })).is_none(),
+            "no regions, no section"
+        );
         let mut said = std::collections::BTreeSet::new();
         for (range, title, marked) in [
-            (None, "Everything", Some(2)),
-            (Some(0), "Everything", Some(2)),
-            (Some(2), "Near", Some(0)),
-            (Some(4), "Far", Some(1)),
-            (Some(8), "Everything", Some(2)),
-            (Some(3), "3 cells", None),
+            (None, "0° (everything)", Some(4)),
+            (Some(0), "0° (everything)", Some(4)),
+            (Some(1_000), "1°", Some(0)),
+            (Some(500), "0.5°", Some(1)),
+            (Some(250), "0.25°", Some(2)),
+            (Some(100), "0.1°", Some(3)),
+            (Some(15_000), "15°", None),
+            (Some(1), "0.001°", None),
         ] {
             let spec = p.spec(&Ctx { access: Some(with(range)), ranges: true, ..ctx(&l) });
             let after = spec.sections.iter().position(|s| s.heading == "Access").unwrap() + 1;
             assert_eq!(spec.sections[after].heading, "Distance");
             let rows = section(&spec).unwrap().rows;
-            assert_eq!(rows[0].text, format!("How far things are there: {title}"));
-            for (k, (b, name)) in rows[0].buttons.iter().zip(["Near", "Far", "Everything"]).enumerate() {
+            assert_eq!(rows[0].text, format!("Smallest size shown: {title}"));
+            for (k, (b, name)) in rows[0].buttons.iter().zip(["1°", "0.5°", "0.25°", "0.1°", "0°"]).enumerate() {
                 let is = marked == Some(k);
                 assert_eq!((b.enabled, b.label.clone()), (!is, if is { format!("• {name}") } else { name.into() }));
             }
@@ -2525,11 +2642,18 @@ mod tests {
             assert!([&rows[1].text, &rows[1].detail].iter().all(|s| s.chars().count() <= LINE_CHARS), "{sentence}");
             said.insert(sentence);
         }
-        assert_eq!(said.len(), 5, "all of it from the start, and all of it from the next opening on, differ");
-        let to = [Distance::Near, Distance::Far, Distance::Everything];
-        assert_eq!([0, 1, 2].map(|k| p.press(RANGE + k, 1_000)), to.map(|d| Some(Action::SetRange(d))));
+        assert_eq!(said.len(), 7, "a domain from before there was an angle says what one without a limit does");
+        let has = |angle: u32, what: &str| range_says(angle).contains(what);
+        assert!(
+            [(1_000, "to 57 m"), (500, "to 115 m"), (250, "to 229 m"), (100, "to 573 m")]
+                .iter()
+                .all(|(a, m)| has(*a, m))
+        );
+        assert_eq!([1_000, 500, 250, 100].map(|a| has(a, "stands still")), [true, true, false, false]);
+        assert_eq!([0, 1, 2, 3, 4].map(|k| p.press(RANGE + k, 1_000)), ANGLES.map(|d| Some(Action::SetRange(d))));
+        assert_eq!(p.press(JOIN_AGAIN, 1_000), Some(Action::JoinAgain), "a number of its own");
         // What is under way, and why it wasn't taken.
-        let far = Ctx { access: Some(with(Some(4))), ranges: true, coming: true, ..ctx(&l) };
+        let far = Ctx { access: Some(with(Some(500))), ranges: true, coming: true, ..ctx(&l) };
         assert_eq!(section(&p.spec(&far)).unwrap().rows[1].text, COMING_SAYS);
         let status = crate::address::AccessStatus { range: Some("no".into()), ..Default::default() };
         assert_eq!(section(&p.spec(&Ctx { access_status: status, ..far })).unwrap().rows[1].text, "no");
@@ -2537,9 +2661,49 @@ mod tests {
         let (me, admin) = (MemberKey([1; 32]), MemberKey([2; 32]));
         let rights = [(me, pe_seams::GUEST_RIGHTS), (admin, pe_seams::ADMIN_RIGHTS)];
         let table = std::sync::Arc::new(pe_seams::GovTable::of_rights(pe_seams::Frame(0), rights));
-        let c = Ctx { access: Some(with(Some(2))), ranges: true, gov: Some((table, me, false)), ..ctx(&l) };
+        let c = Ctx { access: Some(with(Some(1_000))), ranges: true, gov: Some((table, me, false)), ..ctx(&l) };
         let rows = section(&p.spec(&c)).unwrap().rows;
-        assert!(rows[0].buttons.len() == 3 && rows[0].buttons.iter().all(|b| !b.enabled), "{:?}", rows[0]);
+        assert!(rows[0].buttons.len() == 6 && rows[0].buttons.iter().all(|b| !b.enabled), "{:?}", rows[0]);
+    }
+
+    /// Any other angle is typed, in the window and in VR, or pasted. The box is open only while it is wanted, and has the keyboard instead of the address's. Red with a comma that isn't read,
+    /// and with what is typed going into the address.
+    #[test]
+    fn any_angle_can_be_typed() {
+        let l = Listing::default();
+        let mut p = SessionsPage::default();
+        let access = crate::address::AccessNow { range: Some(300), ..ctx(&l).access.unwrap() };
+        let c = Ctx { access: Some(access), ranges: true, ..ctx(&l) };
+        assert_eq!(p.press(ACCESS, 1), None);
+        // Access has more rows than fit at once, and these are its last ones.
+        assert!(p.visible(&c).paged);
+        assert_eq!(p.press(NEXT, 1), None);
+        let shown = p.visible(&c);
+        let distance = shown.sections.iter().find(|s| s.heading == "Distance").unwrap();
+        assert_eq!(distance.rows.len(), 2, "its sentence is beside its buttons: {:?}", distance.rows);
+        let row = distance.rows[0].clone();
+        assert_eq!(row.buttons[5], Button { id: RANGE_OTHER, label: "• Other…".into(), enabled: true });
+        assert!(shown.field.is_none() && !p.focused());
+        assert_eq!(p.press(RANGE_OTHER, 2), None);
+        assert!(p.focused() && p.shown().name == "Angle");
+        let keys = |s: &str| s.chars().map(Typed::Char).collect::<Vec<_>>();
+        assert_eq!(p.type_keys(&keys("15.1"), false, 3), None);
+        assert!(!p.visible(&c).field.unwrap().buttons[0].enabled, "too large");
+        assert_eq!((p.press(RANGE_SET, 3), p.message.as_deref()), (None, Some(NO_ANGLE)));
+        assert_eq!(p.press(CLEAR_TYPED, 3), None);
+        assert_eq!(p.type_keys(&keys("0,3"), false, 4), None);
+        assert_eq!(p.visible(&c).field.unwrap().text, "0,3");
+        assert_eq!(p.typed(), "", "nothing of it goes into the address");
+        assert_eq!(p.type_keys(&[Typed::Enter], false, 5), Some(Action::SetRange(300)));
+        assert!(p.visible(&c).field.is_none() && !p.focused());
+        assert_eq!(p.press(RANGE_OTHER, 6), None);
+        p.paste(" 0.75° ");
+        assert_eq!(p.press(RANGE_SET, 6), Some(Action::SetRange(750)));
+        let read = ["15", "15.001", "-1", "0", "0.00001", "2°", "", "x", "NaN", ".5"].map(angle_of);
+        assert_eq!(read, [Some(15_000), None, None, Some(0), Some(1), Some(2_000), None, None, None, Some(500)]);
+        // Another page closes it.
+        assert_eq!((p.press(RANGE_OTHER, 7), p.press(FIND, 7)), (None, None));
+        assert_eq!(p.shown().name, "Address");
     }
 
     /// A domain that appears in between Join's two presses moves the rows, but the second press still names the

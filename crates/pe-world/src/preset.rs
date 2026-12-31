@@ -228,13 +228,22 @@ pub struct HomeAccess {
     pub hold_scripts: bool,
     /// Those of `invited` whom an admin invited by name ([`World::invited_by_name`]).
     pub by_name: Vec<MemberKey>,
-    /// How far things are there ([`crate::components::SimRange::cells`]); 0 for all of the home.
-    pub range: u32,
+    /// How small something may look ([`crate::components::SimRange::angle`]); `None` for a world without ranges.
+    pub angle: Option<u32>,
+    /// And how small for a player who chooses it themselves ([`crate::components::SimRange::finest`]).
+    pub finest: u32,
     /// How large things may be there ([`crate::components::SimRange::largest`]); 0 for any size.
     pub largest: u32,
     /// A world with the home's preset that is nobody's home, as the built-ins are: it takes only the range from here, and who may join
     /// it is as in any other world.
     pub only_range: bool,
+}
+
+impl HomeAccess {
+    pub(crate) fn range(&self) -> Option<crate::components::SimRange> {
+        let (finest, largest) = (self.finest, self.largest);
+        self.angle.map(|angle| crate::components::SimRange { angle, finest, largest })
+    }
 }
 
 /// [`m1_session_with`], with a [`Preset::Home`]'s access (`None`: as the preset has it, not Private and no list),
@@ -281,8 +290,8 @@ pub fn m1_session_home(
         if a.hold_scripts {
             w.hold_scripts().map_err(SessionError::World)?;
         }
-    } else if let Some(a) = access.filter(|a| a.range > 0) {
-        w.set_sim_range_and_largest(a.range, a.largest).map_err(SessionError::World)?;
+    } else if let Some(range) = access.and_then(HomeAccess::range) {
+        w.set_angle(range).map_err(SessionError::World)?;
     }
     Ok((w, left))
 }

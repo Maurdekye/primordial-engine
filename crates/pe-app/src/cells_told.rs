@@ -45,7 +45,7 @@ impl Held {
 }
 
 /// The cells of a box of `size` cells from `lowest` on.
-fn in_box(lowest: CellKey, size: [u8; 3]) -> impl Iterator<Item = CellKey> {
+fn in_box(lowest: CellKey, size: [u32; 3]) -> impl Iterator<Item = CellKey> {
     let [x, y, z] = size.map(i128::from);
     let all = (0..x).flat_map(move |x| (0..y).flat_map(move |y| (0..z).map(move |z| [x, y, z])));
     all.map(move |by| CellKey { level: lowest.level, c: std::array::from_fn(|a| lowest.c[a] + by[a]) })

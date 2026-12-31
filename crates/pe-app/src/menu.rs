@@ -171,6 +171,10 @@ pub trait MenuHost: Send {
     fn catch_up(&mut self) -> bool {
         false
     }
+    /// (Regions) Leave this player's own version and join the others again: `false` with no session manager.
+    fn join_again(&mut self) -> bool {
+        false
+    }
     /// My Domain's page now (crate::mydomain), `None` to show the plain page instead.
     fn my_domain(&self) -> Option<crate::mydomain::Page> {
         None
@@ -250,8 +254,8 @@ pub trait MenuHost: Send {
     fn has_ranges(&self) -> bool {
         false
     }
-    /// (Regions) How far things are there (an admin's edit).
-    fn set_range(&mut self, _to: crate::address::Distance) {}
+    /// (Regions) How far things move and are drawn (an admin's edit).
+    fn set_range(&mut self, _to: u32) {}
     /// The agreed table of roles, for the pages that show it.
     fn gov(&self) -> Option<crate::people_page::Gov> {
         None
@@ -826,6 +830,7 @@ impl Menu {
                     access_status,
                     ranges: self.host.has_ranges(),
                     coming: view.as_ref().is_some_and(|v| v.coming),
+                    own_version: view.as_ref().and_then(|v| v.own_version.clone()),
                     home: self.host.in_home(),
                     in_safe: self.host.in_safe_courtyard(),
                     own_reach: self.host.own_reach(),
@@ -1087,6 +1092,8 @@ impl Menu {
                 self.host.start_scripts();
                 "The scripts are starting.".into()
             }
+            Action::JoinAgain if self.host.join_again() => "Your own version is saved first.".into(),
+            Action::JoinAgain => "That needs the in-game sessions".into(),
             Action::Open(w) => {
                 if self.host.open_shipped(w) {
                     format!("Opening the {}…", w.name().to_lowercase())
@@ -1166,7 +1173,7 @@ impl Menu {
             }
             Action::SetRange(to) => {
                 self.host.set_range(to);
-                format!("{}: setting {}…", crate::address::RANGE_ROW, to.label())
+                format!("{}: setting {}…", crate::address::RANGE_ROW, crate::address::angle_label(to))
             }
             Action::Invite(k) => {
                 crate::invite::ask(k, true);
@@ -2605,7 +2612,7 @@ impl MenuHost for AppHost {
         crate::address::access().is_some_and(|a| a.has_ranges())
     }
 
-    fn set_range(&mut self, to: crate::address::Distance) {
+    fn set_range(&mut self, to: u32) {
         if let Some(a) = crate::address::access() {
             a.set_range(to);
         }
@@ -2662,6 +2669,9 @@ impl MenuHost for AppHost {
     }
     fn catch_up(&mut self) -> bool {
         self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::CatchUp))
+    }
+    fn join_again(&mut self) -> bool {
+        self.sessions.as_ref().is_some_and(|a| a.ask(crate::session::Want::JoinAgain))
     }
 
     fn quit(&mut self) {
@@ -3042,10 +3052,11 @@ mod tests {
                     browsable: false,
                     who: who.get(),
                     // Of the three the longest sentence, so the render check sees it.
-                    range: Some(pe_world::components::SimRange::WIDEST),
+                    range: Some(0),
                 }),
                 ranges: true,
                 coming: false,
+                own_version: None,
                 access_status: Default::default(),
                 // The home's longer Browsable words, so the render check sees them.
                 home: true,
@@ -4065,6 +4076,7 @@ mod tests {
             pe_seams::view::FrameView { objects: vec![hand_object(2, b, false, Pos::ORIGIN)].into(), ..bare_view() };
         assert_eq!(far_from(&whole, &others_in(&whole), vec![a, b]), vec![]);
         let places = pe_seams::ViewPlaces {
+            ends: Default::default(),
             me: Pos::ORIGIN,
             ranged: true,
             around: 2,

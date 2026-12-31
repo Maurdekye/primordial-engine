@@ -9,7 +9,7 @@ use pe_core::coords::{CellKey, MAX_LEVEL, MIN_LEVEL};
 use pe_core::{Hash, ObjectId};
 use pe_seams::Frame;
 use pe_seams::cubes::{EVERYTHING, octant_of};
-use pe_seams::presence::walking::{CellAsk, MOST_ZONE, MayBeOld, Sees, Zone};
+use pe_seams::presence::walking::{CellAsk, MayBeOld, Sees, Zone};
 use pe_seams::presence::{Centres, ORDINARY, Reach};
 
 use crate::here::{CellState, Here, Known};
@@ -31,6 +31,10 @@ const MOST_LOOKED_INTO: usize = 4_096;
 /// An empty cube of this level, 128 m wide, or a smaller one is named whole if anything in it may be old. Else each player would bring a few hundred more on every smaller level: 28,000
 /// were named when a third player came in (case 27).
 const EMPTY_AS_ONE: i32 = ORDINARY + 2;
+
+/// A look for what is lacking goes into so many cubes at most ([`World::lacks`]), and names whatever is left after that whole. The widest range there is has some 40,000 cells around it. Without this a
+/// look that nothing else ends would go on for good: a cube that may have something old in it is gone into, down to the smallest there are.
+const MOST_SEEN: usize = 1 << 18;
 
 /// The eight cubes in `c`.
 fn eight(c: &CellKey) -> impl Iterator<Item = CellKey> + use<> {
@@ -89,10 +93,9 @@ impl Here {
     /// The map of a machine that had the whole world until `since` and has a part from now on: each of `tops`, cubes one level
     /// below [`ALL_FROM`], is here with all in it, and so are those at most `beside` from it: this machine knows that nothing lies
     /// there. Without them whatever comes near such a border would look into a place that isn't here. And whoever walks asks for all
-    /// cubes as far around them as anybody keeps: if nobody knew of one that it is empty, nobody could say so. A longer range may be
-    /// set later, when nobody is left who had everything, so what lies farther out is noted too, as far as any range asks: in one
-    /// piece, since those are thousands, and a map is copied for each cell that changes.
-    pub fn of_whole(tops: impl IntoIterator<Item = CellKey>, beside: u8, since: Frame) -> Here {
+    /// cubes as far around them as anybody keeps: if nobody knew of one that it is empty, nobody could say so. All the space there is farther out is noted too,
+    /// in one piece: somebody may go there, or be everywhere, and whoever has the whole domain knows that nothing lies there.
+    pub fn of_whole(tops: impl IntoIterator<Item = CellKey>, beside: u32, since: Frame) -> Here {
         let mut here = Here::only_from(ALL_FROM);
         let n = i128::from(beside);
         let around = |c: CellKey| {
@@ -103,17 +106,17 @@ impl Here {
         for &c in &cubes {
             here.set(c, Known { state: CellState::Whole { since }, within: true });
         }
-        let more = i128::from(MOST_ZONE.saturating_sub(beside));
-        let end = |a: usize| {
-            let of = |c: &CellKey| c.c[a];
-            Some((cubes.iter().map(of).min()? - more, cubes.iter().map(of).max()? + more))
-        };
-        let (Some(x), Some(y), Some(z)) = (end(0), end(1), end(2)) else { return here };
-        here.with_beyond([x.0, y.0, z.0], [x.1, y.1, z.1], since)
+        let end = 1i128 << (MAX_LEVEL - (ALL_FROM - 1));
+        here.with_beyond([-end; 3], [end - 1; 3], since)
     }
 }
 
 impl World {
+    /// Every cell that holds anything. It costs all there is: for what is done once, as when somebody comes back.
+    pub fn all_that_hold(&self) -> Vec<CellKey> {
+        self.cells_that_hold(&|_| true, &|_| true).into_iter().map(|(c, _)| c).collect()
+    }
+
     /// The cubes one level below [`ALL_FROM`] in which anything lies.
     pub fn top_cubes(&self) -> BTreeSet<CellKey> {
         let small = |c: &CellKey| c.level < ALL_FROM;
@@ -153,8 +156,9 @@ impl World {
         let mut out = Vec::new();
         let Some(from) = self.here().all_from() else { return out };
         let least = self.everything_right_as_of();
+        let mut left = MOST_SEEN;
         for c in self.may_lack(sees, from - 1, least) {
-            self.lacks_in(&c, sees, (least, most), &mut out);
+            self.lacks_in(&c, sees, (least, most), &mut left, &mut out);
         }
         for &(c, _) in sees.alone().iter().filter(|(c, _)| c.level < from) {
             let since = self.here().known(&c).as_ref().and_then(since);
@@ -192,10 +196,24 @@ impl World {
     }
 
     /// `least`: everything here is right as of that frame.
-    fn lacks_in(&self, c: &CellKey, sees: &dyn Sees, (least, most): (Frame, usize), out: &mut Vec<CellAsk>) {
+    /// `left`: into how many more cubes this look may go.
+    fn lacks_in(
+        &self,
+        c: &CellKey,
+        sees: &dyn Sees,
+        (least, most): (Frame, usize),
+        left: &mut usize,
+        out: &mut Vec<CellAsk>,
+    ) {
         if out.len() >= most || !sees.wants(c) {
             return;
         }
+        let Some(rest) = left.checked_sub(1) else {
+            sees.too_many(c);
+            out.push(CellAsk { cell: *c, within: sees.zone().holds(c), have: None });
+            return;
+        };
+        *left = rest;
         let known = self.here().known(c);
         let right = known.as_ref().and_then(since).map(|s| s.max(least)).filter(|s| !sees.doubts(c, *s));
         match (known, right) {
@@ -216,7 +234,7 @@ impl World {
             }
         }
         if c.level > MIN_LEVEL {
-            eight(c).for_each(|c| self.lacks_in(&c, sees, (least, most), out));
+            eight(c).for_each(|c| self.lacks_in(&c, sees, (least, most), left, out));
         }
     }
 
@@ -420,10 +438,26 @@ impl CellsNow<'_> {
             return true;
         }
         if let Some(from) = self.world.here().all_from().filter(|from| c.level >= *from) {
-            let mut below = zone.on(from - 1).into_iter().filter(|b| octant_of(c, b).is_some());
-            return below.all(|c| self.asked_in(&c, ask, zone, (sure, guesses), out));
+            let below = match zone.is_all() {
+                // It says nothing of the space around it, so it can't say that nothing is there.
+                true if !self.world.here().has_beyond() => return false,
+                true => self.known_below(c, from),
+                false => zone.on(from - 1).into_iter().filter(|b| octant_of(c, b).is_some()).collect(),
+            };
+            return below.iter().all(|c| self.asked_in(c, ask, zone, (sure, guesses), out));
         }
         eight(c).filter(|c| zone.holds(c)).all(|c| self.asked_in(&c, ask, zone, (sure, guesses), out))
+    }
+
+    /// The cubes in `cube`, one level below that from which on every cell is here, that the map has anything of or in which something lies. For a question about all there is: a cube of light-years has
+    /// no end of others in it, and whoever has the whole domain knows that nothing lies there ([`Here::of_whole`]).
+    fn known_below(&self, cube: &CellKey, from: i32) -> BTreeSet<CellKey> {
+        let up = |c: CellKey| CellKey { level: from - 1, c: c.c.map(|v| v >> (from - 1 - c.level).min(127)) };
+        let lies_in = |c: &CellKey| octant_of(cube, c).is_some();
+        let meets = |c: &CellKey| c == cube || lies_in(c) || octant_of(c, cube).is_some();
+        let held = self.filled.that_hold(&meets, &|c| c.level < from && lies_in(c));
+        let entries = self.world.here().entries().map(|(c, _)| c).filter(|c| c.level < from);
+        held.into_iter().map(|(c, _)| c).chain(entries).map(up).filter(lies_in).collect()
     }
 
     /// Whether `cells`, which came with this world, are the ones that `ask` speaks of: each of them, and none twice over with a
@@ -461,6 +495,7 @@ impl CellsNow<'_> {
 mod tests {
     use pe_core::MemberKey;
     use pe_core::coords::{Offset, Pos};
+    use pe_seams::presence::walking::MOST_ZONE;
     use pe_seams::presence::{Centres, ORDINARY};
     use pe_sim::Transform;
 
@@ -498,7 +533,7 @@ mod tests {
     }
 
     impl Walker {
-        fn at(x: f64, n: u8) -> Walker {
+        fn at(x: f64, n: u32) -> Walker {
             let centres = Centres::of(pos(x), ORDINARY - 3).expect("a place");
             Walker { zone: Zone { centres, cells: n }, others: Vec::new(), apart: Vec::new(), own: Vec::new() }
         }
@@ -795,11 +830,11 @@ mod tests {
         let at = |x: f64| Pos::ORIGIN.checked_add(Offset([x; 3])).expect("in range");
         assert!(!w.top_cubes().contains(&CellKey { level: ALL_FROM - 1, c: [-1; 3] }), "nothing lies there");
         assert!(here.around(at(-3.0), at(3.0)).is_here());
-        // As far as any range asks, and a cube further.
+        // However far: somebody may be everywhere.
         let wide = pe_core::coords::cell_size(ALL_FROM - 1).expect("a level");
-        assert!(here.around(at(-40_000.0), at(-39_999.0)).is_here(), "as far as any range asks it is known");
-        let far = -f64::from(MOST_ZONE + 2) * wide;
-        assert!(!here.around(at(far), at(far + 1.0)).is_here(), "that far it isn't known");
+        for far in [40_000.0, f64::from(MOST_ZONE + 2) * wide, 1.0e12] {
+            assert!(here.around(at(-far), at(1.0 - far)).is_here(), "{far} m off");
+        }
     }
 
     /// And they can say of every cube that somebody who walks there asks for that it is empty. Red with only the next cubes listed.
@@ -948,6 +983,96 @@ mod tests {
         assert_eq!(p.lacks(&goes, most), [hidden]);
     }
 
+    /// (The games without a limit of batch 1437) Every cell is wanted, and each cube may have something old in it, though none of them is old by itself. Whatever wants that, a look ends, says so, and
+    /// leaves nothing out: what it didn't go into is named whole. Red, for longer than anybody waits, without [`MOST_SEEN`].
+    #[test]
+    fn a_look_ends_whoever_wants_what() {
+        struct Wants(Zone, std::cell::Cell<usize>, std::cell::Cell<usize>);
+        impl Sees for Wants {
+            fn wants(&self, _: &CellKey) -> bool {
+                self.1.set(self.1.get() + 1);
+                assert!(self.1.get() < 10 * MOST_SEEN, "it doesn't end");
+                true
+            }
+            fn zone(&self) -> &Zone {
+                &self.0
+            }
+            fn doubts(&self, _: &CellKey, _: Frame) -> bool {
+                false
+            }
+            fn doubts_in(&self, _: &CellKey, _: Frame) -> bool {
+                true
+            }
+            fn apart(&self, _: &CellKey) -> bool {
+                false
+            }
+            fn too_many(&self, _: &CellKey) {
+                self.2.set(self.2.get() + 1);
+            }
+        }
+        let mut w = row(40);
+        w.set_here(Here::of_whole(w.top_cubes(), 1, Frame(7)));
+        let near = Zone { centres: Centres::of(pos(5.0), ORDINARY - 2).expect("a place"), cells: 3 };
+        for (zone, any) in [(near, true), (Zone::all(), false)] {
+            let sees = Wants(zone, Default::default(), Default::default());
+            let lacks = w.lacks(&sees, 64);
+            // Somebody without a zone looks for nothing here: all of space comes by the lists.
+            assert_eq!((lacks.len(), sees.2.get()), if any { (64, 64) } else { (0, 0) }, "after {}", sees.1.get());
+        }
+    }
+
+    /// Whatever is asked of everything there is comes to an end: of a world that is here whole and has no map, of one with a map, and of one whose map ends somewhere. It is asked about no more cells
+    /// than there are cubes around what lies there and in the map. Red, for longer than anybody waits, with a cube gone into in which there is nothing.
+    #[test]
+    fn whatever_is_asked_of_everything_ends() {
+        let mut whole = row(40);
+        let far = pe_core::ObjectId::from_u128(1_000);
+        whole.create(far, None, ME, GENESIS).expect("made");
+        whole.insert(far, Transform::at(pos(-3.0e9))).expect("placed");
+        let mut known = whole.clone();
+        known.set_here(Here::of_whole(known.top_cubes(), 1, Frame(7)));
+        let mut ends = whole.clone();
+        ends.set_here(Here::only_from(ALL_FROM));
+        for (what, w) in [("whole", &whole), ("with a map", &known), ("a map that ends", &ends)] {
+            assert_eq!(w.here().all_from().is_none(), what == "whole");
+            let asked = std::cell::Cell::new(0);
+            let count = || {
+                asked.set(asked.get() + 1);
+                assert!(asked.get() < 100_000, "{what}: it doesn't end");
+            };
+            let sure = |_: &CellKey, _: Frame| {
+                count();
+                true
+            };
+            let now = w.cells_now();
+            let largest = (0..8).filter_map(|n| pe_seams::cubes::cube_at(&EVERYTHING, n));
+            for cell in largest.chain([EVERYTHING, CellKey { level: ALL_FROM, c: [0; 3] }]) {
+                let ask = CellAsk { cell, within: true, have: None };
+                let had = now.asked(&ask, &Zone::all(), &sure);
+                assert_eq!(now.asked_to_store(&ask, &Zone::all(), &sure), had);
+                now.hash_asked(&ask, &Zone::all());
+                now.cells_held_in(&cell, usize::MAX);
+                let cells: BTreeMap<CellKey, Known> = had.into_iter().flatten().collect();
+                now.answers(&ask, &Zone::all(), &cells, &mut BTreeSet::new());
+            }
+            let old = MayBeOld {
+                cell: &|_, _| {
+                    count();
+                    false
+                },
+                cube: &|_, _| {
+                    count();
+                    true
+                },
+                before: Frame(0),
+                floor: ORDINARY,
+                cut: &|_, _| (),
+                named: &|_, _, _, _| (),
+            };
+            w.old_places(Frame(9), old);
+        }
+    }
+
     /// Asked for many cubes at once, the same is lacking as with each asked for by itself: in any map, wherever somebody was, and
     /// whenever. Red with cubes taken for right that aren't here or are from another frame than those beside them.
     #[test]
@@ -993,7 +1118,9 @@ mod tests {
             let mut w = row(1);
             w.set_here(here);
             let mut each = Vec::new();
-            zone.on(from - 1).iter().for_each(|c| w.lacks_in(c, &was, (Frame(0), usize::MAX), &mut each));
+            zone.on(from - 1)
+                .iter()
+                .for_each(|c| w.lacks_in(c, &was, (Frame(0), usize::MAX), &mut { usize::MAX }, &mut each));
             each.sort_by_key(|a| std::cmp::Reverse(a.cell.level));
             assert_eq!(w.lacks(&was, usize::MAX), each, "seed {seed}");
             let looked = w.may_lack(&was, from - 1, Frame(0)).len();
@@ -1182,12 +1309,42 @@ mod tests {
         assert_eq!(given(&w, 4), (false, false), "it isn't here");
     }
 
+    /// Two who are everywhere compare all there is, down from the eight largest cubes: that goes through what is here, and not through all the space there is. Whoever lacks one place in it, or isn't sure of it, says so
+    /// of the cube that it lies in, and of no other. Red, for longer than anybody waits, with each of a cube's eight parts gone into.
+    #[test]
+    fn a_question_about_all_there_is_goes_through_what_is_here() {
+        let mut w = row(40);
+        let far = pe_core::ObjectId::from_u128(1_000);
+        w.create(far, None, ME, GENESIS).expect("made");
+        w.insert(far, Transform::at(pos(-3.0e9))).expect("placed");
+        let whole = w.clone();
+        w.set_here(Here::of_whole(w.top_cubes(), 1, Frame(7)));
+        let largest: Vec<CellKey> = (0..8).filter_map(|n| pe_seams::cubes::cube_at(&EVERYTHING, n)).collect();
+        let has = |w: &World, sure: &dyn Fn(&CellKey, Frame) -> bool| -> Vec<bool> {
+            let now = w.cells_now();
+            let of = |cell: &CellKey| now.asked(&CellAsk { cell: *cell, within: true, have: None }, &Zone::all(), sure);
+            largest.iter().map(|c| of(c).is_some_and(|all| all.len() < 5_000)).collect()
+        };
+        assert_eq!(largest.len(), 8);
+        assert_eq!((has(&w, &sure), has(&whole, &sure)), (vec![true; 8], vec![true; 8]));
+        let lies = w.places().cell(far).expect("a cell");
+        let but = |c: &CellKey, _: Frame| *c != lies;
+        let one: Vec<bool> = largest.iter().map(|c| octant_of(c, &lies).is_none()).collect();
+        assert_eq!((has(&w, &but), one.iter().filter(|is| !**is).count()), (one.clone(), 1), "not sure of it");
+        let mut here = w.here().clone();
+        here.forget(lies, true);
+        w.set_here(here);
+        assert_eq!(has(&w, &sure), one, "it isn't here");
+        w.set_here(Here::only_from(ALL_FROM));
+        assert_eq!(has(&w, &sure), vec![false; 8], "its map says nothing of what is around it");
+    }
+
     /// Of somebody with a range, a cube of light-years costs the zone's cells on one level, and is here if all of those are. Red with each of the levels above them gone through.
     #[test]
     fn a_question_about_a_large_cube_goes_through_the_zone_once() {
         let mut w = row(40);
         w.set_here(Here::of_whole(w.top_cubes(), 1, Frame(7)));
-        let zone = Zone { centres: Centres::of(pos(1.0e5), ORDINARY).expect("a place"), cells: 4 };
+        let zone = Zone { centres: Centres::of(pos(3.0e6), ORDINARY).expect("a place"), cells: 4 };
         let middle = zone.centres.at(ALL_FROM - 1).expect("a level");
         let mut all = (0..8).filter_map(|n| pe_seams::cubes::cube_at(&EVERYTHING, n));
         let largest = all.find(|c| octant_of(c, &middle).is_some()).expect("a cube");

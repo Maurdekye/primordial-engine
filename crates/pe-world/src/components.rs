@@ -1230,10 +1230,8 @@ impl crate::World {
             invited: self.invited(),
             by_name: self.invited_by_name(),
             hold_scripts: false,
-            range: SimRange::next_time(match self.sim_range() {
-                pe_seams::presence::Reach::Everything => 0,
-                pe_seams::presence::Reach::Cells(n) => n.into(),
-            }),
+            angle: self.range_row().map(|r| r.angle),
+            finest: self.range_row().map_or(0, |r| r.finest),
             largest: self.largest_reach().unwrap_or(0),
             only_range: false,
         }
@@ -1315,9 +1313,8 @@ impl crate::World {
         for &k in by_name.iter().filter(|k| on.contains(k)) {
             self.invite_by_name(k)?;
         }
-        if to.range > 0 {
-            self.set_sim_range_and_largest(to.range, to.largest)
-                .map_err(|_| pe_seams::Reason::Invalid { field: None })?;
+        if let Some(range) = to.range() {
+            self.set_angle(range).map_err(|_| pe_seams::Reason::Invalid { field: None })?;
         }
         Ok(())
     }
@@ -1364,38 +1361,35 @@ impl crate::World {
     }
 }
 
-/// How far from a player the things of this domain are there (world-model.md 3.5b): a setting, on the object that carries
-/// [`Access`]. Only an admin changes it. Without it the whole domain is there for everybody.
-///
-/// **Once it isn't, it can't be again while the domain runs:** each machine has its part, and nobody fetches the rest. So an
-/// edit from a number of cells to 0 is refused, and so is one that takes the row away. "Everything" is the widest range then
-/// ([`SimRange::WIDEST`]), also when the domain is next opened ([`SimRange::next_time`]).
+/// How small something may look to a player before it is gone for them, in this domain (world-model.md 3.5b): a setting, on the object that carries
+/// [`Access`]. Only an admin changes it. What is drawn ends there, and what moves goes by the cells that cover it
+/// ([`Reach::of_angle`](pe_seams::presence::Reach::of_angle)). Every machine has the whole domain, whatever it says. A domain without this row has no ranges, and one that has it
+/// keeps it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
 #[repr(C)]
 pub struct SimRange {
-    /// How many cells on every side of the one a player is in; 0 for the whole domain.
-    pub cells: u32,
+    /// For whoever has chosen nothing themselves: the angle across the whole width of a thing, thousandths of a degree; 0 for no limit. A domain from before there was
+    /// one has that.
+    pub angle: u32,
+    /// The smallest angle that a player who isn't an admin may choose; 0 for any.
+    pub finest: u32,
     /// How far a thing may reach from its middle, metres, by an edit ([`crate::too_large`]); 0, unless an admin says otherwise,
     /// for as far as it likes (the user). It counts as the next power of two.
     pub largest: u32,
 }
 
 impl SimRange {
-    /// "Everything", chosen while not everybody has everything.
-    pub const WIDEST: u32 = pe_seams::presence::Reach::MOST as u32;
-
-    /// What a domain with this setting is opened with the next time: the same, since all of it would be a domain without regions.
-    pub fn next_time(cells: u32) -> u32 {
-        cells
+    pub const fn of_angle(angle: u32) -> SimRange {
+        SimRange { angle, finest: 0, largest: 0 }
     }
 
-    /// The setting; `None` for a number there is none for.
-    pub fn reach(&self) -> Option<pe_seams::presence::Reach> {
-        use pe_seams::presence::Reach;
-        match u8::try_from(self.cells).ok()? {
-            0 => Some(Reach::Everything),
-            n => Some(Reach::Cells(n)).filter(|r| r.valid()),
-        }
+    /// The smallest angle for which `cells` cells on every side are enough. For tests, the command line and what older builds wrote.
+    pub const fn of_cells(cells: u32) -> SimRange {
+        SimRange::of_angle(pe_seams::presence::Reach::angle_of(cells))
+    }
+
+    pub fn valid(&self) -> bool {
+        self.angle.max(self.finest) <= pe_seams::presence::Reach::MOST_ANGLE
     }
 }
 
@@ -1403,7 +1397,7 @@ impl Component for SimRange {
     const ID: ComponentId = ids::SIM_RANGE;
     const NAME: &'static str = "SimRange";
     fn fields() -> Vec<FieldDesc> {
-        fields![SimRange; "cells": cells, U32, 1; "largest": largest, U32, 1, "m";]
+        fields![SimRange; "angle": angle, U32, 1; "finest": finest, U32, 1; "largest": largest, U32, 1, "m";]
     }
 }
 
@@ -1418,30 +1412,38 @@ pub(crate) fn register_sim_range(store: &mut pe_sim::SimStore) {
 }
 
 impl crate::World {
-    /// Sets how far things are there, as world logic does at genesis, and things of any size.
+    /// Sets how many cells things go on every side, 0 for a world without ranges, and things of any size: for tests.
     pub fn set_sim_range(&mut self, cells: u32) -> Result<(), crate::WorldError> {
-        self.set_sim_range_and_largest(cells, 0)
+        if cells == 0 { Ok(()) } else { self.set_angle(SimRange::of_cells(cells)) }
     }
 
-    /// [`Self::set_sim_range`] with how large things may be ([`SimRange::largest`]).
-    pub fn set_sim_range_and_largest(&mut self, cells: u32, largest: u32) -> Result<(), crate::WorldError> {
+    /// Sets how small something may look, and how large things may be, as world logic does at genesis.
+    pub fn set_angle(&mut self, to: SimRange) -> Result<(), crate::WorldError> {
         let id = self.settings_object().ok_or(crate::WorldError::UnknownObject(pe_core::ObjectId::NONE))?;
         register_sim_range(&mut self.store);
-        self.insert(id, SimRange { cells, largest })
+        self.insert(id, to)
     }
 
     /// How far a thing may reach here, metres, if there is a limit ([`SimRange::largest`]).
     pub fn largest_reach(&self) -> Option<u32> {
-        // In a part: everybody has the object with the settings.
-        let row = self.store.registry().get(ids::SIM_RANGE).and_then(|_| self.store.iter::<SimRange>().next());
-        row.map(|(_, r)| r.largest).filter(|&m| m > 0)
+        self.range_row().map(|r| r.largest).filter(|&m| m > 0)
     }
 
-    /// How far things are there; the whole domain without a [`SimRange`] row, or with one that says nothing.
-    pub fn sim_range(&self) -> pe_seams::presence::Reach {
+    fn range_row(&self) -> Option<SimRange> {
         // In a part: everybody has the object with the settings.
         let row = self.store.registry().get(ids::SIM_RANGE).and_then(|_| self.store.iter::<SimRange>().next());
-        row.and_then(|(_, r)| r.reach()).unwrap_or_default()
+        row.map(|(_, r)| *r)
+    }
+
+    /// The range of everybody who has chosen nothing themselves; a world without a [`SimRange`] row has none.
+    pub fn sim_range(&self) -> pe_seams::presence::Reach {
+        use pe_seams::presence::Reach;
+        self.range_row().map_or(Reach::Everything, |r| Reach::of_angle(r.angle))
+    }
+
+    /// The angle under which something is drawn no longer, thousandths of a degree across its whole width; `None` without a limit.
+    pub fn drawn_from(&self) -> Option<u32> {
+        self.range_row().map(|r| r.angle).filter(|a| *a > 0)
     }
 }
 

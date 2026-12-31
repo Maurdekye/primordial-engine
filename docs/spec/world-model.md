@@ -1565,27 +1565,37 @@ leaves the world of a machine that hasn't got that place.
 
 ### 3.5b Presence: who is in range of what
 
-**A domain says how far from a player its things are there** (`SimRange`, engine component 37, on the object with `Access`): 0,
-as without the row, for all of it; else how many cells on every side, 1 to 8, of the one the player is in, on each level. The
-menu offers 2 and 4. Only an admin changes it. It moves no thing to another cell. Its second number, `largest`, is how large a thing may be
-made there (3.5). **Where all of it is there, none of what
-follows exists:** nobody signs where they are, every member is present everywhere, and the root is the one it always was. The row
-brings with it what is registered elsewhere only once it is needed (`Made`, `PlayerName`, `Invited`): two parts of a domain
-can only be put together with the same registry (3.2), and the first thing a guest makes may be made on one side of a parting.
+**Every domain goes by ranges, and says how small something may look before it is gone** (`SimRange`, engine component 37, on the object with
+`Access`): an angle across a thing's whole width, in thousandths of a degree, up to 15,000, and 0 for no limit. Only an admin changes it. It moves no thing to another cell. `finest` is the
+smallest angle that a player who isn't an admin may choose for themselves, 0 for any; `largest`, how large a thing may be made there (3.5). Every machine has the whole domain whatever it says.
 
-- **A new domain starts with 2,** also a small one (the user's default): a home that is made now, and every other world a machine
-  opens. So does a saved home without the row, or with all of it: every domain has regions (pe-app's `Settings::with_range`).
-- **It can be changed while the domain runs,** by an edit that every member takes at its frame. Nobody loses anything by a shorter range:
-  what lies outside goes from a machine's memory only once somebody stores it (app.md), and where nobody does, it stays.
-- **Once the domain isn't all there for everybody, it can't be again while it runs:** each machine has its part, and nobody fetches the
-  rest of the world. So an edit from a number of cells to 0 is refused, one that takes the row away too, and the same within one frame.
-  Else every machine would take its part for the whole, and no two would agree. **8, the widest range, stands for "everything"
-  then,** and a domain saved with it is opened with it the next time too (`SimRange::next_time`).
-- **A machine that had all of the world notes which large cubes are empty as far as the widest range asks for them,** not only as far as
-  today's: with a longer range set later, nobody may be left who knows it. Those beyond today's range are noted in one piece
-  (`Here::with_beyond`): one entry each would be 9,261, and a map is copied whenever a kept state shares it and a cell changes.
-  Something can lie in one of them later, where a player went and built: whoever goes through all that is here, to let it go,
-  save it or take it along, finds those cubes by the tree (`World::known_cells`).
+- **The one rule from angles to cells** (`Reach::of_angle`; part of the format, since all machines go by it, in whole numbers): a player's range is `ceil((114,591,559 / angle + 5,750) / 32,000)`
+  cells on every side of the one they are in, on each level: 4 for 1°, 8 for 0.5°. The first number is what a thing 2 m across, the least that has cells of 32 m, has as its width, by a
+  thousandth of a degree, in millimetres. The 5.75 m are how far they may be past a border before they sign that, and what they go until it counts. It is the same for every size, since
+  the cells grow with the things in them. **For more than 8 cells, below about 0.46°, it is `Reach::All`: everybody is present everywhere.** What is looked at for a range is a block of
+  cells, so it grows with the third power of the number. The angle is what is stored, so another rule needs no other file.
+- **How wide something is** says `Places::width` alone: twice as far as any of its parts reaches from its middle, at least what it counts as (`SimSize`, 1 m by itself), and a player at least 1.8 m by
+  their scale. So a box counts by its diagonal. Its cell goes by how far it reaches, as ever, which is at least as far.
+- **What is drawn** (`pe_replica`'s `by_place`) looks at least as wide as the angle, AND lies in a cell that this machine works out for its player. So whatever is drawn moves. It comes in at 105 % of the
+  angle and goes at the angle itself.
+- **No limit** is the same `Reach::All`: each member's range is one entry, "everywhere since frame n" (`Range::everywhere`), never a list of places. Whoever comes in signs once that
+  they are there. Nothing is to be exchanged, since nobody is elsewhere, but for what was done before somebody came.
+- **A domain without the row** is one from before there was an angle. It is opened with 0, and no edit takes the row away. A world without
+  ranges is there for tests only: nobody signs where they are, and the root is the one it always was.
+- **A player may choose an angle for themselves,** and signs it with where they are; nothing chosen is a value by itself, and goes by the domain's, whatever that is by then. The table keeps the
+  choice. By now nobody can choose any, and everybody's range is the domain's.
+- **The row brings with it** what is registered elsewhere only once it is needed (`Made`, `PlayerName`, `Invited`): two parts of a domain
+  can only be put together with the same registry (3.2), and the first thing a guest makes may be made on one side of a parting.
+- **A new domain starts with 1°,** also a small one (the user's default): a home that is made now, and every other world a machine opens.
+- **It can be changed while the domain runs,** to anything, by an edit that every member takes at its frame. A larger angle counts at once. **With a smaller one the range grows by one cell with each
+  full second,** up to 8 and from there to all (`Reach::towards`): each place that somebody comes to is woken by itself, and a whole domain at once would be a stall. It follows from the
+  frame and from the table, so whoever joins or comes back in between has the same. For each place it is as if they had walked there: nothing old counts as right.
+- **A machine notes that all space around the domain is empty,** in one piece (`Here::of_whole`, `Here::with_beyond`): whoever has the whole domain knows it.
+  Something can lie in one of those cubes later, where a player went and built: whoever goes through all that is here finds them by the tree (`World::known_cells`).
+- **What two state who are both everywhere** (`Parts::cells`) is the tree of places in as few pieces as can be: one, if neither lacks or guesses anything, and else the largest cubes
+  that hold nothing of what is left out (`Cubes::outside_of`). It costs what is left out, not what there is. Where the two differ they go down the tree from the cubes that hold anything.
+- **What somebody who was everywhere notes of a time apart** (`Noted::everywhere`) is when that was, and by name only the places in which something went on for them, those that aren't certainly empty, and
+  those beside what they changed. Any other place says: they were there, and nothing went on. Before the two sides are sorted each of them gets the places that either names (pe-diverge's `returned`).
 
 - **A player signs where they are** (`Input::Present { centres, jumps }`, tag 15; phase 0, so before anything done in that frame):
   the cell they are in, for every level from the smallest they take part in. An entry names all of them, so the newest one is
@@ -1595,14 +1605,14 @@ can only be put together with the same registry (3.2), and the first thing a gue
 - **Refused** (`Invalid`): a place nobody gets to in the time since the last one at 10,000 m/s, unless it says that they jumped;
   a jump within a second of another; any of it in a domain that is all there. Nothing else may rest on that check: a jump goes
   anywhere.
-- **The table** `PRESENCE` (15) has the setting under the empty key, `n u8`; under a member's key what they signed, when, and
-  since when they have had each cell without a break. A cell is in range as long as each of its three coordinates is, so there
-  is a frame for each coordinate, `3 (2n + 1)` a level, and one for a level where they are alike.
-  After that the same for the cells they have had in range or in the *ring*, one cell further on every side, `3 (2n + 3)` a level
+- **The table** `PRESENCE` (15) has the cells on every side under the empty key, a varint, 0 for all there are; under a member's key what they signed, when, and
+  since when they have had each cell without a break. A cell is in range as long as each of its three coordinates is, so each axis of a level has the coordinates in runs that came
+  at the same frame, and a level where they are all alike has one frame. Whoever is everywhere has since when, and with it the range they had before, if they had one.
+  After that the same for the cells they have had in range or in the *ring*, one cell further on every side
   (`Range::ring_since`): in a cell nobody is present in, whoever has it in their ring is told what comes into it, and that counts from there on.
 - **All cells an entry names are about one place:** each is the one around every smaller one of them, or beside it. Any other list isn't
   an entry.
-- **When the setting goes from all to less,** every member is everywhere from that frame on, until they sign where they are. So
+- **When the setting goes from no limit to less,** every member stays everywhere from that frame on, until they sign where they are. So
   nobody is missing anywhere in between. Within a frame it comes after all that is signed in it.
 - **Somebody new** is nowhere until their first entry.
 
@@ -2103,13 +2113,18 @@ begin anew from one frame F (`crate::stands`; the design is @engine-architect's,
   have, but only as a guess, in order; one that is in both lists is refused. `without`: those
   whose game hangs, each with the frame, the place and the id of their last action. The author's newest one counts, and it stands until they take it back, leave, or let
   go of their own part. **`TakenBack`:** something could settle after all. **`NotYet`:** the author can't say it yet.
+  **`Busy { from, why }`:** the author isn't through with what was done from `from` on, no later than the entry, and is at it. `why` 0: their machine still has to build a script that runs from there on. It is said once a minute for as long as it takes, and there
+  is no limit to that: a slow build has none (logic.md 6.2). Nobody signs `Still` while somebody's last such word is less than 150 s old, and it is a word like any other for whoever hangs.
+- **A build that failed** is no such case. As soon as the script's start is certain, that machine tells the others which scripts it couldn't build (pe-diverge's `CantBuild`, every 5 s, no signed entry), and from then on nothing of the game goes out or comes in there.
+  It plays on in a version of its own, and the others go on as if its line were cut. Its player can leave and join again, with that version saved first. Nobody can come in through it (`pe-app`'s `own_version`).
+  In that version it goes on without the script and settles, also if nobody else is there. That ends once the script is out and nobody it said so to is there: a script that isn't built here after that is waited for again.
 - **It counts at the end of the first frame at which everybody who is there has one that stands.** Whoever has let go of their own part and goes over to that of the others isn't waited for: there is nothing of theirs to wait for,
   and they may be stuck because nothing settles. Nor is whoever was let in over 60 s ago and hasn't signed yet where they are. **F is 5 s after that frame.** Mostly that frame is the last signature's; it may also be somebody's leaving. Then nobody's word is left, and up to F
   every new one is refused.
 - **Somebody who hangs** may be named 600 s after the author's word began to stand and after the last word of the one who hangs; their "not yet" counts for 900 s at most, and anew if the one before is over 120 s old. The others go on without them if all name the same last action, and are more than half of those who are there. Their part
   ends with F, and they go on with that of the others (`GoesOn`).
 - **Settling:** nothing before F is stated or compared, and what two tell each other counts from F (`Ends::since`). Whoever has signed settles
-  nothing until F. Whoever took it back, or says "not yet", settles only frames from 5 s after that entry on, since it may have been enough before that, unknown to them. Nobody's time stands still, and every action counts as before.
+  nothing until F. Whoever took it back, or says "not yet" or that they are at it, settles only frames from 5 s after that entry on, since it may have been enough before that, unknown to them. Nobody's time stands still, and every action counts as before.
 - **Whose version counts from F** (@world-chunks): of a place, that of whoever has been in it longest, of those who have it for certain; if everybody only guesses it, the same of those; of two who came in the
   same frame the lot names one. For them nothing in it is a guess any more, and it is an old copy for everybody else. Once their part ends, it goes by whoever is next. Where nobody is, the lot goes by what is in the place.
 - **Then everybody compares all of their places again,** as if they had never been told anything, and nothing that is said of a frame before F goes in. Of a thing that lies in two places, the one of whoever has been

@@ -817,7 +817,7 @@ pub fn present(
     centres: pe_seams::presence::Centres,
     jumps: bool,
 ) -> Option<EntryRef> {
-    send_input(chain, agree, domain, p, &Input::Present { centres, jumps })
+    send_input(chain, agree, domain, p, &Input::Present { centres, jumps, angle: None })
 }
 
 /// Says that this player's part ends with their statement `until` (world-model.md 3.5b); `gives_up`: since the others wait for them alone. Its entry's id if agreement took it.

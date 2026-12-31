@@ -2,8 +2,9 @@
 //! [`super::past`]), the small world on a thread of its own ([`super::again`]), and the result in the running world ([`super::joined`]).
 
 use pe_core::coords::{CellKey, cell_size};
-use pe_seams::noted::{Change, Made, Noted, Span};
-use pe_seams::presence::Trail;
+use pe_physics::GroupedImage;
+use pe_seams::noted::{Boxes, Boxing, Change, Made, Noted, Span};
+use pe_seams::presence::{Centres, Presences, Range, Reach, SMALL, Trail, Zone};
 use pe_seams::returning::{
     Begins, Cube, Failed, GivesNoted, GivesPast, LeavesOut, Left, LeftOut, Newest, NotThere, Own, Ran, Reached,
     Returns, StillOpen, ToWorkOut, Together, Version, WorksOut,
@@ -12,8 +13,10 @@ use pe_world::World;
 use pe_world::here::{CellState, Known};
 
 use super::again::{About, Again, Begun, Failed as Why, Past, Seed};
+use super::by_group::groups_of;
 use super::cells::{Arrival, things_of};
 use super::joined::{Joined, Joins};
+use super::notes::Awake;
 use super::past::PastPart;
 use super::*;
 
@@ -292,6 +295,98 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> WorksOut for Small<W> {
     }
 }
 
+/// How far somebody can have gone by these actions of theirs, metres: at a body's top speed for as long as the stick was pushed. They name no place, and where the body is by now this side doesn't know.
+fn went_at_most(acts: &[&SignedEntry], hz: u32) -> f64 {
+    let pushed = |e: &&SignedEntry| match pe_world::Input::decode(&e.entry.payload) {
+        Some(pe_world::Input::Move { samples, hold, .. }) if e.entry.class == pe_seams::Class::Input => {
+            let held = samples.last().filter(|s| s.stick != [0, 0]).map_or(0, |_| usize::from(hold));
+            samples.iter().filter(|s| s.stick != [0, 0]).count() + held
+        }
+        _ => 0,
+    };
+    acts.iter().map(pushed).sum::<usize>() as f64 / f64::from(hz) * f64::from(pe_physics::PLAYER.max_walk)
+}
+
+/// Whether anything that lies in `c` may be within `by` metres of `at`.
+fn is_within(c: &CellKey, at: Pos, by: f64) -> bool {
+    let Some((lo, hi)) = c.min_corner().zip(cell_size(c.level)).map(|(lo, edge)| ((lo - at).0, edge)) else {
+        return true;
+    };
+    let out = by + hi / 8.0;
+    (0..3).map(|a| (lo[a]).max(-lo[a] - hi).max(0.0).powi(2)).sum::<f64>() <= out * out
+}
+
+/// What somebody whose notes nobody gives may have done something in, or in which something went on because of them. `parted` is the state as the two parted, `passed` where they were with a range, and `everywhere`
+/// since when they were everywhere. By what for:
+/// 1. The cells around where their body was, as near as anybody with a short range has them, and no farther than theirs went. Of those that are here on every machine only the ones that hold anything: they are up to light-years wide.
+/// 2. Those that hold anything as far as they can have gone since ([`went_at_most`]), for they may have bumped into it (@chunks-reviewer).
+/// 3. `went_on`: where something moved or a script ran as they parted, in their range or, for whoever was everywhere, anywhere.
+/// 4. In their range, where something goes on as soon as somebody comes ([`pe_physics::SavedGroup::goes_on`]): a crate that hung in the air since everybody had left, or since it was made, falls. No action names it, and
+///    the replay comes to nothing there.
+/// 5. In their range, where something with a script lies: one that runs every ten seconds needn't have run in the frame of the parting.
+///
+/// Whoever was everywhere counts for 4 and 5 in all of the domain, unless this machine's player was so too, `all_ran`: then time ran everywhere here as well. Otherwise this machine has what is far from its player only
+/// as it was, so what rolled or ran there isn't in `went_on`. That looks through the domain once. What their actions name comes besides ([`ReplicaImpl::with_acts_far_away`]).
+/// **Nothing is named for lying in their range:** what rests there is the same on both sides, and there may be any number of it. A place that is left out here costs a round if the replay comes to it, and work if it doesn't.
+///
+/// It needn't have the way of what they threw, nor where they fell or rode: whoever works it out steps their actions and takes in what that leads to. That goes for a place in which only they were, too: nobody
+/// gave notes for it, so pe-diverge's `share_out` works it out and fetches it from nobody.
+fn did_in(
+    (w, image): (&World, Option<&GroupedImage>),
+    who: &MemberKey,
+    own: &[&SignedEntry],
+    hz: u32,
+    went_on: Option<&Awake>,
+    (passed, everywhere, all_ran): (&Boxes, Option<Frame>, bool),
+) -> [(&'static str, BTreeSet<CellKey>); 5] {
+    let body = w.body_of(*who).and_then(|b| w.store().world_transform(b)).map_or_else(|| w.join_spawn(), |t| t.pos);
+    let around = match Reach::NEAR {
+        Reach::Cells(cells) => Centres::of(body, SMALL).map(|centres| Zone { centres, cells }),
+        _ => None,
+    };
+    let near = around.into_iter().flat_map(|z| (z.floor()..=pe_core::coords::MAX_LEVEL).flat_map(move |l| z.on(l)));
+    let filled = w.cells_now();
+    // Somebody may have a shorter range than that. What they had of a place in which they never were would be asked for for nothing, and until it has come what lies at rest in all that it covers is a guess.
+    let was_there = |c: &CellKey| everywhere.is_some() || passed.holds(c);
+    let near = near.filter(|c| was_there(c) && (c.level < pe_world::walk::ALL_FROM || !filled.is_empty(c))).collect();
+    /// What a body reaches or falls besides, m.
+    const BESIDE_M: f64 = 32.0;
+    let far = went_at_most(own, hz);
+    let is_near = |c: &CellKey| c.level > pe_core::coords::MAX_LEVEL || is_within(c, body, far + BESIDE_M);
+    let on_the_way = if far > 0.0 { w.cells_held(&is_near, &is_near) } else { Vec::new() };
+    let places = w.places();
+    let mut moved = BTreeSet::new();
+    if let Some(a) = went_on {
+        let theirs = |c: &CellKey| everywhere.is_some() || passed.holds(c);
+        moved.extend(a.cells.iter().chain(&a.looked).filter(|c| theirs(c)));
+        // Where one place of a group is theirs, time runs in all of it.
+        moved.extend(a.groups.iter().filter(|g| g.iter().any(theirs)).flatten());
+        moved.extend(a.ran.iter().map(|(c, _)| c).filter(|c| theirs(c)));
+        let read = a.read.iter().filter(|(c, _)| theirs(c));
+        moved.extend(read.flat_map(|(c, x)| [Some(*c), places.cell(*x)]).flatten());
+    }
+    let came = match everywhere {
+        Some(_) if !all_ran => w.cells_held(&|_| true, &|_| true),
+        _ => super::noted::held_in(w, passed),
+    };
+    let came: Vec<(CellKey, bool)> = came.into_iter().map(|c| (c, false)).collect();
+    let scripts: BTreeSet<_> = w.shared_modules().flat_map(|(_, m)| m.components.iter().copied()).collect();
+    let (mut goes_on, mut scripted) = (BTreeSet::new(), BTreeSet::new());
+    for x in w.things_in(&came) {
+        // With no state of the physics kept from then it can't be told.
+        match image.map(|i| i.group_of(x)) {
+            Some(Some(g)) if g.goes_on() => goes_on.extend(g.members.iter().filter_map(|m| places.cell(*m))),
+            None => goes_on.extend(places.cell(x)),
+            _ => {}
+        }
+        if !scripts.is_empty() && w.store().has_row_of(x, |c| scripts.contains(&c)) {
+            scripted.extend(places.cell(x));
+        }
+    }
+    let on_the_way = on_the_way.into_iter().collect();
+    [("around them", near), ("on their way", on_the_way), ("moved", moved), ("goes on", goes_on), ("scripts", scripted)]
+}
+
 /// The space of a cell with what may reach out of it, from corner to corner.
 fn space(c: &CellKey) -> Option<(Pos, Pos)> {
     // Below the size of a chunk, that of the chunk: it may name more than there was.
@@ -357,6 +452,44 @@ pub(super) struct Missed {
     counts: bool,
 }
 
+impl<W: WorldModel<Saved = World> + Clone + 'static> ReplicaImpl<W> {
+    /// Fills in `were` of somebody whose own notes nobody gives, and who was somewhere from `first` on, with where they may have done something ([`did_in`]): as if all of it had moved from when on they were there.
+    fn with_what_they_did(&self, who: &MemberKey, first: Frame, acts: &[&SignedEntry], were: &mut Noted) {
+        let parted =
+            self.states_of_past().range(..=first).next_back().map(|(_, (w, k))| (w.clone(), Some(Arc::clone(k))));
+        let Some((w, key)) = parted.or_else(|| Some((self.world.pe_world()?.clone(), None))) else { return };
+        let own: Vec<&SignedEntry> =
+            acts.iter().copied().filter(|e| e.entry.author == *who && e.entry.stamp >= first).collect();
+        let went_on = self.notes().and_then(|n| n.at(first)).map(|n| Arc::clone(&n.awake));
+        let hash = super::noted::hash_of_nobodys_notes(who);
+        let everywhere = were.everywhere.iter().map(|s| s.from).min();
+        let state = (&w, key.as_deref().and_then(groups_of));
+        // That this player had a range for a while in between isn't noticed.
+        let was_all = |p: &Presences| self.telling.me.is_some_and(|me| p.range(&me).is_some_and(Range::is_everywhere));
+        let at_first = self.notes().and_then(|n| n.at(first)).is_some_and(|n| was_all(&n.presences));
+        let all_ran = at_first && self.world.pe_world().is_some_and(|w| was_all(&w.presences()));
+        let did = did_in(state, who, &own, self.rate.hz(), went_on.as_deref(), (&were.passed, everywhere, all_ran));
+        were.guessed = did.iter().map(|(what, cells)| (*what, cells.len())).collect();
+        for c in did.into_iter().flat_map(|(_, cells)| cells).collect::<BTreeSet<_>>() {
+            // What is only near them counts from the start.
+            let from = were.passed.times(&c).map(|s| s.from).chain(everywhere).min().unwrap_or(first);
+            let always = Span::new(from, None);
+            were.present.push((c, always));
+            were.moving.push((c, always));
+            were.happened.push((c, from, hash));
+            were.now.insert(c, hash);
+            // Of the cell alone: here it isn't said of all that lies within a kilometre.
+            let whole = c.min_corner().zip(cell_size(c.level)).and_then(|(lo, edge)| {
+                let out = Offset([edge / 8.0; 3]);
+                Some((lo.checked_sub(out).ok()?, lo.checked_add(Offset([edge * 1.125; 3])).ok()?))
+            });
+            if let Some((lo, hi)) = whole.or_else(|| space(&c)) {
+                were.changed.push(Change { id: ObjectId::NONE, from, lo, hi });
+            }
+        }
+    }
+}
+
 impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> {
     fn apart(&self) -> Option<Frame> {
         ReplicaImpl::apart(self)
@@ -400,9 +533,6 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> 
     }
 
     fn where_they_were(&self, who: &MemberKey, from: Frame, acts: &[&SignedEntry], known: Option<&Trail>) -> Noted {
-        let mut out = Noted::default();
-        // Nobody else gives the same hash for it.
-        let hash = super::noted::hash_of_nobodys_notes(who);
         let hz = self.rate.hz();
         let start = self.notes().and_then(|n| n.at(from)).map(|n| n.presences.clone());
         let start = start.or_else(|| known.map(|t| t.at(from)));
@@ -419,33 +549,36 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> 
         events.retain(|(f, ..)| *f < super::noted::NO_GAME);
         let frames: BTreeSet<Frame> = events.iter().map(|(f, ..)| f.next()).chain([from]).collect();
         trail.add_all(events);
-        let mut cells: BTreeMap<CellKey, Frame> = BTreeMap::new();
-        // From the first time on: they may have left something that goes on. So a level counts only where they hadn't been on it yet.
+        // From the first time on: they may have left something that goes on. So a level counts only where they hadn't been on it yet. Of two boxes over a cell the earlier one counts.
+        let mut passed = Boxing::default();
         let mut seen: BTreeSet<_> = BTreeSet::new();
+        let mut linked: BTreeSet<CellKey> = BTreeSet::new();
+        let mut everywhere: Option<Frame> = None;
         trail.along(frames, |f, p| {
-            if let Some(range) = p.range(who) {
-                for level in (range.floor()..=pe_core::coords::MAX_LEVEL).filter(|l| seen.insert((*l, range.span(*l))))
-                {
-                    range.cells(level).for_each(|c| _ = cells.entry(c).or_insert(f));
+            if p.range(who).is_some_and(Range::is_everywhere) {
+                everywhere = everywhere.or(Some(f));
+            } else if let Some(range) = p.range(who) {
+                for level in range.floor()..=pe_core::coords::MAX_LEVEL {
+                    if let Some(span) = range.span(level).filter(|span| seen.insert((level, *span))) {
+                        passed.block(level, span, Span::new(f, None));
+                    }
                 }
             }
-            p.links(who).for_each(|(c, _)| _ = cells.entry(c).or_insert(f));
-        });
-        for (c, f) in cells {
-            let always = Span::new(f, None);
-            out.present.push((c, always));
-            out.moving.push((c, always));
-            out.happened.push((c, f, hash));
-            out.now.insert(c, hash);
-            if let Some((lo, hi)) = space(&c) {
-                out.changed.push(Change { id: ObjectId::NONE, from: f, lo, hi });
+            for (c, _) in p.links(who).filter(|(c, _)| linked.insert(*c)) {
+                passed.block(c.level, (c.c, c.c), Span::new(f, None));
             }
-        }
-        out.as_sent().unwrap_or(out)
+        });
+        let everywhere = everywhere.map(|f| Span::new(f, None)).into_iter().collect();
+        Noted { everywhere, passed: passed.done(), ..Noted::default() }
     }
 
     fn did_far_away(&self, who: &MemberKey, from: Frame, acts: &[&SignedEntry], were: Noted) -> Noted {
-        self.with_acts_far_away(who, from, acts, were)
+        let mut were = were;
+        if let Some(first) = were.everywhere.iter().map(|s| s.from).chain(were.passed.from()).min() {
+            self.with_what_they_did(who, first, acts, &mut were);
+        }
+        let were = self.with_acts_far_away(who, from, acts, were);
+        were.as_sent().unwrap_or(were)
     }
 
     fn gives_past(
@@ -689,5 +822,66 @@ impl<W: WorldModel<Saved = World> + Clone + 'static> Returns for ReplicaImpl<W> 
             }
         }
         Some(left)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use pe_seams::test_util::{EntryBuilder, TestKeys};
+    use pe_world::components::{Collider, shape_kind};
+    use pe_world::{Input, MoveSample};
+
+    use super::*;
+
+    /// (@chunks-reviewer) Somebody everywhere is apart for twenty seconds, walks all the while, and comes back without notes. Whatever stands within the 100 m that they can have gone is among the
+    /// places that they may have touched, though no action of theirs names it, and what is much farther isn't, nor any but the nearest if they stood still. Red with only the places around the
+    /// body, and with all there is.
+    #[test]
+    fn what_stood_on_somebody_s_way_may_have_been_touched() {
+        let keys = TestKeys::new(3, 1);
+        let mut w = World::new(1, pe_world::BlobStore::default());
+        let crates: Vec<ObjectId> = (0..40).map(|n| ObjectId::from_u128(100 + n)).collect();
+        for (n, x) in crates.iter().enumerate() {
+            let at = w.join_spawn().checked_add(Offset([10.0 * n as f64 + 5.0, 0.0, 0.0])).expect("in range");
+            w.create(*x, None, keys.key(0), pe_world::GENESIS).expect("made");
+            w.insert(*x, pe_sim::Transform::at(at)).expect("placed");
+            let half = Collider { kind: shape_kind::BOX, size: [0.5; 3], ..Collider::default() };
+            w.insert(*x, half).expect("a shape");
+        }
+        w.go_by_cell(true);
+        let places = w.places();
+        let body = ObjectId::from_u128(1);
+        let sample = |stick| MoveSample {
+            stick,
+            stick_yaw: 0,
+            heading: 0,
+            jumps: 0,
+            head_pos: [0.0, 1.6, 0.0],
+            head_rot: [0.0, 0.0, 0.0, 1.0],
+            tracked: true,
+        };
+        let mut b = EntryBuilder::new(&keys, 0);
+        let mut acts = |walks: u64| -> Vec<SignedEntry> {
+            (0..120)
+                .map(|n| {
+                    let stick = if n < walks { [0, 127] } else { [0, 0] };
+                    let moves = Input::Move { body, samples: vec![sample(stick); 2], hold: 8 };
+                    b.next(pe_seams::Class::Input, Frame(100 + 10 * n), Bytes::from(moves.encode()))
+                })
+                .collect()
+        };
+        for (walks, metres) in [(120, 100.0), (0, 0.0)] {
+            let acts = acts(walks);
+            let acts: Vec<&SignedEntry> = acts.iter().collect();
+            assert!((went_at_most(&acts, 60) - metres).abs() < 0.01, "{}", went_at_most(&acts, 60));
+            let of = (&Boxes::default(), Some(Frame(100)), true);
+            let did = did_in((&w, None), &keys.key(0), &acts, 60, None, of);
+            assert!(did[0].1.len() < 2_000, "around them: {}", did[0].1.len());
+            let touched: BTreeSet<CellKey> = did.into_iter().flat_map(|(_, cells)| cells).collect();
+            let is = |n: usize| touched.contains(&places.cell(crates[n]).expect("a place"));
+            assert!(is(0) && !is(30), "{metres} m: the one beside them, and not the one 300 m off");
+            assert!([10, 11, 12].iter().all(|n| is(*n) == (walks > 0)), "{metres} m");
+        }
     }
 }

@@ -30,9 +30,16 @@ pub(crate) struct Touches {
     own: BTreeSet<ObjectId>,
     /// Changed with all that hangs below them: deleted, brought back, moved, switched.
     along: BTreeSet<ObjectId>,
+    /// Copied, with all that hangs below them. They aren't changed.
+    copied: BTreeSet<ObjectId>,
 }
 
 impl Touches {
+    /// All that it goes by, whatever became of it.
+    pub(crate) fn all(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.own.iter().chain(&self.along).chain(&self.copied).copied()
+    }
+
     pub(crate) fn of(tx: &Transaction) -> Touches {
         /// What such a row says holds for everything below its object, or decides what belongs to it. Any other row that makes a
         /// thing of its object ([`crate::together`]) finds nothing below it, or is refused where there may be more. A protection
@@ -58,9 +65,14 @@ impl Touches {
                 }
                 // What these make has its place afterwards, and what an admin brings back as well: where it was in between doesn't
                 // count (7.8c). A script or a shader and its versions have none.
+                Op::Copy { source, .. } => {
+                    if let Target::Existing(id) = source {
+                        t.copied.insert(*id);
+                    }
+                    continue;
+                }
                 Op::Create { .. }
                 | Op::Bring { .. }
-                | Op::Copy { .. }
                 | Op::Register { .. }
                 | Op::CommitScript { .. }
                 | Op::CommitShader { .. }

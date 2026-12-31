@@ -233,6 +233,27 @@ fn not_yet_is_a_word_for_a_while() {
     says(&mut w, at, 1, but(&[(3, act(200 + 19 * 60 * HZ, 1))])).unwrap();
 }
 
+/// Whoever is at it says so for as long as it takes: nobody begins anew without them, also after an hour. Ten minutes after their last word they hang like anybody else. Red with the six minutes of "not yet".
+#[test]
+fn whoever_builds_a_script_may_take_as_long_as_it_takes() {
+    let busy = |from| Stands::Busy { from: Frame(from), why: Why::Script };
+    let mut w = world(&[1, 2, 3]);
+    assert_eq!(says(&mut w, 100, 3, busy(101)), Err(invalid()), "what is still to come keeps nobody busy");
+    for n in 1..=2 {
+        says(&mut w, 100, n, still()).unwrap();
+    }
+    let last = 200 + 60 * 60 * HZ;
+    for at in (0..=60).map(|m| 200 + m * 60 * HZ) {
+        says(&mut w, at, 3, busy(90)).unwrap();
+        w.end_frame_standing(Frame(at));
+        assert_eq!((from(&w), w.hangs_from(&who(1), &who(3))), (None, Some(Frame(at + HANGS_S * HZ))));
+    }
+    assert_eq!(w.stands()[&who(3)].since, Frame(200));
+    assert_eq!(w.ends().holds(&who(3)), Some(Some(Frame(200 + 5 * HZ))), "they settle as soon as they are through");
+    assert_eq!(says(&mut w, last + HANGS_S * HZ - 1, 1, but(&[(3, act(last, 1))])), Err(invalid()));
+    says(&mut w, last + HANGS_S * HZ, 1, but(&[(3, act(last, 1))])).unwrap();
+}
+
 /// Its rows and entries come back from their bytes, and nothing else is one.
 #[test]
 fn it_is_written_one_way() {
@@ -242,6 +263,7 @@ fn it_is_written_one_way() {
         still(),
         Stands::TakenBack,
         Stands::NotYet,
+        Stands::Busy { from: Frame(7), why: Why::Script },
     ];
     for s in all {
         let i = Input::Stands(s);

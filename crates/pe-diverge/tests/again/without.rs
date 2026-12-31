@@ -163,7 +163,7 @@ fn what_guests_made_is_counted_without_it() {
     let mut all = Source::default();
     let centres = Centres::of(pos(24.0, 1.0, 8.0), ORDINARY).expect("a place");
     for b in [&mut guest, &mut editor] {
-        let there = Input::Present { centres: centres.clone(), jumps: false };
+        let there = Input::Present { centres: centres.clone(), jumps: false, angle: None };
         all.add(b.next(Class::Input, Frame(2), Bytes::from(there.encode())));
     }
     let make = |x: f64, parent: Target| Op::Create {

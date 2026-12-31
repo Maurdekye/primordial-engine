@@ -89,7 +89,7 @@ const FIELDS: &[Fields] = &[
     Fields(ids::ACCESS, Says::Nowhere, &["reach", "joinable", "browsable", "private"]),
     Fields(ids::INVITED, Says::Nowhere, &["count", "keys", "by_name"]),
     Fields(ids::SCRIPTS_HELD, Says::Nowhere, &["reserved"]),
-    Fields(ids::SIM_RANGE, Says::Nowhere, &["cells", "largest"]),
+    Fields(ids::SIM_RANGE, Says::Nowhere, &["angle", "finest", "largest"]),
     Fields(ids::FOLDER, Says::Edit, &["flags"]),
     Fields(ids::STARTER, Says::Edit, &["key"]),
     Fields(ids::ONE_THING, Says::Edit, &["flags"]),

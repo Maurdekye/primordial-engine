@@ -269,6 +269,8 @@ struct Inner {
     /// The pools, in [`Pool::ALL`]'s order.
     members: [Members; Pool::ALL.len()],
     final_frame: Option<Frame>,
+    /// In a world of cells: up to which frame everything has settled ([`ChangeLog::settled_upto`]).
+    settled_upto: Option<Frame>,
     /// Entries a final cut has settled: included (true) or voided (false). A later re-step can't unsettle them.
     settled: HashMap<TxId, bool>,
     /// This machine's submissions no cut has decided yet, for `Cut::includes`: all in [`Pool::Own`].
@@ -392,6 +394,7 @@ impl ChangeLog {
                 pool: HashMap::new(),
                 members: Default::default(),
                 final_frame: None,
+                settled_upto: None,
                 settled: HashMap::new(),
                 coords: HashMap::new(),
                 awaiting: BTreeSet::new(),
@@ -689,6 +692,24 @@ impl ChangeLog {
             });
         }
         g.sweep(Instant::now(), &mut items);
+        self.push_all(items);
+        drop(g);
+        self.changed.notify_all();
+    }
+
+    /// pe-app: in a world of cells everything has settled up to `frame`. The final frame stands still for as long as somebody is silent who hasn't left, and what has settled doesn't: so whether a script
+    /// is active is told by whichever is further.
+    pub fn settled_upto(&self, frame: Frame) {
+        let mut g = self.lock();
+        if g.settled_upto >= Some(frame) {
+            return;
+        }
+        g.settled_upto = Some(frame);
+        let mut items = Vec::new();
+        g.tell_activations(&mut items);
+        if items.is_empty() {
+            return;
+        }
         self.push_all(items);
         drop(g);
         self.changed.notify_all();
@@ -1422,9 +1443,9 @@ impl Inner {
         m
     }
 
-    /// The activations and voids a final frame now passes, told once each to the commit's principal (api.md 7).
+    /// The activations and voids a final frame, or what has settled, now passes, told once each to the commit's principal (api.md 7).
     fn tell_activations(&mut self, items: &mut Vec<FeedItem>) {
-        let ff = self.final_frame;
+        let ff = self.final_frame.max(self.settled_upto);
         let due: Vec<ActivationKey> =
             self.activations.iter().filter(|(_, a)| passed(ff, Some(a.frame.0))).map(|(k, _)| *k).collect();
         for k in due {
@@ -2553,6 +2574,33 @@ mod tests {
         // Once only.
         log.record(&[], Some(9));
         assert_eq!(told().len(), 1);
+    }
+
+    /// In a world of cells the final frame stands still while somebody is silent, and all settles without them: then a script is active for good once that has passed it. Told once, whichever of the
+    /// two comes first. Red with the final frame alone: whoever put the script in waited for good (round 178).
+    #[test]
+    fn an_activation_is_told_once_all_has_settled_past_it_though_the_final_frame_stands_still() {
+        use pe_seams::{Activation, ActivationKey, ActivationOutcome};
+        let log = ChangeLog::new();
+        let c0 = start(&log);
+        own(&log, 1, 1, kept_at(txn(vec![], vec![]), Slots::default(), Instant::now()), ok(vec![]));
+        let version = pe_seams::Version { entry: entry(1), op: 0 };
+        let (key, outcome) =
+            (ActivationKey { asset: [1; 32], version }, ActivationOutcome::Activated { rekeyed: vec![] });
+        log.in_cells(true);
+        log.activations(&[Activation { key, frame: CoreFrame(5), outcome }], &[]);
+        let told = || {
+            let pick = |it: &Arc<FeedItem>| matches!(it.as_ref(), FeedItem::Activation { .. }).then_some(());
+            log.feed().read(Some(&c0), pick, 100, Duration::ZERO).unwrap().items.len()
+        };
+        log.record(&[], Some(3));
+        log.settled_upto(5);
+        assert_eq!(told(), 0, "not past it yet");
+        log.settled_upto(6);
+        assert_eq!(told(), 1);
+        log.settled_upto(4);
+        log.record(&[], Some(9));
+        assert_eq!(told(), 1, "once only");
     }
 
     /// v0.1.3 (S5 v1.13): a re-run swapped in below the final frame restates or corrects activations already told.

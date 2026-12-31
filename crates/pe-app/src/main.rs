@@ -1176,7 +1176,7 @@ fn main() {
         safe: options.safe_mode,
         display_delay: options.display_delay,
         input_delay: options.input_delay,
-        range: options.range,
+        range: options.range.map(|cells| pe_world::components::SimRange::of_cells(cells).angle),
         check_replay: options.check_replay,
         mcp,
         agents: agents.clone(),

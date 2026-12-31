@@ -45,32 +45,73 @@ use way::Way;
 /// How far a player's range goes: a setting of the world. The cells don't change with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
-    /// The whole world is in everybody's range.
+    /// A world without ranges, there whole for everybody and signed as one. No domain is opened so any more; tests are.
     #[default]
     Everything,
-    /// This many cells on every side of the one a player is in, 1 to [`Reach::MOST`].
-    Cells(u8),
+    /// Everybody is present everywhere. The domain goes by cells like any other, only that nobody is ever elsewhere.
+    All,
+    /// This many cells on every side of the one a player is in, 1 or more.
+    Cells(u32),
 }
 
+/// What a thing of the least size that counts, 1 m from its middle, has across, metres by one thousandth of a degree, in millimetres: so far away it looks as large as an
+/// angle, times that angle.
+const MM_BY_ANGLE: u32 = 114_591_559;
+/// A range covers so many millimetres less than its cells: how far past its cell's border somebody may be before they sign that ([`MARGIN`] of a cell of
+/// [`ORDINARY`]), and how far they get until it counts.
+const PAST_MM: u32 = 4_000 + 1_750;
+/// How wide the cells of [`ORDINARY`] are, millimetres.
+const ORDINARY_MM: u32 = 32_000;
+
 impl Reach {
-    pub const MOST: u8 = 8;
-    /// What a new domain starts with.
+    /// The smallest angle at which a thing is there in a new domain, thousandths of a degree across its whole width.
+    pub const NEW_ANGLE: u32 = 1_000;
+    /// The largest that a domain or a player may have.
+    pub const MOST_ANGLE: u32 = 15_000;
+    /// What tests take that don't care, and what lies around somebody of whom nothing else is known.
     pub const NEAR: Reach = Reach::Cells(2);
     pub const FAR: Reach = Reach::Cells(4);
-    /// What "everything" means where not everybody has everything: nobody fetches the whole of a world that runs, so all of it
-    /// is there only from its next opening on.
-    pub const WIDEST: Reach = Reach::Cells(Reach::MOST);
+
+    /// The most cells that a range goes. What is looked at for each range is a block of cells, so it grows with the third power of this.
+    pub const MOST: u32 = 8;
+
+    /// The range in which everything lies that looks at least `angle` thousandths of a degree wide to a player, 0 for all there is: **the one rule from angles to cells**
+    /// (world-model.md 3.5b). It is the same for every size, since the cells grow with the things in them. All machines go by it, so it is part of the format. Where that
+    /// takes more than [`Reach::MOST`] cells everything is in range, and what is drawn still ends at the angle.
+    pub const fn of_angle(angle: u32) -> Reach {
+        if angle == 0 {
+            return Reach::All;
+        }
+        match (MM_BY_ANGLE / angle + PAST_MM).div_ceil(ORDINARY_MM) {
+            n if n > Reach::MOST => Reach::All,
+            n => Reach::Cells(n),
+        }
+    }
+
+    /// The smallest angle for which `cells` cells are enough, 0 for more than [`Reach::MOST`].
+    pub const fn angle_of(cells: u32) -> u32 {
+        if cells == 0 || cells > Reach::MOST { 0 } else { MM_BY_ANGLE / (ORDINARY_MM * cells - PAST_MM) + 1 }
+    }
+
+    /// What comes next on the way from this range to `to`: one cell more on every side, or all of it at once if it is no wider. A place that somebody comes to is woken by itself, so where the
+    /// range grows not all of a domain does at once.
+    pub fn towards(self, to: Reach) -> Reach {
+        match (self, to) {
+            (Reach::Cells(n), Reach::All) if n < Reach::MOST => Reach::Cells(n + 1),
+            (Reach::Cells(n), Reach::Cells(m)) if n < m => Reach::Cells(n + 1),
+            _ => to,
+        }
+    }
 
     pub fn valid(self) -> bool {
-        match self {
-            Reach::Everything => true,
-            Reach::Cells(n) => (1..=Reach::MOST).contains(&n),
-        }
+        !matches!(self, Reach::Cells(n) if n == 0 || n > Reach::MOST)
     }
 }
 
 /// How many levels have numbers ([`Centres::number`]).
 const NUMBERED: u32 = 32;
+/// And how many cells on every side. An action in one that is farther names no place, and goes to everybody.
+pub const NUMBERED_CELLS: i8 = Reach::MOST as i8;
 
 /// How far away first, then along x, y and z.
 fn step_key(by: &[i8; 3]) -> (i8, [i8; 3]) {
@@ -81,7 +122,7 @@ fn step_key(by: &[i8; 3]) -> (i8, [i8; 3]) {
 fn steps() -> &'static [[i8; 3]] {
     static ALL: std::sync::OnceLock<Vec<[i8; 3]>> = std::sync::OnceLock::new();
     ALL.get_or_init(|| {
-        let far = -(Reach::MOST as i8)..=Reach::MOST as i8;
+        let far = -NUMBERED_CELLS..=NUMBERED_CELLS;
         let mut all: Vec<[i8; 3]> = far
             .clone()
             .flat_map(|x| {
@@ -164,7 +205,7 @@ impl Centres {
         self.cells.iter().rev().find(|c| c.level <= level).map(|c| around(c, level))
     }
 
-    /// A number for each cell that is at most [`Reach::MOST`] cells from the one they are in on its level, on the 32 levels from
+    /// A number for each cell that is at most [`NUMBERED_CELLS`] cells from the one they are in on its level, on the 32 levels from
     /// their smallest up: the nearer, the smaller. It doesn't depend on how far their range goes. `None` for any other.
     pub fn number(&self, cell: &CellKey) -> Option<u32> {
         let (up, c) =
@@ -262,49 +303,100 @@ pub fn read_cell(b: &mut &[u8]) -> Option<CellKey> {
     ((MIN_LEVEL..=MAX_LEVEL).contains(&c.level) && is_cube(&c)).then_some(c)
 }
 
+/// Coordinates from the first to the last, both among them, that have been in range since the same frame.
+type Run = (i128, i128, Frame);
+
 /// Since when a player has had each of the cells of one level. A cell is in range as long as each of its three coordinates
-/// is, so it is enough to know that of each coordinate.
+/// is, so it is enough to know that of each coordinate. Whoever goes on foot has few different frames, however far their range goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Since {
     /// All of them since then.
     All(Frame),
-    /// Along x, then y, then z, from the lowest coordinate in range up.
-    Each(Arc<[Frame]>),
+    /// Along x, then y, then z: from which coordinate on, counted from the lowest in range, up to where the next one begins.
+    Each(Arc<[Vec<(u64, Frame)>; 3]>),
 }
 
 impl Since {
-    /// For the cells of one level at most `k` from `c`: since when `had` says of a coordinate along an axis, or since `frame`.
-    fn around(c: [i128; 3], k: i128, frame: Frame, had: impl Fn(usize, i128) -> Option<Frame>) -> Since {
-        let each = (0..3).flat_map(|a| (c[a] - k..=c[a] + k).map(move |x| (a, x)));
-        let each: Vec<Frame> = each.map(|(a, x)| had(a, x).unwrap_or(frame)).collect();
-        if each.iter().all(|f| *f == each[0]) { Since::All(each[0]) } else { Since::Each(each.into()) }
+    /// For the cells of one level at most `k` from `c`: since when `had` says of the coordinates along an axis, in order, or since `frame`.
+    fn around(c: [i128; 3], k: i128, frame: Frame, had: impl Fn(usize) -> Vec<Run>) -> Since {
+        let each: [Vec<(u64, Frame)>; 3] = std::array::from_fn(|a| {
+            let (lo, hi) = (c[a] - k, c[a] + k);
+            let mut out: Vec<(u64, Frame)> = Vec::new();
+            let mut add = |x: i128, f: Frame| {
+                if out.last().is_none_or(|(_, last)| *last != f) {
+                    out.push(((x - lo) as u64, f));
+                }
+            };
+            let mut next = lo;
+            for (from, to, f) in
+                had(a).into_iter().map(|(x, y, f)| (x.max(lo), y.min(hi), f)).filter(|(x, y, _)| x <= y)
+            {
+                if from > next {
+                    add(next, frame);
+                }
+                add(from, f);
+                next = to + 1;
+            }
+            if next <= hi {
+                add(next, frame);
+            }
+            out
+        });
+        let first = each[0][0].1;
+        if each.iter().all(|runs| runs.len() == 1 && runs[0].1 == first) {
+            Since::All(first)
+        } else {
+            Since::Each(each.into())
+        }
     }
 
     /// Of the coordinate `x` along `axis`, where `c` is the middle one of those at most `k` from it.
     fn along(&self, c: i128, k: i128, axis: usize, x: i128) -> Option<Frame> {
-        let at = x - c + k;
+        let at = x.checked_sub(c - k)?;
         (0..=2 * k).contains(&at).then(|| match self {
             Since::All(f) => *f,
-            Since::Each(all) => all[axis * (2 * k as usize + 1) + at as usize],
+            Since::Each(all) => all[axis][all[axis].partition_point(|(from, _)| i128::from(*from) <= at) - 1].1,
         })
+    }
+
+    /// All of them along `axis`, in order.
+    fn runs(&self, c: i128, k: i128, axis: usize) -> Vec<Run> {
+        let (lo, hi) = (c - k, c + k);
+        match self {
+            Since::All(f) => vec![(lo, hi, *f)],
+            Since::Each(all) => {
+                let next = all[axis].iter().skip(1).map(|(from, _)| lo + i128::from(*from) - 1).chain([hi]);
+                all[axis].iter().zip(next).map(|((from, f), to)| (lo + i128::from(*from), to, *f)).collect()
+            }
+        }
     }
 
     /// `levels` from the smallest up, those that are alike in one.
     fn write(levels: &[Since], out: &mut Vec<u8>) {
         for alike in levels.chunk_by(|a, b| a == b) {
             out.push(alike.len() as u8);
-            let (kind, frames): (u8, &[Frame]) = match &alike[0] {
-                Since::All(f) => (0, std::slice::from_ref(f)),
-                Since::Each(all) => (1, all),
-            };
-            out.push(kind);
-            frames.iter().for_each(|f| out.extend(f.0.to_le_bytes()));
+            match &alike[0] {
+                Since::All(f) => {
+                    out.push(0);
+                    out.extend(f.0.to_le_bytes());
+                }
+                Since::Each(all) => {
+                    out.push(1);
+                    for runs in all.iter() {
+                        write_varint(out, runs.len() as i128);
+                        for (from, f) in runs {
+                            write_varint(out, i128::from(*from));
+                            out.extend(f.0.to_le_bytes());
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// So many `levels` from the front of `b`, each with the cells at most `k` from the middle; `None` for anything that
     /// [`Self::write`] wouldn't write.
-    fn read(b: &mut &[u8], levels: usize, k: u8) -> Option<Vec<Since>> {
+    fn read(b: &mut &[u8], levels: usize, k: u64) -> Option<Vec<Since>> {
         let mut out: Vec<Since> = Vec::with_capacity(levels);
         while out.len() < levels {
             let ([alike, kind], rest) = b.split_first_chunk::<2>()?;
@@ -312,9 +404,23 @@ impl Since {
             let one = match kind {
                 0 => Since::All(read_frame(b)?),
                 1 => {
-                    let each: Option<Vec<Frame>> = (0..3 * (2 * usize::from(k) + 1)).map(|_| read_frame(b)).collect();
-                    let each = each?;
-                    if each.iter().all(|f| *f == each[0]) {
+                    let mut each: [Vec<(u64, Frame)>; 3] = Default::default();
+                    for runs in &mut each {
+                        for _ in 0..read_varint(b)? {
+                            let from = u64::try_from(read_varint(b)?).ok()?;
+                            let f = read_frame(b)?;
+                            let follows = match runs.last() {
+                                None => from == 0,
+                                Some((last, was)) => *last < from && *was != f,
+                            };
+                            if !follows || from > 2 * k {
+                                return None;
+                            }
+                            runs.push((from, f));
+                        }
+                    }
+                    let first = each[0].first()?.1;
+                    if each.iter().any(Vec::is_empty) || each.iter().all(|r| r.len() == 1 && r[0].1 == first) {
                         return None;
                     }
                     Since::Each(each.into())
@@ -339,7 +445,7 @@ fn read_frame(b: &mut &[u8]) -> Option<Frame> {
 
 /// How many cells around a range somebody has with it on every side: its ring. In a cell of it they aren't present, so no time runs there
 /// because of them; but where nobody else is present either, they are told what comes into it.
-pub const RING: u8 = 1;
+pub const RING: u32 = 1;
 
 /// The cells one player has in range at one frame, and since when without a break.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,12 +453,12 @@ pub struct Range(Kind);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Kind {
-    /// All there are, for whoever was here when the world's setting went from everything to less, until they sign where they
-    /// are.
-    Everywhere(Frame),
+    /// All there are: in a world of [`Reach::All`], and for whoever was here when the setting went from there to less, until they sign where they
+    /// are. Since that frame, or since when the range said that they had until then.
+    Everywhere(Frame, Option<Arc<Range>>),
     Cells {
         centres: Centres,
-        n: u8,
+        n: u32,
         /// When they signed it.
         signed: Frame,
         /// From [`Centres::floor`] on, a level each.
@@ -364,7 +470,7 @@ enum Kind {
 
 /// Which cells a [`Range`] has, without since when: small, for whoever keeps many of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Extent(Option<(Centres, u8)>);
+pub struct Extent(Option<(Centres, u32)>);
 
 impl Extent {
     pub fn is_everywhere(&self) -> bool {
@@ -382,7 +488,7 @@ impl Extent {
 impl Range {
     pub fn extent(&self) -> Extent {
         Extent(match &self.0 {
-            Kind::Everywhere(_) => None,
+            Kind::Everywhere(..) => None,
             Kind::Cells { centres, n, .. } => Some((centres.clone(), *n)),
         })
     }
@@ -390,7 +496,7 @@ impl Range {
     /// Whether these are its cells.
     pub fn is_of(&self, extent: &Extent) -> bool {
         match (&self.0, &extent.0) {
-            (Kind::Everywhere(_), None) => true,
+            (Kind::Everywhere(..), None) => true,
             (Kind::Cells { centres, n, .. }, Some((c, k))) => n == k && centres == c,
             _ => false,
         }
@@ -398,25 +504,55 @@ impl Range {
 
     /// All cells, since `from`.
     pub fn everywhere(from: Frame) -> Range {
-        Range(Kind::Everywhere(from))
+        Range(Kind::Everywhere(from, None))
+    }
+
+    /// All cells since `frame`, but for those that they had before: since then.
+    fn opened(self: &Arc<Range>, frame: Frame) -> Arc<Range> {
+        match &self.0 {
+            Kind::Everywhere(..) => self.clone(),
+            Kind::Cells { .. } => Arc::new(Range(Kind::Everywhere(frame, Some(self.clone())))),
+        }
     }
 
     /// The range from `frame` on, after `before`, for somebody who signs `centres` then, or whose `n` changes.
-    fn next(before: Option<&Range>, centres: Centres, n: u8, signed: Frame, frame: Frame) -> Range {
-        let on = |more: u8, had: &dyn Fn(i32, usize, i128) -> Option<Frame>| -> Vec<Since> {
+    fn next(before: Option<&Range>, centres: Centres, n: u32, signed: Frame, frame: Frame) -> Range {
+        let on = |more: u32| -> Vec<Since> {
             let of = |level| centres.at(level).expect("from its smallest level on").c;
             let k = i128::from(n) + i128::from(more);
-            (centres.floor()..=MAX_LEVEL).map(|l| Since::around(of(l), k, frame, |a, x| had(l, a, x))).collect()
+            let had = |level: i32, a: usize| before.map_or_else(Vec::new, |b| b.runs(level, a, more));
+            (centres.floor()..=MAX_LEVEL).map(|l| Since::around(of(l), k, frame, |a| had(l, a))).collect()
         };
-        let since = on(0, &|level, axis, x| before?.along(level, axis, x));
-        let ring = on(RING, &|level, axis, x| before?.along_ring(level, axis, x));
+        let (since, ring) = (on(0), on(RING));
         Range(Kind::Cells { centres, n, signed, since, ring })
+    }
+
+    /// Since when the coordinates along `axis` are in range on `level`, or with `more` in the [`RING`] around it, in order; for one that is everywhere from the
+    /// lowest number there is to the highest.
+    fn runs(&self, level: i32, axis: usize, more: u32) -> Vec<Run> {
+        match &self.0 {
+            Kind::Everywhere(from, before) => {
+                let had = before.as_ref().map_or_else(Vec::new, |b| b.runs(level, axis, more));
+                let (Some(first), Some(last)) = (had.first().copied(), had.last().copied()) else {
+                    return vec![(i128::MIN, i128::MAX, *from)];
+                };
+                let (below, above) = ((i128::MIN, first.0 - 1, *from), (last.1 + 1, i128::MAX, *from));
+                std::iter::once(below).chain(had).chain([above]).collect()
+            }
+            Kind::Cells { centres, n, since, ring, .. } => {
+                let Some(c) = centres.at(level) else { return Vec::new() };
+                let of = if more == 0 { since } else { ring };
+                of[(level - centres.floor()) as usize].runs(c.c[axis], i128::from(*n) + i128::from(more), axis)
+            }
+        }
     }
 
     /// Since when the coordinate `x` along `axis` is in range on `level`.
     fn along(&self, level: i32, axis: usize, x: i128) -> Option<Frame> {
         match &self.0 {
-            Kind::Everywhere(from) => Some(*from),
+            Kind::Everywhere(from, before) => {
+                Some(before.as_ref().and_then(|b| b.along(level, axis, x)).unwrap_or(*from))
+            }
             Kind::Cells { centres, n, since, .. } => {
                 let c = centres.at(level)?.c[axis];
                 since[(level - centres.floor()) as usize].along(c, i128::from(*n), axis, x)
@@ -427,7 +563,9 @@ impl Range {
     /// The same for the range with its [`RING`]: a cell came into that with the last of its three coordinates.
     pub fn along_ring(&self, level: i32, axis: usize, x: i128) -> Option<Frame> {
         match &self.0 {
-            Kind::Everywhere(from) => Some(*from),
+            Kind::Everywhere(from, before) => {
+                Some(before.as_ref().and_then(|b| b.along_ring(level, axis, x)).unwrap_or(*from))
+            }
             Kind::Cells { centres, n, ring, .. } => {
                 let c = centres.at(level)?.c[axis];
                 ring[(level - centres.floor()) as usize].along(c, i128::from(*n) + i128::from(RING), axis, x)
@@ -436,13 +574,13 @@ impl Range {
     }
 
     pub fn is_everywhere(&self) -> bool {
-        matches!(self.0, Kind::Everywhere(_))
+        matches!(self.0, Kind::Everywhere(..))
     }
 
     /// Where they signed to be; `None` for one that is [everywhere](Self::everywhere).
     pub fn centres(&self) -> Option<&Centres> {
         match &self.0 {
-            Kind::Everywhere(_) => None,
+            Kind::Everywhere(..) => None,
             Kind::Cells { centres, .. } => Some(centres),
         }
     }
@@ -450,7 +588,7 @@ impl Range {
     /// When they signed it.
     pub fn signed_at(&self) -> Frame {
         match &self.0 {
-            Kind::Everywhere(from) => *from,
+            Kind::Everywhere(from, _) => *from,
             Kind::Cells { signed, .. } => *signed,
         }
     }
@@ -485,10 +623,10 @@ impl Range {
     /// once too often.
     pub fn told_since(&self) -> Frame {
         match &self.0 {
-            Kind::Everywhere(from) => *from,
+            Kind::Everywhere(from, before) => before.as_ref().map_or(*from, |b| b.told_since().min(*from)),
             Kind::Cells { signed, ring, .. } => match ring.last() {
                 Some(Since::All(f)) => *f,
-                Some(Since::Each(all)) => all.iter().min().copied().unwrap_or(*signed),
+                Some(Since::Each(all)) => all.iter().flatten().map(|(_, f)| *f).min().unwrap_or(*signed),
                 None => *signed,
             },
         }
@@ -505,31 +643,29 @@ impl Range {
     /// From which frame on every cell in range that is `cube` or, `within`, lies in it has been in range: the last one's. `None`
     /// where there is none.
     pub fn newest_in(&self, cube: &CellKey, within: bool) -> Option<Frame> {
-        self.newest(cube, within, 0, &|level, a, x| self.along(level, a, x))
+        self.newest(cube, within, 0)
     }
 
     /// The same with the [`RING`]: the newest of [`Self::ring_since`].
     pub fn ring_newest_in(&self, cube: &CellKey, within: bool) -> Option<Frame> {
-        self.newest(cube, within, RING, &|level, a, x| self.along_ring(level, a, x))
+        self.newest(cube, within, RING)
     }
 
-    fn newest(
-        &self,
-        cube: &CellKey,
-        within: bool,
-        more: u8,
-        along: &dyn Fn(i32, usize, i128) -> Option<Frame>,
-    ) -> Option<Frame> {
-        if let Kind::Everywhere(from) = self.0 {
-            return Some(from);
+    fn newest(&self, cube: &CellKey, within: bool, more: u32) -> Option<Frame> {
+        // Some cell of a cube is one that they came to last.
+        if let (Kind::Everywhere(from, _), true) = (&self.0, within) {
+            return Some(*from);
         }
         // A cell is in range since the last of its three coordinates is, and any three make one.
         let on = |level: i32| {
-            let (lo, hi) = self.span(level)?;
-            let (up, more) = ((cube.level.min(MAX_LEVEL) - level) as u32, i128::from(more));
-            let lies_in = |a: usize, x: i128| cube.level > MAX_LEVEL || x >> up == cube.c[a];
-            let of = |a: usize| (lo[a] - more..=hi[a] + more).filter(move |x| lies_in(a, *x));
-            let newest = |a: usize| of(a).filter_map(|x| along(level, a, x)).max();
+            let up = (cube.level.min(MAX_LEVEL) - level) as u32;
+            let newest = |a: usize| {
+                let (lo, hi) = match cube.level > MAX_LEVEL {
+                    true => (i128::MIN, i128::MAX),
+                    false => (cube.c[a] << up, ((cube.c[a] + 1) << up) - 1),
+                };
+                self.runs(level, a, more).into_iter().filter(|(x, y, _)| *x <= hi && lo <= *y).map(|(.., f)| f).max()
+            };
             Some(newest(0)?.max(newest(1)?).max(newest(2)?))
         };
         let top = cube.level.min(MAX_LEVEL);
@@ -541,15 +677,8 @@ impl Range {
 
     /// Whether one of the cells of `level` from `lo` to `hi`, both among them, has been in range since `by` or longer.
     pub fn since_by(&self, level: i32, lo: [i128; 3], hi: [i128; 3], by: Frame) -> bool {
-        if let Kind::Everywhere(from) = self.0 {
-            return from <= by;
-        }
-        let Some((from, to)) = self.span(level) else { return false };
         // A cell is in range since the last of its three coordinates is, and any three make one.
-        (0..3).all(|a| {
-            let mut some = lo[a].max(from[a])..=hi[a].min(to[a]);
-            some.any(|x| self.along(level, a, x).is_some_and(|f| f <= by))
-        })
+        (0..3).all(|a| self.runs(level, a, 0).into_iter().any(|(x, y, f)| f <= by && x <= hi[a] && lo[a] <= y))
     }
 
     /// Every cell in range on `level` there can be, by x, then y, then z; none for one that is everywhere.
@@ -579,8 +708,8 @@ impl Range {
     /// Whether everything that lies or reaches into the box from `lo` to `hi`, from the smallest level in range up, has been in
     /// range since `by` or longer: nothing reaches farther than an eighth of its cell.
     pub fn covers(&self, lo: Pos, hi: Pos, by: Frame) -> bool {
-        if let Kind::Everywhere(from) = self.0 {
-            return from <= by;
+        if let Kind::Everywhere(from, before) = &self.0 {
+            return *from <= by || before.as_ref().is_some_and(|b| b.covers(lo, hi, by));
         }
         (self.floor()..=MAX_LEVEL).all(|level| {
             let far = cell_size(level).expect("a level there is") / 8.0;
@@ -589,8 +718,9 @@ impl Range {
                 return false;
             };
             (0..3).all(|i| {
-                let had = |x: i128| self.along(level, i, x).is_some_and(|f| f <= by);
-                a.c[i] >= from[i] && b.c[i] <= last[i] && (a.c[i]..=b.c[i]).all(had)
+                let mut newer = self.runs(level, i, 0).into_iter().filter(|(.., f)| *f > by);
+                let none = !newer.any(|(x, y, _)| x <= b.c[i] && a.c[i] <= y);
+                a.c[i] >= from[i] && b.c[i] <= last[i] && none
             })
         })
     }
@@ -629,18 +759,21 @@ impl Range {
         Some(CellKey { level, c: [lo[0] + c[0], lo[1] + c[1], lo[2] + c[2]] })
     }
 
-    /// The table's record of it: `0 ‖ from u64` for one that is everywhere, or `1 ‖ n u8 ‖ signed u64 ‖ the centres ‖` since
-    /// when, for the levels from the smallest up, those that are alike in one: `how many u8 ‖ 0 ‖ frame u64` or
-    /// `how many u8 ‖ 1 ‖ a frame u64 for each coordinate`. Then the same for the range with its [`RING`].
+    /// The table's record of it: `0 ‖ from u64` for one that is everywhere, or `2 ‖ from u64 ‖` the record of the range they had before, or
+    /// `1 ‖ n varint ‖ signed u64 ‖ the centres ‖` since when, for the levels from the smallest up, those that are alike in one: `how many u8 ‖ 0 ‖ frame u64` or
+    /// `how many u8 ‖ 1 ‖` and for x, y and z `how many varint ‖ each from which coordinate on varint, counted from the lowest, and since when u64`. Then the same
+    /// for the range with its [`RING`].
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         match &self.0 {
-            Kind::Everywhere(from) => {
-                out.push(0);
+            Kind::Everywhere(from, before) => {
+                out.push(if before.is_some() { 2 } else { 0 });
                 out.extend(from.0.to_le_bytes());
+                out.extend(before.iter().flat_map(|b| b.encode()));
             }
             Kind::Cells { centres, n, signed, since, ring } => {
-                out.extend([1, *n]);
+                out.push(1);
+                write_varint(&mut out, i128::from(*n));
                 out.extend(signed.0.to_le_bytes());
                 centres.encode(&mut out);
                 Since::write(since, &mut out);
@@ -656,22 +789,29 @@ impl Range {
         let range = match kind {
             0 => Range::everywhere(read_frame(&mut b)?),
             1 => {
-                let (&n, rest) = b.split_first()?;
-                b = rest;
-                if !Reach::Cells(n).valid() {
-                    return None;
-                }
+                let n = read_cells(&mut b)?;
                 let signed = read_frame(&mut b)?;
                 let centres = Centres::decode(&mut b)?;
                 let levels = (MAX_LEVEL - centres.floor() + 1) as usize;
-                let since = Since::read(&mut b, levels, n)?;
-                let ring = Since::read(&mut b, levels, n + RING)?;
+                let since = Since::read(&mut b, levels, n.into())?;
+                let ring = Since::read(&mut b, levels, u64::from(n) + u64::from(RING))?;
                 Range(Kind::Cells { centres, n, signed, since, ring })
+            }
+            2 => {
+                let from = read_frame(&mut b)?;
+                // One with a range, looked at before it is read: a row that only says this again and again would go as deep as it is long.
+                let before = (b.first() == Some(&1)).then(|| Range::decode(std::mem::take(&mut b)))??;
+                Range(Kind::Everywhere(from, Some(Arc::new(before))))
             }
             _ => return None,
         };
         b.is_empty().then_some(range)
     }
+}
+
+/// How many cells a range goes on every side, a varint; `None` for any that no range has.
+fn read_cells(b: &mut &[u8]) -> Option<u32> {
+    u32::try_from(read_varint(b)?).ok().filter(|n| Reach::Cells(*n).valid())
 }
 
 /// The fastest anything goes, metres in a second: the engine's own limit. Nobody comes from one place to another sooner.
@@ -690,7 +830,7 @@ pub const BETWEEN_LINKS: f64 = 0.25;
 /// Why an entry of presence doesn't count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotThere {
-    /// In a world of "everything" nobody signs where they are.
+    /// In a world without ranges nobody signs where they are, and where everybody is everywhere nobody is linked to anything.
     Everything,
     /// Nobody gets there in that time, and it doesn't say that they jumped.
     TooFar,
@@ -736,6 +876,8 @@ pub struct Presences {
     jumped: Arc<BTreeMap<MemberKey, Frame>>,
     /// Of those who have a range.
     links: Arc<BTreeMap<MemberKey, Arc<Links>>>,
+    /// The angle that each of them has chosen for themselves ([`Reach::of_angle`]), as they signed it last with where they are; nothing for whoever goes by the domain's.
+    angles: Arc<BTreeMap<MemberKey, u16>>,
 }
 
 impl Presences {
@@ -921,8 +1063,18 @@ impl Presences {
         frame: Frame,
         hz: u32,
     ) -> Result<(), NotThere> {
-        let Reach::Cells(n) = self.reach else { return Err(NotThere::Everything) };
         let before = self.ranges.get(&who).cloned();
+        let n = match self.reach {
+            Reach::Everything => return Err(NotThere::Everything),
+            // With the first one they are there, and everywhere. Nothing else follows from where they are.
+            Reach::All => {
+                if before.is_none() {
+                    Arc::make_mut(&mut self.ranges).insert(who, Arc::new(Range::everywhere(frame)));
+                }
+                return Ok(());
+            }
+            Reach::Cells(n) => n,
+        };
         if let Some(Range(Kind::Cells { centres: from, signed, .. })) = before.as_deref()
             && !jumps
             && !within(from, &centres, frame.0.saturating_sub(signed.0) as f64 / f64::from(hz) * FASTEST)
@@ -944,9 +1096,26 @@ impl Presences {
         Ok(())
     }
 
+    /// The angle that `who` has chosen for themselves, as they signed it last.
+    pub fn angle(&self, who: &MemberKey) -> Option<u16> {
+        self.angles.get(who).copied()
+    }
+
+    /// `who`, who has just signed where they are, has chosen `angle` with it, or nothing. Every angle counts here; how far their range goes is another question.
+    pub fn choose(&mut self, who: MemberKey, angle: Option<u16>) {
+        if self.angle(&who) == angle || !self.ranges.contains_key(&who) {
+            return;
+        }
+        let angles = Arc::make_mut(&mut self.angles);
+        match angle {
+            Some(a) => _ = angles.insert(who, a),
+            None => _ = angles.remove(&who),
+        }
+    }
+
     /// `who` signs at `frame` to be linked to just these `cells`, in order.
     pub fn link(&mut self, who: MemberKey, cells: &[CellKey], frame: Frame, hz: u32) -> Result<(), NotThere> {
-        if self.reach == Reach::Everything {
+        if !matches!(self.reach, Reach::Cells(_)) {
             return Err(NotThere::Everything);
         }
         if !self.ranges.contains_key(&who) {
@@ -978,7 +1147,7 @@ impl Presences {
     pub fn go_on(&mut self, who: MemberKey, frame: Frame) {
         let Some(range) = self.ranges.get(&who) else { return };
         let anew = match &range.0 {
-            Kind::Everywhere(_) => Range::everywhere(frame),
+            Kind::Everywhere(..) => Range::everywhere(frame),
             Kind::Cells { centres, n, signed, .. } => Range::next(None, centres.clone(), *n, *signed, frame),
         };
         Arc::make_mut(&mut self.ranges).insert(who, Arc::new(anew));
@@ -1006,12 +1175,16 @@ impl Presences {
         if self.links.contains_key(who) {
             Arc::make_mut(&mut self.links).remove(who);
         }
+        if self.angles.contains_key(who) {
+            Arc::make_mut(&mut self.angles).remove(who);
+        }
     }
 
     /// The world's setting from `frame` on. In a frame it comes after all that is signed in it.
     ///
-    /// Where it was "everything", each of `members` is everywhere until they sign where they are: nobody is missing anywhere in
-    /// between, and nobody has to know at which frame it will change.
+    /// Where it was a world without ranges, each of `members` is everywhere until they sign where they are: nobody is missing anywhere in
+    /// between, and nobody has to know at which frame it will change. The same from [`Reach::All`] to less. From less to that, everybody comes to
+    /// all that they didn't have, at `frame`.
     pub fn set_reach(&mut self, reach: Reach, members: impl IntoIterator<Item = MemberKey>, frame: Frame) {
         if reach == self.reach {
             return;
@@ -1019,15 +1192,17 @@ impl Presences {
         let ranges = match reach {
             Reach::Everything => {
                 (self.jumped, self.over, self.links) = (Arc::default(), Arc::default(), Arc::default());
+                self.angles = Arc::default();
                 BTreeMap::new()
             }
-            Reach::Cells(_) if self.reach == Reach::Everything => {
+            Reach::All | Reach::Cells(_) if self.reach == Reach::Everything => {
                 let all = Arc::new(Range::everywhere(frame));
                 members.into_iter().map(|m| (m, all.clone())).collect()
             }
+            Reach::All => self.ranges.iter().map(|(m, r)| (*m, r.opened(frame))).collect(),
             Reach::Cells(n) => {
                 let to = |r: &Arc<Range>| match &r.0 {
-                    Kind::Everywhere(_) => r.clone(),
+                    Kind::Everywhere(..) => r.clone(),
                     Kind::Cells { centres, signed, .. } => {
                         Arc::new(Range::next(Some(r), centres.clone(), n, *signed, frame))
                     }
@@ -1038,18 +1213,26 @@ impl Presences {
         (self.reach, self.ranges) = (reach, Arc::new(ranges));
     }
 
-    /// The table's rows; none in a world of "everything". First, under an empty key, how many cells `u8` on every side. Then a
-    /// member's key; and `flags u8`, 1 if they jumped just now, 2 if time no longer runs because of them and 4 if they signed
-    /// links, `when they jumped u64` if they did, `when they signed the links u64 ‖ how many u8 ‖ each a level i8, three varints
+    /// The table's rows; none in a world without ranges. First, under an empty key, how many cells on every side, a varint, or 0 for all of them. Then a
+    /// member's key; and `flags u8`, 1 if they jumped just now, 2 if time no longer runs because of them, 4 if they signed
+    /// links and 8 if they chose an angle, `when they jumped u64` if they did, `the angle u16` if so, `when they signed the links u64 ‖ how many u8 ‖ each a level i8, three varints
     /// and since when u64` if so, and their range's record.
     pub fn entries(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let Reach::Cells(n) = self.reach else { return Vec::new() };
+        let n = match self.reach {
+            Reach::Everything => return Vec::new(),
+            Reach::All => 0,
+            Reach::Cells(n) => n,
+        };
+        let mut setting = Vec::new();
+        write_varint(&mut setting, i128::from(n));
         let row = |(m, r): (&MemberKey, &Arc<Range>)| {
             let (jumped, links) = (self.jumped.get(m), self.links.get(m));
-            let flags = [jumped.is_some(), self.over.contains(m), links.is_some()];
-            let flags: u8 = (0..3).map(|i| u8::from(flags[i]) << i).sum();
+            let angle = self.angles.get(m);
+            let flags = [jumped.is_some(), self.over.contains(m), links.is_some(), angle.is_some()];
+            let flags: u8 = (0..4).map(|i| u8::from(flags[i]) << i).sum();
             let mut v = vec![flags];
             v.extend(jumped.into_iter().flat_map(|f| f.0.to_le_bytes()));
+            v.extend(angle.into_iter().flat_map(|a| a.to_le_bytes()));
             if let Some(l) = links {
                 v.extend(l.signed.0.to_le_bytes());
                 v.push(l.cells.len() as u8);
@@ -1061,26 +1244,29 @@ impl Presences {
             v.extend(r.encode());
             (m.0.to_vec(), v)
         };
-        std::iter::once((Vec::new(), vec![n])).chain(self.ranges.iter().map(row)).collect()
+        std::iter::once((Vec::new(), setting)).chain(self.ranges.iter().map(row)).collect()
     }
 
     /// The table from its rows; `None` for any that [`Self::entries`] wouldn't write.
     pub fn from_entries(rows: &[(&[u8], &[u8])]) -> Option<Presences> {
         let Some(((none, setting), rows)) = rows.split_first() else { return Some(Presences::default()) };
-        let (&[], &[n]) = (*none, *setting) else { return None };
-        let reach = Reach::Cells(n);
-        if !reach.valid() {
+        let mut setting = *setting;
+        let reach = match u32::try_from(read_varint(&mut setting)?).ok()? {
+            0 => Reach::All,
+            n => Reach::Cells(n),
+        };
+        if !none.is_empty() || !setting.is_empty() || !reach.valid() {
             return None;
         }
         let (mut ranges, mut over, mut jumped) = (BTreeMap::new(), BTreeSet::new(), BTreeMap::new());
-        let mut links = BTreeMap::new();
+        let (mut links, mut angles) = (BTreeMap::new(), BTreeMap::new());
         for (k, v) in rows {
             let who = MemberKey((*k).try_into().ok()?);
             if ranges.last_key_value().is_some_and(|(last, _)| *last >= who) {
                 return None;
             }
             let (&flags, mut v) = v.split_first()?;
-            if flags > 7 {
+            if flags > 15 {
                 return None;
             }
             if flags & 1 != 0 {
@@ -1090,6 +1276,15 @@ impl Presences {
             }
             if flags & 2 != 0 {
                 over.insert(who);
+            }
+            if flags & 8 != 0 {
+                let (a, rest) = v.split_first_chunk::<2>()?;
+                let a = u16::from_le_bytes(*a);
+                if u32::from(a) > Reach::MOST_ANGLE {
+                    return None;
+                }
+                angles.insert(who, a);
+                v = rest;
             }
             if flags & 4 != 0 {
                 let frame = |v: &mut &[u8]| {
@@ -1108,13 +1303,13 @@ impl Presences {
                 links.insert(who, Arc::new(Links { signed, cells }));
             }
             let range = Range::decode(v)?;
-            if matches!(&range.0, Kind::Cells { n: is, .. } if *is != n) {
+            if matches!(&range.0, Kind::Cells { n: is, .. } if Reach::Cells(*is) != reach) {
                 return None;
             }
             ranges.insert(who, Arc::new(range));
         }
         let (ranges, over, jumped) = (Arc::new(ranges), Arc::new(over), Arc::new(jumped));
-        Some(Presences { reach, ranges, over, jumped, links: Arc::new(links) })
+        Some(Presences { reach, ranges, over, jumped, links: Arc::new(links), angles: Arc::new(angles) })
     }
 }
 
@@ -1214,7 +1409,7 @@ enum Had {
 impl Had {
     fn of(r: &Range) -> Had {
         match &r.0 {
-            Kind::Everywhere(_) => Had::All,
+            Kind::Everywhere(..) => Had::All,
             Kind::Cells { centres, n, .. } => Had::Zone(Zone { centres: centres.clone(), cells: *n }),
         }
     }

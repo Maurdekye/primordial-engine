@@ -462,3 +462,90 @@ fn ten_thousand_places_are_sorted_in_a_moment() {
     assert!(sorted.len() >= 9_000 && sorted.values().all(|v| matches!(v, Verdict::Again { .. })), "it tests nothing");
     assert!(took < std::time::Duration::from_millis(500), "{took:?}");
 }
+
+/// What somebody noted who has a range and was in these cells, or in every one there is, and who noted only what went on.
+fn somebody(there: Option<&[i64]>) -> Noted {
+    match there {
+        Some(cells) => {
+            Noted { present: cells.iter().map(|c| (cell(*c), span(10, None))).collect(), ..Noted::default() }
+        }
+        None => Noted { everywhere: vec![span(10, None)], ..Noted::default() },
+    }
+}
+
+/// (@chunks-reviewer, @diverge-eng) Somebody takes a floor away from afar, and what lay on it hangs in the air for them. The other one was there, and there it fell, or would have. Both cells are worked out
+/// again, the floor's and the one beside it where only the crate lies: with the other one everywhere, who noted nothing at all, as with a range. Where neither was, that one's version counts, as for anybody.
+/// Red without the cells beside a change, and with somebody everywhere taken for nowhere.
+#[test]
+fn a_floor_that_was_taken_from_afar_is_gone_where_the_other_one_was() {
+    let floor = Noted { beside: [cell(1), cell(2)].into(), changed: vec![wall(7, 33, 20)], ..somebody(Some(&[40])) };
+    // It lies in the cell 2, and the crate in 1.
+    let gone = Hash([7; 32]);
+    let floor = Noted { happened: vec![(cell(2), Frame(20), gone)], now: [(cell(2), gone)].into(), ..floor };
+    for (there, again) in [(Some(&[1, 2][..]), true), (None, true), (Some(&[90][..]), false)] {
+        let other = somebody(there);
+        let out = [sort(Frame(10), STRIP, [&floor, &other]), sort(Frame(10), STRIP, [&other, &floor])];
+        // The same with where each was in boxes. The crate lies where the other one was, who names its place for that alone.
+        let boxed = |n: &Noted| Noted { boxes: n.present.iter().copied().collect(), present: Vec::new(), ..n.clone() };
+        let lies = Noted { now: [(cell(1), Hash([4; 32]))].into(), ..boxed(&other) };
+        let far = boxed(&floor);
+        let in_boxes = [sort(Frame(10), STRIP, [&far, &lies]), sort(Frame(10), STRIP, [&lies, &far])];
+        for (boxed, list) in in_boxes.iter().zip(&out).filter(|_| there.is_some()) {
+            assert_eq!([1, 2].map(|c| boxed.get(&cell(c))), [1, 2].map(|c| list.get(&cell(c))), "{there:?}");
+        }
+        for (out, x) in out.iter().zip([Side::A, Side::B]) {
+            let is = |c: i64| matches!(out.get(&cell(c)), Some(Verdict::Again { .. }));
+            assert_eq!((is(1), is(2)), (again, again), "{there:?}: {out:?}");
+            if !again {
+                assert_eq!(out.get(&cell(2)), Some(&Verdict::From(x)), "{out:?}");
+            }
+        }
+    }
+}
+
+/// (@engine-architect) Somebody with a range left a place before the other one changed something there, and is in its box all the same: when they were there decides, as in the list. And of two boxes over the
+/// same place each counts for its own time. Red with a box that counts for all of the time.
+#[test]
+fn a_box_counts_for_the_time_that_they_were_there() {
+    let there = |to: u64, again: Option<u64>| -> [Noted; 2] {
+        let cells = (0..9).map(|c| (cell(c), span(10, to)));
+        let all: Vec<(CellKey, Span)> = cells.chain(again.map(|f| (cell(4), span(f, 60)))).collect();
+        let boxes = Noted { boxes: all.iter().copied().collect(), ..Noted::default() };
+        let now = (0..9).map(|c| (cell(c), Noted::nothing())).collect();
+        [boxes, Noted { present: all, now, ..Noted::default() }]
+    };
+    let threw = Noted {
+        happened: vec![(cell(4), Frame(20), Hash([7; 32]))],
+        present: vec![(cell(4), span(10, None))],
+        now: [(cell(4), Hash([8; 32]))].into(),
+        ..Noted::default()
+    };
+    for (to, back, from) in [(70, None, 20), (15, None, 15), (15, Some(18), 15), (30, Some(50), 20)] {
+        let [boxes, list] = there(to, back);
+        let [a, b] = [boxes, list].map(|n| sort(Frame(10), STRIP, [&threw, &n]));
+        assert!(matches!(a[&cell(4)], Verdict::Again { from: f, .. } if f == Frame(from)), "{to}, {back:?}: {a:?}");
+        assert_eq!(a.get(&cell(4)), b.get(&cell(4)));
+        assert!(!a.contains_key(&cell(8)) && b[&cell(8)] == Verdict::Same, "nothing went on there, and it's empty");
+    }
+}
+
+/// Of two who were everywhere each did something far from the other. Only those cells are named, and one in which nothing went on is the same on both, whatever lies in it. Where somebody
+/// with a range was, nothing is to be fetched for that alone, unless the other one was everywhere only for a while. Red with all that somebody was near taken over from them.
+#[test]
+fn where_nothing_went_on_it_is_the_same_for_somebody_everywhere() {
+    let moved = |c: i64, by: u8| vec![(cell(c), Frame(20), Hash([by; 32]))];
+    let a = Noted { happened: moved(1, 1), ..somebody(None) };
+    let b = Noted { happened: moved(500, 2), ..somebody(None) };
+    let out = sort(Frame(10), STRIP, [&a, &b]);
+    assert_eq!(out.keys().copied().collect::<Vec<_>>(), [cell(1), cell(500)]);
+    assert!(out.values().all(|v| matches!(v, Verdict::Again { from: Frame(20), .. })), "{out:?}");
+
+    // Something lies in each of these.
+    let near: Vec<i64> = (490..510).collect();
+    let now = near.iter().map(|c| (cell(*c), Hash([9; 32]))).collect();
+    let b = Noted { happened: moved(500, 2), now, ..somebody(Some(&near)) };
+    let keys = |out: BTreeMap<CellKey, Verdict>| out.into_keys().collect::<Vec<_>>();
+    assert_eq!(keys(sort(Frame(10), STRIP, [&a, &b])), [cell(1), cell(500)]);
+    let a = Noted { everywhere: vec![span(10, 15)], ..a };
+    assert_eq!(keys(sort(Frame(10), STRIP, [&a, &b])).len(), 1 + near.len());
+}

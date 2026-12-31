@@ -1651,46 +1651,51 @@ fn with_settings() -> (Fx, ObjectId) {
     (f, id)
 }
 
-/// (Regions) An admin sets how far things are there, also where nothing said so before; nobody else, and no number there is
-/// none for. Once not everybody has everything it never goes back to all of it, by whatever edit: each machine would take its part
-/// for the whole. The widest range stands for that, also when the domain opens the next time. Red with the setting checked as
-/// any other number.
+/// (Regions) An admin sets how small something may look, up to 15 degrees and down to no limit, also where nothing said so before; nobody else. A domain with ranges never goes
+/// back to having none, by whatever edit: no limit is something else, everybody everywhere. Red with the setting checked as any other number.
 #[test]
 fn a_range_is_an_admin_s_and_never_goes_back_to_all_of_it() {
     use pe_seams::presence::Reach;
     use pe_world::components::{SimRange, ids};
     let (mut f, id) = with_settings();
-    let set = |cells| Op::SetRow { id: Target::Existing(id), row: row(SimRange { cells, largest: 0 }) };
+    let set = |angle| Op::SetRow { id: Target::Existing(id), row: row(SimRange::of_angle(angle)) };
     let no = (None, Reason::Invalid { field: None });
     assert_eq!(refused(&apply(&mut f.w, &entry(&mut f.b, &tx(vec![set(2)]))).0), (None, Reason::NoPermission));
     let mut act = |w: &mut World, ops| apply(w, &entry(&mut f.a, &tx(ops))).0;
-    assert_eq!(refused(&act(&mut f.w, vec![set(9)])), no);
-    // All of it is what it has already.
-    assert!(matches!(act(&mut f.w, vec![set(0)]), Outcome::Applied { .. }));
-    assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Everything, 0));
-    for (n, next) in [(2, 2), (4, 4), (2, 2), (SimRange::WIDEST, SimRange::WIDEST), (3, 3)] {
+    assert_eq!((f.w.sim_range(), f.w.home_access().angle), (Reach::Everything, None));
+    let all = [
+        (1_000, Reach::Cells(4)),
+        (500, Reach::Cells(8)),
+        (460, Reach::Cells(8)),
+        (450, Reach::All),
+        (0, Reach::All),
+        (15_000, Reach::Cells(1)),
+        (2_000, Reach::Cells(2)),
+    ];
+    for (n, reach) in all {
         assert!(matches!(act(&mut f.w, vec![set(n)]), Outcome::Applied { .. }), "{n}");
-        assert_eq!((f.w.sim_range(), f.w.home_access().range), (Reach::Cells(n as u8), next));
+        assert_eq!((f.w.sim_range(), f.w.home_access().angle), (reach, Some(n)));
+        assert_eq!(f.w.drawn_from(), Some(n).filter(|n| *n > 0));
         // Before the frame is over, and after it.
         for over in [false, true] {
             if over {
                 f.w.end_frame(Frame(1));
                 assert!(f.w.in_parts());
             }
-            let field = Op::SetField {
+            let field = |field, n: u32| Op::SetField {
                 id: Target::Existing(id),
                 component: ids::SIM_RANGE,
                 instance: 0,
-                field: 0,
-                value: vec![0; 4],
+                field,
+                value: n.to_le_bytes().to_vec(),
             };
             // With another tag it names a row that isn't there, and does nothing.
             let tag = f.w.snapshot(Frame(1)).row_tag_of(id, ids::SIM_RANGE).expect("a row");
             let away = Op::RemoveRow { id: Target::Existing(id), component: ids::SIM_RANGE, instance: 0, tag };
-            for back in [set(0), field, away] {
-                assert_eq!(refused(&act(&mut f.w, vec![back.clone()])), no, "{n}, {over}: {back:?}");
+            for bad in [set(15_001), field(0, u32::MAX), field(1, 15_001), away] {
+                assert_eq!(refused(&act(&mut f.w, vec![bad.clone()])), no, "{n}, {over}: {bad:?}");
             }
-            assert_eq!(f.w.sim_range(), Reach::Cells(n as u8));
+            assert_eq!(f.w.sim_range(), reach);
         }
     }
 }

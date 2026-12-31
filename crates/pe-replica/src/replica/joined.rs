@@ -2187,7 +2187,7 @@ pub(super) mod tests {
                 let mut present = |x: f64, f: u64, jumps: bool| {
                     let at = Pos::ORIGIN.checked_add(Offset([x, 0.25, 16.3])).expect("in range");
                     let centres = pe_seams::presence::Centres::of(at, pe_seams::presence::ORDINARY).expect("a place");
-                    let stands = pe_world::Input::Present { centres, jumps };
+                    let stands = pe_world::Input::Present { centres, jumps, angle: None };
                     by.next(pe_seams::Class::Input, Frame(f), stands.encode().into())
                 };
                 let (comes, leaves) = (present(18.3, 0, false), present(2_000.0, REST, true));

@@ -18,7 +18,9 @@ use pe_world::{BlobStore, GENESIS, World, perm};
 
 /// Boxes of half a metre lie in cells of this width, m.
 const CELL: f64 = 32.0;
-/// How many cells next to one's own are in range.
+/// The domain's angle, thousandths of a degree: what is a metre wide or less, as all is here, goes at 74.5 m and comes at 71 m. So two towers to each side are in, and the next one isn't.
+const ANGLE: u32 = 769;
+/// So many towers to each side.
 const AROUND: u32 = 2;
 /// Of the cells with a tower in the middle, along x.
 const SITES: u128 = 16;
@@ -65,7 +67,7 @@ fn genesis(keys: &TestKeys) -> World {
     w.set_member(keys.key(1), perm::EDITOR | perm::ADMIN);
     w.create(oid(SETTINGS), None, keys.key(0), GENESIS).expect("made");
     w.set_access(oid(SETTINGS), Access::default()).expect("the settings");
-    w.set_sim_range(AROUND).expect("a settings object");
+    w.set_angle(SimRange::of_angle(ANGLE)).expect("a settings object");
     for site in 0..SITES {
         for k in 0..HIGH {
             add(&mut w, keys, brick(site, k), pos(middle(site), 0.25 + 0.5 * k as f64, 16.0), ball(0.25));
@@ -165,8 +167,7 @@ fn put(x: ObjectId, at: Pos) -> Op {
     Op::SetRow { id: Target::Existing(x), row: row(Transform::at(at)) }
 }
 
-/// Somebody walks 200 m away and back. All that is in range is in every view, nothing from farther than the one row of cells past it
-/// is, and in the end everything is there again. Whatever comes or goes is named, and nothing else.
+/// Somebody walks 200 m away and back. All that looks large enough is in every view, nothing from farther away is, and in the end everything is there again. Whatever comes or goes is named, and nothing else.
 #[test]
 fn somebody_walks_200_m_away_and_back_and_sees_everything_again() {
     for keep_view in [true, false] {
@@ -187,7 +188,7 @@ fn somebody_walks_200_m_away_and_back_and_sees_everything_again() {
                 assert!(n == 0 || n == HIGH as usize, "a tower comes and goes as one here: {n}");
                 // The cell they are in may lag by an eighth of one.
                 assert!(far >= i64::from(AROUND) || n > 0, "site {site} for somebody at {x}");
-                assert!(far <= i64::from(AROUND) + 2 || n == 0, "site {site} for somebody at {x}");
+                assert!(far <= i64::from(AROUND) + 1 || n == 0, "site {site} for somebody at {x}");
             }
             let now = m.ids();
             lately.push((f, now.symmetric_difference(&shown).copied().collect()));
@@ -195,13 +196,12 @@ fn somebody_walks_200_m_away_and_back_and_sees_everything_again() {
             assert_eq!(m.with_place(), lately.iter().flat_map(|(_, ids)| ids).copied().collect(), "frame {f}");
             shown = now;
         }
-        // One row more may still be in: it goes later than it came.
         assert!(first.is_subset(&m.ids()));
         assert_eq!(m.of_site(6), 0);
     }
 }
 
-/// Small things beside somebody who runs are in every view: that nothing is worked out in their places doesn't matter.
+/// Small things beside somebody who runs are in every view.
 #[test]
 fn a_small_ball_stays_in_view_beside_somebody_who_runs() {
     let keys = TestKeys::new(5, 2);
@@ -221,24 +221,22 @@ fn a_small_ball_stays_in_view_beside_somebody_who_runs() {
     }
     // Left behind, it goes.
     m.step(middle(2) + 60.0);
-    assert!(!m.has(small));
+    assert!(!m.has(small), "2 cm, 40 m away");
     assert_eq!(m.of_site(3), HIGH as usize);
 }
 
-/// What swings over the edge of the range comes once and stays; what only gets as far as the row past it doesn't come.
+/// What swings over the distance at which it comes in comes once and stays; what only gets to between that and the one at which it goes doesn't come.
 #[test]
 fn nothing_at_the_edge_comes_and_goes() {
     let keys = TestKeys::new(5, 2);
     let mut m = Machine::new(genesis(&keys), &keys, None, true, middle(2));
     let (swings, outside) = (brick(5, 0), brick(5, 1));
-    // The edge lies between the cells 4 and 5, for somebody in the third.
-    let edge = 5.0 * CELL;
     m.step(middle(2));
     assert!(!m.has(swings) && !m.has(outside));
     let mut was = false;
     for n in 0..20 {
-        let off = if n % 2 == 0 { -0.1 } else { 0.1 };
-        m.edit(0, vec![put(swings, pos(edge + off, 0.25, 16.0)), put(outside, pos(edge + 0.3 + off, 0.75, 16.0))]);
+        let off = middle(2) + if n % 2 == 0 { 70.5 } else { 73.0 };
+        m.edit(0, vec![put(swings, pos(off, 0.25, 16.0)), put(outside, pos(off + 1.0, 0.75, 16.0))]);
         m.step(middle(2));
         m.step(middle(2));
         assert!(!was || m.has(swings), "swing {n}");
@@ -246,8 +244,8 @@ fn nothing_at_the_edge_comes_and_goes() {
         assert!(!m.has(outside), "swing {n}");
     }
     assert!(was);
-    // Two cells past the edge it goes.
-    m.edit(0, vec![put(swings, pos(middle(6), 0.25, 16.0))]);
+    // A little farther away it goes.
+    m.edit(0, vec![put(swings, pos(middle(2) + 75.0, 0.25, 16.0))]);
     m.step(middle(2));
     m.step(middle(2));
     assert!(!m.has(swings));
@@ -293,9 +291,10 @@ fn what_is_made_or_deleted_did_not_come_with_its_place() {
             Op::Delete { id: Target::Existing(brick(3, 4)) },
         ],
     );
-    // Two cells on: two towers come, and one goes.
+    // Two cells on: two towers come, and two go.
     m.step(middle(4));
-    let turned: BTreeSet<ObjectId> = [0, 5, 6].into_iter().flat_map(|s| (0..HIGH).map(move |k| brick(s, k))).collect();
+    let turned: BTreeSet<ObjectId> =
+        [0, 1, 5, 6].into_iter().flat_map(|s| (0..HIGH).map(move |k| brick(s, k))).collect();
     let new = m.ids().difference(&before).filter(|x| !turned.contains(x)).count();
     assert_eq!((new, m.has(brick(3, 4))), (1, false), "the edit is in");
     assert_eq!(m.with_place(), turned);
@@ -312,7 +311,7 @@ fn a_place_comes_into_the_view_and_leaves_it_in_portions() {
         let mut m = Machine::new(genesis(&keys), &keys, Some(Portion { comes: 2, goes: 1 }), keep_view, middle(1));
         m.step(middle(1));
         assert_eq!((0..5).map(|s| m.of_site(s)).collect::<Vec<_>>(), [5, 5, 5, 5, 0]);
-        // From the second cell to the third: the fifth comes. The first is in range still.
+        // From the second cell to the third: the fifth comes. The first is in still.
         let mut counts = Vec::new();
         for f in 0..4 {
             if f == 1 {
@@ -322,7 +321,7 @@ fn a_place_comes_into_the_view_and_leaves_it_in_portions() {
             counts.push(m.of_site(4));
         }
         assert_eq!(counts, [2, 4, 5, 5]);
-        // Far away, nothing of the old places is in range. What of them moves goes at once, the rest one by one.
+        // Far away, nothing of the old places is in. What of them moves goes at once, the rest one by one.
         let far = middle(12);
         m.step(far);
         let first = (10..15).map(|s| m.of_site(s)).sum::<usize>();
@@ -391,19 +390,16 @@ fn a_lamp_that_waits_to_go_keeps_its_cell() {
     assert!(waited > 1 && !m.has(brick(0, 4)), "{waited}");
 }
 
-/// Without a range, or for nobody, a view has everything and says so. As a range is set, the far things go at once.
+/// Without an angle, or for nobody, a view has everything and says so. As one is set, the far things go at once.
 #[test]
 fn without_a_range_everything_is_in_the_view() {
     let keys = TestKeys::new(5, 2);
     let mut w = genesis(&keys);
-    w.set_sim_range(0).expect("a settings object");
+    w.set_angle(SimRange::default()).expect("a settings object");
     let mut m = Machine::new(w, &keys, None, true, middle(2));
     m.step(middle(2));
     assert!((0..SITES).all(|s| m.of_site(s) == HIGH as usize) && m.r.view().places.is_none());
-    m.edit(
-        0,
-        vec![Op::SetRow { id: Target::Existing(oid(SETTINGS)), row: row(SimRange { cells: AROUND, largest: 0 }) }],
-    );
+    m.edit(0, vec![Op::SetRow { id: Target::Existing(oid(SETTINGS)), row: row(SimRange::of_angle(ANGLE)) }]);
     m.step(middle(2));
     m.step(middle(2));
     assert_eq!((0..SITES).filter(|s| m.of_site(*s) > 0).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
@@ -435,7 +431,7 @@ fn the_view_has_the_cells_of_its_lamps() {
     assert_ne!(now[&brick(0, 4)], first[&brick(0, 4)]);
 }
 
-/// The head of a player who is out of range isn't in the view, and is once they are near.
+/// The head of a player who is too far away isn't in the view, and is once they are near.
 #[test]
 fn a_far_player_s_head_is_left_out() {
     let keys = TestKeys::new(5, 2);

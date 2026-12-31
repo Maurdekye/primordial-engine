@@ -77,7 +77,7 @@ impl Made {
         let centres = Centres::of(pos(x, 1.0, 8.0), ORDINARY).expect("a place");
         // Whoever comes for the first time doesn't jump, and a second one within a second is refused.
         let jumps = !self.doings[s].is_empty();
-        self.signs(s, f, Input::Present { centres, jumps });
+        self.signs(s, f, Input::Present { centres, jumps, angle: None });
     }
 
     fn push(&mut self, s: usize, f: u64, id: u128, speed: f32) {

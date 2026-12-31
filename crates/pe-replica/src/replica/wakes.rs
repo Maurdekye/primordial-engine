@@ -87,7 +87,7 @@ pub(super) fn map_around(mut tops: BTreeSet<CellKey>, w: &World, at: Frame) -> H
     tops.extend(w.presences().ranges().filter_map(|(_, r)| r.centres()?.at(ALL_FROM - 1)));
     let range = match w.sim_range() {
         Reach::Cells(n) => n,
-        Reach::Everything => 0,
+        Reach::Everything | Reach::All => 0,
     };
     Here::of_whole(tops, MOST_ZONE - Reach::MOST + range, at)
 }
@@ -509,7 +509,7 @@ mod tests {
         let mut comes = |r: &mut ReplicaImpl<crate::PeWorld>, x: f64| {
             let at = Pos::ORIGIN.checked_add(pe_seams::Offset([x, 1.0, 16.0])).expect("in range");
             let centres = Centres::of(at, ORDINARY).expect("a place");
-            let input = pe_world::Input::Present { centres, jumps: r.frame > Frame(30) };
+            let input = pe_world::Input::Present { centres, jumps: r.frame > Frame(30), angle: None };
             let e = by.next(Class::Input, r.frame, input.encode().into());
             r.step(&[&e], true);
         };
@@ -598,7 +598,11 @@ mod tests {
             w.stands_from(&[c], 20);
             r.keyframe(r.frame);
             let at = Pos::ORIGIN.checked_add(pe_seams::Offset([16.0, 1.0, 16.0])).expect("in range");
-            let input = pe_world::Input::Present { centres: Centres::of(at, ORDINARY).expect("a place"), jumps: false };
+            let input = pe_world::Input::Present {
+                centres: Centres::of(at, ORDINARY).expect("a place"),
+                jumps: false,
+                angle: None,
+            };
             let e = EntryBuilder::new(&keys, 0).next(Class::Input, r.frame, input.encode().into());
             r.step(&[&e], true);
             let noted =
@@ -647,7 +651,7 @@ mod tests {
                 r.world.part_world_mut().expect("a part").set_member(keys.key(0), pe_world::perm::EDIT);
                 let at = Pos::ORIGIN.checked_add(pe_seams::Offset([16.0, 1.0, 16.0])).expect("in range");
                 let centres = Centres::of(at, ORDINARY).expect("a place");
-                let input = pe_world::Input::Present { centres, jumps: false };
+                let input = pe_world::Input::Present { centres, jumps: false, angle: None };
                 let e = EntryBuilder::new(&keys, 0).next(Class::Input, r.frame, input.encode().into());
                 r.step(&[&e], true);
             }
@@ -694,7 +698,7 @@ mod tests {
         let mut comes = |r: &mut ReplicaImpl<crate::PeWorld>, x: f64| {
             let at = Pos::ORIGIN.checked_add(pe_seams::Offset([x, 1.0, 16.0])).expect("in range");
             let centres = Centres::of(at, ORDINARY).expect("a place");
-            let input = pe_world::Input::Present { centres, jumps: r.frame > Frame(30) };
+            let input = pe_world::Input::Present { centres, jumps: r.frame > Frame(30), angle: None };
             let e = by.next(Class::Input, r.frame, input.encode().into());
             r.step(&[&e], true);
         };
@@ -869,7 +873,7 @@ mod tests {
             let here = map_of_whole(&w, Frame(7));
             let zone = Zone { centres: Centres::of(Pos::ORIGIN, ORDINARY).expect("a place"), cells: MOST_ZONE };
             let all = zone.on(ALL_FROM - 1);
-            assert_eq!(all.len(), (2 * usize::from(MOST_ZONE) + 1).pow(3));
+            assert_eq!(all.len(), (2 * MOST_ZONE as usize + 1).pow(3));
             assert!(all.iter().all(|c| here.known(c).is_some_and(|k| k.within)), "with {range}");
             assert_eq!(
                 here.entries().count(),

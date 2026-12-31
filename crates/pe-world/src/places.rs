@@ -221,11 +221,11 @@ fn along(kind: u32, size: [f32; 3], at: &WorldTransform) -> [f64; 3] {
     std::array::from_fn(|k| edges.iter().map(|e| e[k].abs()).sum())
 }
 
-/// The level that the reach of `x` calls for, a part of `from` ([`measured_from`]) or itself.
+/// How far `x`, a part of `from` ([`measured_from`]) or itself, reaches from the middle of that; infinite where that is no number.
 ///
 /// Measured from the rows between the two and the scale of `from` alone, with `from` at the origin and unturned: the same
 /// bits wherever it is and however it came there.
-fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
+fn reaches(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<f64> {
     // From `x` up. Of `from` and what is above it, the scale alone.
     let (mut steps, mut below) = (Vec::new(), true);
     for a in std::iter::successors(Some(x), |&a| s.parent(a)) {
@@ -236,13 +236,21 @@ fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
     }
     let mut at = WorldTransform::root(&steps.pop()?)?;
     while let Some(t) = steps.pop() {
-        let Some(next) = at.compose(&t) else { return Some(MAX_LEVEL) };
+        let Some(next) = at.compose(&t) else { return Some(f64::INFINITY) };
         at = next;
     }
     let k = at.scale.iter().fold(0.0f64, |m, v| m.max(f64::from(v.abs())));
     let radius = own_radius(s.get(x), s.get(x)) * k;
-    level_of((at.pos - Pos::ORIGIN).length() + radius)
+    Some((at.pos - Pos::ORIGIN).length() + radius)
 }
+
+/// The level that this calls for.
+fn reach(s: &SimStore, from: ObjectId, x: ObjectId) -> Option<i32> {
+    level_of(reaches(s, from, x)?)
+}
+
+/// How tall an ordinary player is, m: as wide as that they count at least, or they would be gone before a crate is.
+const TALL_M: f64 = 1.8;
 
 /// The object that the reach of `x`, a part of `thing`, is measured from: the thing. Of what belongs to a player, the first
 /// above `x`, or `x` itself, that hangs on their body or on a hand; `None` for the body and the hands themselves.
@@ -554,6 +562,50 @@ impl Places {
     /// `t` as a whole; `None` unless it is a thing.
     pub fn thing(&self, t: ObjectId) -> Option<&Thing> {
         self.things.get(&t).map(|t| &**t)
+    }
+
+    /// How wide `t`, a thing of `w`, is as a whole, m: twice as far as any of its parts reaches from its middle, but at least what it counts as ([`SimSize`]), and a player at least as wide as
+    /// they are tall. Infinite for a sun. **This is the one place that says how large something looks** (world-model.md 3.5b). It costs all its parts.
+    pub fn width(&self, w: &World, t: ObjectId) -> f64 {
+        let s = &w.store;
+        if is_sun(s, t) {
+            return f64::INFINITY;
+        }
+        let (mut most, mut next) = (self.least_width(w, t), vec![t]);
+        while let Some(x) = next.pop() {
+            if self.home(x).is_some_and(|h| h.thing == Some(t)) {
+                let of = measured_from(s, t, x).and_then(|from| reaches(s, from, x));
+                most = most.max(of.map_or(0.0, |r| 2.0 * r));
+                next.extend(s.children(x));
+            }
+        }
+        most
+    }
+
+    /// The least that [`Self::width`] says of `t`, whatever its parts are.
+    fn least_width(&self, w: &World, t: ObjectId) -> f64 {
+        let least = w.store.get::<SimSize>(t).map_or(1.0, SimSize::counts_as);
+        if !w.store.has::<Player>(t) {
+            return least;
+        }
+        let scale = w.store.world_transform(t).map_or(1.0, |at| f64::from(at.scale[1].abs()));
+        least.max(TALL_M * scale)
+    }
+
+    /// Between which two [`Self::width`] lies, by the size of its cell alone: it costs nothing. `None` unless `t` is a thing.
+    pub fn width_between(&self, w: &World, t: ObjectId) -> Option<(f64, f64)> {
+        let (cell, least) = (self.thing(t)?.cell, self.least_width(w, t));
+        // It counts as more than half as far from its middle as the cell is made for, or a smaller one would do; and that may be what it counts as at least, across all of it.
+        let most = match cell.size().filter(|_| cell.level < MAX_LEVEL) {
+            Some(edge) => 2.0 * edge / CELLS_PER_SIZE,
+            None => f64::INFINITY,
+        };
+        Some((least, most.max(least)))
+    }
+
+    /// Every thing there is, in id order.
+    pub fn things(&self) -> impl Iterator<Item = ObjectId> + '_ {
+        self.things.keys().copied()
     }
 
     /// The thing that `t` hangs below: when that one moves, so does this one.

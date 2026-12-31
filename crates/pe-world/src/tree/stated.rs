@@ -64,6 +64,8 @@ pub struct Parts {
     common: Hash,
     presences: Presences,
     here: Here,
+    /// Whether this machine has the whole domain, so that only what is on its way is missing ([`World::holds_all`]).
+    has_all: bool,
     open: Arc<Open>,
     /// Those of them that are one only because they went by a copy.
     leans: Leans,
@@ -81,7 +83,13 @@ pub struct Parts {
     /// Up to which frame all of the domain is right, and everybody's word ([`World::right_from`]).
     all_right: Frame,
     words: Arc<BTreeMap<MemberKey, Frame>>,
+    /// Who came in after this frame did so a moment ago ([`Part::came_second`]).
+    lately: Frame,
 }
+
+/// For how long somebody who comes into a place after others may state that they have it only as it was before, s. They are told after about two. What is still old then is stated as it is, and
+/// put right as any other difference (@chunks-reviewer).
+const SECOND_S: u64 = 10;
 
 impl Part for Parts {
     fn common(&self) -> Hash {
@@ -110,7 +118,22 @@ impl Part for Parts {
     }
 
     fn lacks(&self, me: &MemberKey) -> Vec<Lack> {
-        self.has(me).map_or_else(Vec::new, |has| lacked(&has, &self.open, &self.here))
+        let has_all = self.has_all && !self.owes(me);
+        self.has(me).map_or_else(Vec::new, |has| lacked(&has, &self.open, (&self.here, has_all)))
+    }
+
+    /// It costs the cells that `me` came into since [`Self::lately`] and that hold anything, whoever else is anywhere.
+    fn came_second(&self, me: &MemberKey) -> Vec<Lack> {
+        let Some(mine) = self.presences.range(me) else { return Vec::new() };
+        let lately = |f: Option<Frame>| f.is_some_and(|f| f > self.lately);
+        let of = self.old_with_somebody(me, &|cube| lately(mine.newest_in(cube, true)), &|c| lately(mine.since(c)));
+        of.into_iter().map(|cell| Lack { cell, within: false }).collect()
+    }
+
+    fn stays_old(&self, me: &MemberKey) -> Vec<CellKey> {
+        let Some(mine) = self.presences.range(me) else { return Vec::new() };
+        let long = |c: &CellKey| mine.since(c).is_some_and(|f| f <= self.lately);
+        self.old_with_somebody(me, &|cube| mine.meets(cube), &long)
     }
 
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
@@ -133,7 +156,7 @@ impl Part for Parts {
     fn knows(&self, me: &MemberKey, x: ObjectId) -> bool {
         // Whoever vouches for something that is only known to be elsewhere would keep whoever guesses where it is from ever being asked.
         let is_astray = || self.astray.contains_key(&x) && self.cells.places.home(x).is_some();
-        if self.open.things.contains_key(&x) || is_astray() {
+        if self.open.things.contains_key(&x) || is_astray() || self.owes(me) {
             return false;
         }
         // Being present there isn't enough: what is only a copy here nobody would be told of, and the difference would never show (@chunks-reviewer).
@@ -162,15 +185,32 @@ impl Part for Parts {
         things.map(|(x, since)| (*x, Some(*since).filter(|since| !all_the_while(*x, *since)))).collect()
     }
 
-    /// It costs the cells there are in both ranges, whatever lies in them and whatever there is elsewhere.
+    /// It costs the cells there are in both ranges, whatever lies in them and whatever there is elsewhere. Of two who are everywhere it costs the places left out: all others
+    /// are said in as few pieces as can be ([`Cubes::outside_of`]).
     fn cells(&self, a: &MemberKey, b: &MemberKey, left: &[Lack]) -> Vec<SharedCell> {
         let (Some(a), Some(b)) = (self.has(a), self.has(b)) else { return Vec::new() };
+        let nowhere = Trie::root_hash(self.cells.nowhere.as_ref());
+        if a.range.is_everywhere() && b.range.is_everywhere() {
+            let mut found = Vec::new();
+            Cubes::outside_of(self.cells.cells.as_ref(), left, &|c| c.hash, &mut found);
+            found.sort_unstable();
+            // The node that holds everything has the place of what lies nowhere.
+            let mut h = Hasher::new("pe.stated.all.v1");
+            h.write_hash(&nowhere);
+            for (_, hash) in found.extract_if(.., |(c, _)| *c == EVERYTHING) {
+                h.write_hash(&hash);
+            }
+            let mut out: Vec<SharedCell> = found.into_iter().map(|(cell, hash)| SharedCell { cell, hash }).collect();
+            out.push(SharedCell { cell: EVERYTHING, hash: h.finish() });
+            out.sort_unstable();
+            return out;
+        }
         let meets = |cube: &CellKey| a.meets(cube) && b.meets(cube);
         let holds = |cell: &CellKey| both_hold(&a, &b, cell, left);
         let mut found = Vec::new();
         Cubes::each_in(self.cells.cells.as_ref(), &meets, &holds, &mut found);
         let mut out: Vec<SharedCell> = found.into_iter().map(|(cell, w)| SharedCell { cell, hash: w.hash }).collect();
-        out.push(SharedCell { cell: EVERYTHING, hash: Trie::root_hash(self.cells.nowhere.as_ref()) });
+        out.push(SharedCell { cell: EVERYTHING, hash: nowhere });
         out.sort_unstable();
         out
     }
@@ -304,6 +344,33 @@ impl Has<'_> {
 }
 
 impl Parts {
+    /// Of the cells that `me` is in, that hold anything and that `holds` says, those that are old here though somebody else who is heard is in them too, and came in before `me`. In order.
+    fn old_with_somebody(
+        &self,
+        me: &MemberKey,
+        meets: &dyn Fn(&CellKey) -> bool,
+        holds: &dyn Fn(&CellKey) -> bool,
+    ) -> Vec<CellKey> {
+        // Only where everybody holds the whole domain: else what isn't as it really is is missing.
+        let old = self.old.as_ref().filter(|_| self.told.is_some());
+        let (Some(old), Some(mine)) = (old, self.presences.range(me)) else { return Vec::new() };
+        let is = |c: &CellKey| {
+            let Some(came) = mine.since(c).filter(|_| holds(c)) else { return false };
+            let first = |(m, f): (MemberKey, Frame)| (m != *me && f < came).then_some(m);
+            let first: Vec<MemberKey> = self.presences.in_cell(c).filter_map(first).collect();
+            // Whoever isn't heard states nothing, so nobody would have it.
+            !first.is_empty() && old.place(c) && {
+                let unheard = old.unheard(c);
+                first.iter().any(|m| !unheard.contains(m))
+            }
+        };
+        let mut found = Vec::new();
+        Cubes::each_in(self.cells.cells.as_ref(), &meets, &is, &mut found);
+        let mut out: Vec<CellKey> = found.into_iter().map(|(cell, _)| cell).collect();
+        out.sort_unstable();
+        out
+    }
+
     fn is_coming(&self, c: &CellKey) -> bool {
         self.here.known(c).is_some_and(|k| k.state == CellState::Coming)
     }
@@ -406,6 +473,16 @@ impl Parts {
         self.open.cells.keys().copied().chain(self.open.things.keys().filter_map(|x| places.cell(*x))).collect()
     }
 
+    /// Whether `me`, who is everywhere, hasn't heard yet from somebody what they did before that. Then any place may be an old copy, and nothing says which. Of whoever was
+    /// nowhere before that, or came to be everywhere at the same frame from a world that all had whole, there is nothing to hear.
+    ///
+    /// Whoever is silent isn't waited for, as nothing else that is settled waits for them (@chunks-reviewer): else one who falls silent just then would keep `me` from ever stating anything. Those who
+    /// are heard were mostly everywhere too, and name what the silent one did as well as what they did themselves. If the distance has only just grown they may have nothing but an old copy of where that
+    /// one was, and don't name it: then nobody vouches for it ([`Part::knows`]), and what the silent one did goes in when they are back. What differs shows, whoever has it.
+    fn owes(&self, me: &MemberKey) -> bool {
+        self.has_all && owes(me, &self.presences, &self.words, self.old.as_ref())
+    }
+
     fn has(&self, who: &MemberKey) -> Option<Has<'_>> {
         has_of(&self.presences, who)
     }
@@ -416,8 +493,16 @@ fn has_of<'a>(presences: &'a Presences, who: &MemberKey) -> Option<Has<'a>> {
     presences.range(who).map(|range| Has { range, links })
 }
 
-/// What of `has` is missing `here`, or a guess.
-fn lacked(Has { range, links }: &Has<'_>, open: &Open, here: &Here) -> Vec<Lack> {
+/// Whether somebody who isn't silent hasn't said yet what they did before `me` came to be everywhere ([`Parts::owes`]).
+fn owes(me: &MemberKey, presences: &Presences, words: &BTreeMap<MemberKey, Frame>, old: Option<&WasOld>) -> bool {
+    let Some(since) = presences.range(me).filter(|r| r.is_everywhere()).map(Range::signed_at) else { return false };
+    let silent = |m: &MemberKey| old.is_some_and(|o| o.is_silent(m));
+    let others = presences.ranges().filter(|(m, r)| *m != me && r.told_since() < since && !silent(m));
+    others.into_iter().any(|(m, _)| words.get(m).is_none_or(|word| *word < since))
+}
+
+/// What of `has` is missing `here`, or a guess. Whoever `has_all` of the domain, and is everywhere, misses only what is on its way to them.
+fn lacked(Has { range, links }: &Has<'_>, open: &Open, (here, has_all): (&Here, bool)) -> Vec<Lack> {
     let has = |c: &CellKey| range.holds(c) || links.contains(c);
     let guessed = open.cells.keys().filter(|c| has(c)).map(|&cell| Lack { cell, within: false });
     let mut lacks: Vec<Lack> = guessed.collect();
@@ -425,6 +510,9 @@ fn lacked(Has { range, links }: &Has<'_>, open: &Open, here: &Here) -> Vec<Lack>
     lacks.extend(links.iter().filter(|c| !here.has(c)).map(|&cell| Lack { cell, within: false }));
     match here.all_from() {
         None => {}
+        Some(_) if range.is_everywhere() && has_all => {
+            lacks.extend(here.coming().iter().map(|&cell| Lack { cell, within: false }));
+        }
         Some(_) if range.is_everywhere() => lacks.push(Lack { cell: EVERYTHING, within: true }),
         Some(_) => {
             let counted = here.lacks_in(range);
@@ -446,7 +534,10 @@ fn both_hold(a: &Has, b: &Has, cell: &CellKey, left: &[Lack]) -> bool {
 impl World {
     /// The places that `me` should have in this very state and doesn't, as a statement of it names them ([`Part::lacks`]). It takes nothing that has to be worked out first.
     pub fn lacks_of(&self, me: &MemberKey) -> Vec<Lack> {
-        has_of(&self.presences(), me).map_or_else(Vec::new, |has| lacked(&has, &self.open, &self.here))
+        let presences = self.presences();
+        let owes = || owes(me, &presences, &self.all_words(), Some(&self.was_old()));
+        let has_all = self.holds_all().is_some() && !owes();
+        has_of(&presences, me).map_or_else(Vec::new, |has| lacked(&has, &self.open, (&self.here, has_all)))
     }
 
     /// What a statement of this state takes, once its root has been taken; `None` in a world that is there whole for
@@ -460,6 +551,7 @@ impl World {
             common: self.common_hash(),
             presences: self.presences(),
             here: self.here.clone(),
+            has_all: self.holds_all().is_some(),
             open: self.open.clone(),
             leans: self.leaning_by(),
             astray: Arc::clone(&self.old.astray),
@@ -470,6 +562,7 @@ impl World {
             late: Arc::clone(&self.old.late),
             all_right: self.is_all_right_as_of(),
             words: self.all_words(),
+            lately: Frame(self.store.frame().0.saturating_sub(SECOND_S * u64::from(self.rate().hz()))),
         })
     }
 
@@ -561,8 +654,149 @@ mod tests {
         CellKey { level: -5, c: [x, 0, 0] }
     }
 
+    /// These cells are old here, and nobody hears from those.
+    #[derive(Debug)]
+    struct AreOld(Vec<CellKey>, Vec<MemberKey>);
+
+    impl crate::stage_part::Others for AreOld {
+        fn thing(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn runs_elsewhere(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn followed_since(&self, _: ObjectId, _: Frame) -> bool {
+            true
+        }
+        fn place(&self, c: &CellKey) -> bool {
+            self.0.contains(c)
+        }
+        fn around(&self, _: Pos, _: f32) -> bool {
+            false
+        }
+        fn unheard(&self, _: &CellKey) -> Vec<MemberKey> {
+            self.1.clone()
+        }
+    }
+
+    /// (@chunks-reviewer, @engine-architect) Two come along the row to the same places, one after the other, and those are old for `ME`. They name them only if the other one is in them in that very state, came first and is
+    /// heard, and for ten seconds. Each cell by itself. Later they stand in the log. Red with whoever was there at any time, with both who come at once, and without the ten seconds.
+    #[test]
+    fn whoever_comes_into_a_place_second_names_it_for_a_moment() {
+        // Where each stands in cells of 32 m, from which frame on.
+        let named = |stands: &[(MemberKey, u64, f64)], at: u64, unheard: &[MemberKey]| {
+            let mut w = row(20);
+            w.hold_all(Frame(0));
+            let mut t = Trail::new(60, Frame(0), Presences::default());
+            t.add(Frame(0), 0, Event::Reach { reach: Reach::NEAR, members: vec![ME, YOU] });
+            for (n, (who, from, x)) in stands.iter().enumerate() {
+                let centres = Centres::of(pos(x * 32.0 + 1.0), -5).expect("a place");
+                t.add(Frame(*from), 1 + n as u64, Event::Signed { who: *who, centres, jumps: true });
+            }
+            w.present.at = t.at(Frame(at));
+            w.store.set_frame(Frame(at));
+            w.set_others(Some(Arc::new(AreOld((0..20).map(cell).collect(), unheard.to_vec()))));
+            let p = w.parts().expect("a part");
+            let of = |who: &MemberKey| p.came_second(who).iter().map(|l| (l.cell.c[0], l.within)).collect::<Vec<_>>();
+            let old = p.stays_old(&ME).iter().map(|c| c.c[0]).collect::<Vec<_>>();
+            assert!(p.lacks(&ME).is_empty(), "nothing is missing");
+            (of(&ME), of(&YOU), old)
+        };
+        let three = vec![(8, false), (9, false), (10, false)];
+        // `YOU` has the cells 8 to 12 from the start. `ME` comes from 2, and has 6 to 10 then.
+        let comes = [(ME, 1, 2.0), (YOU, 1, 10.0), (ME, 900, 8.0)];
+        assert_eq!(named(&comes, 800, &[]), (vec![], vec![], vec![]), "not there yet");
+        assert_eq!(named(&comes, 901, &[]), (three.clone(), vec![], vec![]));
+        assert_eq!(named(&comes, 900 + 599, &[]), (three, vec![], vec![]));
+        assert_eq!(named(&comes, 900 + 600, &[]), (vec![], vec![], vec![8, 9, 10]), "after ten seconds");
+        assert_eq!(named(&comes, 901, &[YOU]), (vec![], vec![], vec![]), "nobody hears from the other one");
+        // The other one has walked on: nobody has it whole in this state.
+        let goes_on = [(ME, 1, 2.0), (YOU, 1, 10.0), (ME, 900, 8.0), (YOU, 910, 16.0)];
+        assert_eq!(named(&goes_on, 920, &[]).0, vec![]);
+        // Both at once, from two sides.
+        let at_once = [(ME, 1, 2.0), (YOU, 1, 16.0), (ME, 900, 8.0), (YOU, 900, 10.0)];
+        assert_eq!(named(&at_once, 901, &[]), (vec![], vec![], vec![]));
+    }
+
     fn cells(all: &[SharedCell]) -> Vec<i128> {
         all.iter().filter(|c| c.cell.level == -5).map(|c| c.cell.c[0]).collect()
+    }
+
+    /// Nothing is old, and nobody hears from this one.
+    struct Silent(Option<MemberKey>);
+
+    impl crate::stage_part::Others for Silent {
+        fn thing(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn runs_elsewhere(&self, _: ObjectId) -> bool {
+            false
+        }
+        fn place(&self, _: &CellKey) -> bool {
+            false
+        }
+        fn followed_since(&self, _: ObjectId, _: Frame) -> bool {
+            true
+        }
+        fn around(&self, _: Pos, _: f32) -> bool {
+            false
+        }
+        fn is_silent(&self, who: &MemberKey) -> bool {
+            self.0 == Some(*who)
+        }
+    }
+
+    /// Two who are everywhere state one piece, however much there is; with something left out a few. Something that changed shows. Whoever has the whole domain misses only what is on its way to
+    /// them, and whoever hasn't misses everything. So does whoever comes in, until the others have said what they did before. Red with a cell named each, with everything missing as soon as there is a map, and with an
+    /// old copy stated as right.
+    #[test]
+    fn two_who_are_everywhere_state_all_there_is_in_one_piece() {
+        let mut w = row(400);
+        w.present.at.set_reach(Reach::All, [ME, YOU], Frame(0));
+        let shared = both(&w, &[]);
+        assert!(shared.len() <= 2, "{shared:?}");
+        let left = Lack { cell: cell(200), within: false };
+        let few = both(&w, &[left]);
+        assert!(few.len() > 2 && few.len() < 30, "{}", few.len());
+        let mut other = w.clone();
+        other.insert(oid(201), Transform::at(pos(200.0 * 32.0 + 17.0))).expect("moved");
+        assert_ne!(both(&other, &[]), shared);
+        assert_eq!(both(&other, &[left]), few, "it lies in the place left out");
+        other.insert(oid(7), Transform::at(pos(6.0 * 32.0 + 17.0))).expect("moved");
+        assert_ne!(both(&other, &[left]), few);
+
+        w.set_here(crate::here::Here::of_whole(w.top_cubes(), 2, Frame(0)));
+        assert_eq!(w.parts().unwrap().lacks(&ME), [Lack { cell: EVERYTHING, within: true }]);
+        w.hold_all(Frame(0));
+        assert_eq!(w.parts().unwrap().lacks(&ME), []);
+        // Somebody comes in later: until the other one has said what they did before that, any of it may be old.
+        let mut late = w.clone();
+        late.present.at.leave(&ME);
+        late.present.at.sign(ME, Centres::of(pos(0.0), -5).unwrap(), false, Frame(90), 60).unwrap();
+        assert_eq!(late.parts().unwrap().lacks(&ME), [Lack { cell: EVERYTHING, within: true }]);
+        assert!(!late.parts().unwrap().knows(&ME, oid(3)));
+        for (word, lacks) in [(89, 1), (90, 0)] {
+            late.begins_with_words([(YOU, Frame(word))].into());
+            let parts = late.parts().unwrap();
+            assert_eq!((parts.lacks(&ME).len(), parts.knows(&ME, oid(3))), (lacks, lacks == 0), "{word}");
+        }
+        assert_eq!(late.parts().unwrap().lacks(&YOU), [], "whoever was there owes nothing");
+        // A third one was there as well and says nothing: as long as they are heard they are waited for.
+        const THIRD: MemberKey = MemberKey([3; 32]);
+        late.present.at.leave(&ME);
+        late.present.at.sign(THIRD, Centres::of(pos(0.0), -5).unwrap(), false, Frame(80), 60).unwrap();
+        late.present.at.sign(ME, Centres::of(pos(0.0), -5).unwrap(), false, Frame(90), 60).unwrap();
+        for (silent, lacks) in [(false, 1), (true, 0)] {
+            late.set_others(Some(Arc::new(Silent(silent.then_some(THIRD)))));
+            assert_eq!(late.parts().unwrap().lacks(&ME).len(), lacks, "silent {silent}");
+        }
+        late.set_others(Some(Arc::new(Silent(Some(ME)))));
+        late.begins_with_words([(THIRD, Frame(90))].into());
+        assert_eq!(late.parts().unwrap().lacks(&ME).len(), 1, "the other one is heard, and their word isn't in");
+        let mut here = w.here().clone();
+        here.set(cell(9), Known { state: CellState::Coming, within: false });
+        w.set_here(here);
+        assert_eq!(w.parts().unwrap().lacks(&ME), [Lack { cell: cell(9), within: false }]);
     }
 
     /// Two who stand five cells apart have no cell in common, and three apart two of them. A change elsewhere changes nothing

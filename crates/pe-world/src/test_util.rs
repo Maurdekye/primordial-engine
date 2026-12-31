@@ -251,7 +251,7 @@ pub fn five_kinds() -> World {
     Arc::make_mut(&mut w.cycle_pins).insert(pin, crate::cycle_pins::PinRow::Cut);
     Arc::make_mut(&mut w.cleared).insert(MemberKey([9; 32]), 3);
     crate::components::register_sim_range(&mut w.store);
-    w.insert(lamp, crate::components::SimRange { cells: 2, largest: 0 }).expect("live object");
+    w.insert(lamp, crate::components::SimRange::of_cells(2)).expect("live object");
     w.present = crate::presence::Present::sample(a, b);
     w.happened.insert(lamp, crate::happened::Trace(pe_seams::Short([7; 16])));
     w.sought.insert(lamp, Arc::new([(gone, Frame(4))].into()));
@@ -643,7 +643,7 @@ pub fn came_in(w: &mut World, who: MemberKey, body: ObjectId, at: Frame) {
 }
 
 /// Makes `w` a domain of cells, `n` on every side of the one a player is in, with each of `stand` where they signed to be.
-pub fn stand_at(w: &mut World, n: u8, stand: &[(pe_core::MemberKey, pe_core::Pos)], frame: pe_seams::Frame) {
+pub fn stand_at(w: &mut World, n: u32, stand: &[(pe_core::MemberKey, pe_core::Pos)], frame: pe_seams::Frame) {
     use pe_seams::presence::{Centres, ORDINARY, Reach};
     w.present.at.set_reach(Reach::Cells(n), [], frame);
     for (who, at) in stand {

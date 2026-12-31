@@ -147,7 +147,7 @@ fn whoever_lacks_what_does_not_concern_them_has_the_same_places() {
                     }
                     10 => {
                         let cell = all.places().cell(lamp).expect("a place");
-                        let start = Start::Empty { lowest: cell, size: [1, 1, 1 + next(3) as u8] };
+                        let start = Start::Empty { lowest: cell, size: [1, 1, 1 + next(3) as u32] };
                         input(b, f, &Input::Started(Started::From(vec![start])))
                     }
                     11 | 12 => {

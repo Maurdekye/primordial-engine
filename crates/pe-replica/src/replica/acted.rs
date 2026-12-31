@@ -133,7 +133,8 @@ mod tests {
         }
         let mut by = EntryBuilder::new(&keys, 0);
         let mut entry = |cells: &[f64], from: f64, goes: Option<f64>| {
-            let payload = goes.map_or(vec![9], |x| Input::Present { centres: stand(x), jumps: false }.encode());
+            let payload =
+                goes.map_or(vec![9], |x| Input::Present { centres: stand(x), jumps: false, angle: None }.encode());
             let mut e = by.next_unsigned(Class::Input, Frame(5), Bytes::from(payload));
             let number =
                 |x: &f64| stand(from).number(&stand(*x).at(ORDINARY).expect("a level there is")).expect("near");

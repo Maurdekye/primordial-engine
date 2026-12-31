@@ -468,6 +468,21 @@ pub trait Part: std::fmt::Debug + Send + Sync {
     }
     /// The places that `me` should have and hasn't got as they really are ([`outermost`]).
     fn lacks(&self, me: &MemberKey) -> Vec<Lack>;
+    /// The cells that `me` came into a moment ago, after somebody else who is in them, and has only as they were before that one came: each by itself, in order. Whoever states what lies
+    /// there as if it were right differs from that one at this frame, nobody ever states it anew, and nothing settles past it for a while; two who run side by side come into the next place before
+    /// that ([`crate::statement::state`]).
+    ///
+    /// - **Only where the other one is in this very state, and was there first,** by what both have signed: then somebody has it. Two who come in at once both state what they have, or each would wait for the other.
+    /// - **Only for a moment.** What stays old for longer is stated as it is, so that a difference shows and is put right.
+    fn came_second(&self, me: &MemberKey) -> Vec<Lack> {
+        let _ = me;
+        Vec::new()
+    }
+    /// The same of the cells that `me` came into longer ago than that: somebody who has them has been there all the while, and they are still old. That shouldn't be. For the log.
+    fn stays_old(&self, me: &MemberKey) -> Vec<CellKey> {
+        let _ = me;
+        Vec::new()
+    }
     /// The objects here that are a guess, in order, each with the cell it lies in; but for those that its member doesn't need there
     /// and only still keeps.
     fn open(&self) -> Vec<(ObjectId, Option<CellKey>)>;
@@ -559,6 +574,12 @@ pub trait Passed {
     /// The things that both it and `other` compute, though they lie in no cell that both have in range; `None` while it can't
     /// say yet.
     fn both(&self, other: &MemberKey, at: Frame) -> Option<Vec<ObjectId>>;
+    /// What it leaves out of [`Self::both`] at `at`, with everybody, since it has that only as a copy, in order. Once one of these has come for real, the frame would be stated otherwise, though
+    /// nothing else in its state is another.
+    fn left_out(&self, at: Frame) -> Vec<ObjectId> {
+        let _ = at;
+        Vec::new()
+    }
     /// The first frame of which it can still say all this as it was: the hashes over older ones have gone on.
     fn from(&self) -> Frame {
         Frame(0)
@@ -612,6 +633,14 @@ pub fn state(
     let more = lacks.len() > MAX_LACKS || open.len() > MAX_THINGS;
     lacks.truncate(MAX_LACKS);
     open.truncate(MAX_THINGS);
+    // Never so many that it would have to say that it misses more, or be named by larger cubes: somebody else has to have all of what is named.
+    let second = part.came_second(me);
+    if !more && !second.is_empty() {
+        let all = outermost(lacks.iter().copied().chain(second));
+        if all.len() <= MAX_LACKS {
+            lacks = all;
+        }
+    }
     // For these the place alone isn't enough: whoever is to say how they are has to hear of them, and else nothing would ever settle in one's own places. The rest of a
     // great many is named once these are decided. Until then the places say that something is a guess.
     let beside: Vec<ObjectId> = part.leaning().into_iter().filter(|x| open.binary_search(x).is_err()).collect();
@@ -1727,6 +1756,7 @@ mod tests {
         ranges: BTreeMap<MemberKey, std::ops::Range<i128>>,
         things: BTreeMap<ObjectId, (i128, u8)>,
         lacks: Vec<i128>,
+        second: Vec<i128>,
         open: BTreeSet<ObjectId>,
         leaning: BTreeSet<ObjectId>,
         copies: BTreeMap<ObjectId, Frame>,
@@ -1747,6 +1777,9 @@ mod tests {
         }
         fn lacks(&self, _: &MemberKey) -> Vec<Lack> {
             self.lacks.iter().map(|x| missing(*x)).collect()
+        }
+        fn came_second(&self, _: &MemberKey) -> Vec<Lack> {
+            self.second.iter().map(|x| missing(*x)).collect()
         }
         fn open(&self) -> Vec<(ObjectId, Option<CellKey>)> {
             self.open.iter().map(|x| (*x, self.things.get(x).map(|t| at(t.0)))).collect()
@@ -1811,6 +1844,32 @@ mod tests {
             state(l, &k(who), (Frame(18), Hash([3; 32])), &[k(2), k(1)], heard, heap)
         };
         (line, by)
+    }
+
+    /// (@chunks-reviewer) Whoever came into a place after somebody else names it for a moment, and what the two have fits though it is another there. But never so many that somebody would have to say that they miss
+    /// more than they name, or would name larger places: then they state those as they have them. Red with these named like all that is missing.
+    #[test]
+    fn a_place_somebody_came_to_second_is_named_as_long_as_there_is_room() {
+        let (line, by) = two();
+        let none = Heap(Some(Vec::new()));
+        let mut second = line.clone();
+        second.things.get_mut(&ObjectId::from_u128(3)).expect("it is there").1 = 99;
+        let fits = |second: &Line| {
+            let mine = by(second, 2, &Heard::default(), &none).expect("ready");
+            let heard = Heard { lacks: [(k(2), mine.lacks.clone())].into(), ..Heard::default() };
+            let theirs = by(&line, 1, &heard, &none).expect("ready");
+            assert!(mine.is_well_formed(&k(2)) && !mine.more, "{}", mine.lacks.len());
+            (mine.lacks.clone(), mine.with(&k(1)).expect("named").both == theirs.with(&k(2)).expect("named").both)
+        };
+        assert_eq!(fits(&second), (vec![], false), "as it was");
+        second.second = vec![3];
+        assert_eq!(fits(&second), (vec![missing(3)], true));
+        // With as many others as a statement names, there is no room for one more.
+        second.lacks = (100..100 + MAX_LACKS as i128).collect();
+        let (named, fit) = fits(&second);
+        assert!(named.len() == MAX_LACKS && !named.contains(&missing(3)) && !fit, "{}", named.len());
+        (second.lacks, second.second) = (vec![], (3..4 + MAX_LACKS as i128).collect());
+        assert_eq!(fits(&second), (vec![], false), "none of them, if they are too many");
     }
 
     /// (Piece 4g) What is a guess in a place that the member misses for it isn't named by itself, but for what only went by a copy: nobody may have that for real, and then

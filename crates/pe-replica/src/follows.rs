@@ -305,7 +305,7 @@ mod tests {
         for (n, (goes, acts)) in all.iter().enumerate() {
             let centres = goes.map(|x| Centres::of(at(x), ORDINARY).expect("a place"));
             let payload = match &centres {
-                Some(c) => Input::Present { centres: c.clone(), jumps: true }.encode(),
+                Some(c) => Input::Present { centres: c.clone(), jumps: true, angle: None }.encode(),
                 None => vec![9],
             };
             let mut e = b.next_unsigned(Class::Input, Frame(10 + n as u64 / 2), Bytes::from(payload));
@@ -424,7 +424,7 @@ mod tests {
         let number = centres(16.0).number(&cell(16.0)).expect("in range");
         let mut chain = None;
         for n in 1..=4u64 {
-            let stands = Input::Present { centres: centres(16.0), jumps: false }.encode();
+            let stands = Input::Present { centres: centres(16.0), jumps: false, angle: None }.encode();
             let (payload, places) = match n {
                 1 | 3 => (stands, vec![]),
                 _ => (vec![255], vec![Before { place: number, last: 0 }]),
@@ -562,7 +562,7 @@ mod tests {
             let stamp = Frame(10 + n as u64 / 2);
             let centres = goes.map(|x| Centres::of(at(x), ORDINARY).expect("a place"));
             let payload = match &centres {
-                Some(c) => Input::Present { centres: c.clone(), jumps: true }.encode(),
+                Some(c) => Input::Present { centres: c.clone(), jumps: true, angle: None }.encode(),
                 None => vec![9],
             };
             let mut e = b.next_unsigned(Class::Input, stamp, Bytes::from(payload));

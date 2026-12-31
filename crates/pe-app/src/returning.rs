@@ -534,6 +534,8 @@ impl Odd {
 const CANT_SAY: std::time::Duration = std::time::Duration::from_secs(1);
 /// Whoever hasn't asked for so long begins from the beginning. Longer than a slow machine takes for each answer: they ask again a second after it.
 const ASKS_ANEW: std::time::Duration = std::time::Duration::from_secs(30);
+/// Whose notes haven't come by then don't come any more: for the log.
+const NOTES_ARE_LOST: std::time::Duration = std::time::Duration::from_secs(1_800);
 /// How often it is said why somebody is told "not yet" ([`Returning::says_not_yet`]).
 const TOLD_NOT_YET: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -751,6 +753,7 @@ pub struct Returning {
     began: Option<Frame>,
     counts: ReturnCounts,
     said: Vec<String>,
+    cant_build: Vec<(MemberKey, pe_seams::returning::Scripts)>,
     /// Actions that a return can't be planned without ([`Returning::take_lacking`]).
     lacking: Vec<Lacking>,
     news: Option<told::News>,
@@ -780,6 +783,10 @@ pub struct Returning {
     /// Histories that others asked for and that are being gathered.
     giving: giving::Giving,
     giving_notes: giving::Giving,
+    /// Since when the notes are put together that somebody is to be given next.
+    notes_since: HostTime,
+    /// For the log: whose notes from which frame on were first asked for when, until they are there.
+    notes_wanted: BTreeMap<(MemberKey, Frame), HostTime>,
     waited: Waited,
 }
 
@@ -1039,6 +1046,11 @@ impl Returning {
     /// Actions that somebody names and that aren't here, to be asked for ([`Course::take_lacking`]).
     pub fn take_lacking(&mut self) -> Vec<Lacking> {
         std::mem::take(&mut self.lacking)
+    }
+
+    /// Whose machine couldn't build which scripts that run, heard since the last call ([`crate::own_version`]).
+    pub fn take_cant_build(&mut self) -> Vec<(MemberKey, pe_seams::returning::Scripts)> {
+        std::mem::take(&mut self.cant_build)
     }
 
     /// Lines for the console.
@@ -1927,6 +1939,10 @@ impl Returning {
         for d in all {
             match d {
                 Do::Ask { to, what } => {
+                    if matches!(what.ask, ApartAsk::Noted { .. }) {
+                        self.notes_wanted.retain(|_, at| s.now < at.plus(NOTES_ARE_LOST));
+                        self.notes_wanted.entry((what.of, what.from)).or_insert(s.now);
+                    }
                     // Too much is under way with them: soon again.
                     if !apart.ask(s.line, to, what.clone(), s.now)
                         && let Some(c) = &mut self.course
@@ -2687,7 +2703,19 @@ impl Returning {
                 }
                 match &what.ask {
                     ApartAsk::Noted { .. } => {
+                        let began = std::time::Instant::now();
                         let noted = Noted::from_bytes(&bytes).filter(|_| signed).map(|n| (said.holds, n));
+                        if let Some(at) = self.notes_wanted.remove(&(what.of, what.from)) {
+                            self.said.push(format!(
+                                "regions: the notes of {} since frame {} are here, {} bytes, {:.1} s after they were first asked for; {} places, read in {:.1} ms",
+                                crate::leave::player(what.of),
+                                what.from.0,
+                                bytes.len(),
+                                (s.now.0 - at.0) as f64 / 1.0e9,
+                                noted.as_ref().map_or(0, |(_, n)| n.boxes.count() + n.present.len() as u64),
+                                began.elapsed().as_secs_f64() * 1_000.0
+                            ));
+                        }
                         if let Some(c) = &mut self.course {
                             c.noted(by, &what, noted, false, s.now);
                         }
@@ -2739,6 +2767,7 @@ impl Returning {
                 let beside = self.inline.is_none();
                 self.course.get_or_insert_with(|| new_course(cfg, beside)).heard_kept(by, kept);
             }
+            ApartEvent::CantBuild { by, scripts } => self.cant_build.push((by, scripts)),
             ApartEvent::TooMany { what, .. } => self.fewer(&what, s.now),
             ApartEvent::DidntCome { by, what, later } => match what.ask {
                 ApartAsk::Noted { .. } => {
@@ -2861,6 +2890,15 @@ impl Returning {
         {
             let mut sign = |words: &[u8]| agree.carries()?.sign_given(words);
             let (word, bytes) = said(s.line, &what, holds, bytes, &mut sign);
+            if matches!((&what.ask, &word), (ApartAsk::Noted { .. }, Word::Here(_))) {
+                self.said.push(format!(
+                    "regions: {} gets this player's notes since frame {}, {} bytes, put together in {:.1} s",
+                    crate::leave::player(asker.0),
+                    what.from.0,
+                    bytes.len(),
+                    (s.now.0 - self.notes_since.0) as f64 / 1.0e9
+                ));
+            }
             self.is_told(asker.0, &what, None, s);
             self.counts.given += u64::from(matches!(word, Word::Here(_)));
             apart.give(s.line, asker, word, bytes);
@@ -2895,6 +2933,9 @@ impl Returning {
                 Ok((gathers, holds)) => {
                     // Nobody can plan before the notes are there, so those don't wait for a core that has nothing else to do.
                     let notes = matches!(what.ask, ApartAsk::Noted { .. });
+                    if notes {
+                        self.notes_since = s.now;
+                    }
                     let giving = if notes { &mut self.giving_notes } else { &mut self.giving };
                     giving.begin(asker, what, holds, gathers, !notes);
                 }
@@ -3699,7 +3740,7 @@ mod tests {
         let were = here.where_they_were(&now_of(A), Frame(250));
         let in_it = [16.0, 1_000.0, 2_000.0, 3_000.0, 4_000.0].map(|x| {
             let cell = at_x(x).cell(ORDINARY).expect("a cell");
-            were.present.iter().find(|(c, _)| *c == cell).map(|(_, s)| s.from.0)
+            were.passed.times(&cell).map(|s| s.from.0).min()
         });
         assert_eq!(in_it, [None, Some(250), Some(301), Some(401), Some(501)]);
         assert!(here.noted(Frame(250)).is_none(), "nobody is silent as far as its world knows, so it can't say yet");
