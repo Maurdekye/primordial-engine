@@ -1784,7 +1784,13 @@ author can stop finality, and the outcome is identical on every machine.
 
 1. **A commit is pending, not active.** `CommitScript` writes the new version into the asset's modules row as
    *pending* (V, hashes, declared components, the commit's frame `c`, its deadline, and **the voter list at `c`**,
-   snapshotted from the world's governance members; `q` comes from its length). It re-keys nothing yet. Every
+   snapshotted from the world's governance members; `q` comes from its length). It re-keys nothing yet.
+   **With regions, whoever hasn't been anywhere in the world since they were let in isn't in the list** (@engine-architect,
+   2026-12-30): they may never come in, and the others would wait for their build. Whoever has been there counts on, though their
+   game crashed or their line broke, or both sides of a cut could each start a version. A newcomer let in just before a cut may
+   be there for the other side only. So no more are left out than keeps this side's `q` and the `q` of all members together above
+   the number of members. **What stays open:** if each side let somebody in just before the cut, whom the other side hasn't
+   seen there, each may start a version [calculated: from 4 members on]. Every
    machine keeps running the current version. The re-key's limits (`RekeyBlocked`, `MAX_REKEY_ROWS`) are checked at
    the commit, which is refused as today, and again at `F` (item 3). Rulings on pe-world's points:
    @coordinator-opus, adopting @world-model. In M1 every member votes, and genesis checks it:

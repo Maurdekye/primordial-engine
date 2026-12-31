@@ -2015,6 +2015,10 @@ more. So one side goes on in the world of the other. `pe-app/way_out.rs`:
   way. They take in from there what the one who crashed did, with nobody asked, also if that one is in again as a newcomer by then: whoever joined them can't take it out any more. Without such a word an old game
   waits for an admin as ever, and a word that an admin has said and that has settled counts as ever, too. For whoever was sent out nothing changes by this. [V in the model: `what_somebody_did_who_crashed_goes_in_once_somebody_else_has_joined_them`]
 - **Nobody goes with nothing saved** (the user, 2026-12-28): every session has a lasting domain id, so versions are saved from the built-in rooms, from safe mode and from a home that a second game has open, too.
+- **Whoever is still joining is the one exception** (@engine-architect and @coordinator-opus, 2026-12-30). If they don't get in within five minutes ([`leap::OVER`]) they come in anew, and nothing is saved: they never had a whole world.
+  What they built on the way reaches the others and is there once they are in. What they only moved by hand meanwhile can be lost. [V: `what_somebody_built_on_the_way_in_is_there_after_they_come_in_anew`]
+- **What a saved version can be merged from later** is only kept once somebody is cut off. Whoever never was, but whose world lacks something and who can't get over to the others' within five minutes, has their version saved whole, but
+  without it. So it can't be merged later, and they aren't told that it can. [V: `whoever_never_gets_to_the_others_world_comes_in_anew`]
 - **Whoever is one with everybody lost nothing** (`way_out::Seen::only_behind`). They may be sent all the same, by the way out of a standstill, if their machine is minutes behind: in case 45 (`l45-1107c`) a player's return had been in for
   20 minutes, and they read that what they had done wasn't there, though all 30 things were. They read now that they fell too far behind, and that everything is still there. If their world is known to be another one, they read
   that instead, and where their version is saved (@chunks-reviewer). Whoever is apart from somebody, or whose own part has ended, reads the old line. [@engine-architect; not run yet: `whoever_is_one_with_all_and_goes_lost_nothing`,
@@ -2364,6 +2368,16 @@ that object's events that frame)`.
 
 Not built until WS-model's model v2 checks it [C 20:05Z, C8]. Sections 9.2-9.5 are the shape to model, made precise
 for it in r2 and r3 (coordinator).
+
+**The order of the stamps decides, in returns too [R, 2026-12-30].** The user, 09:49Z: in a return each action counts at its own stamp. At 09:51Z, verbatim: "when unsure, prefer the stamp
+ordering for merge priority". Replaced by it, wherever this chapter says so:
+- **past the window, what the present players saw wins** (the second half of an earlier ruling; its other half stays);
+- **a late action loses its effect on what others touched since** (for returns), and with it the put-backs of 9.3 and the difference between witnessed and unwitnessed entries: an earlier grab or edit that
+  comes in late counts, and a later one that doesn't fit any more is refused by the ordinary rules. Its author is told why.
+
+The game has never done it otherwise: a late action is applied at its stamp however late it arrives (agreement.md, "No entry is late"), a return runs the actions of both sides again in the order of their stamps
+(4.5k), and the first grab by stamp holds the thing (world-model.md 7.2). `merge.rs`, which has the put-backs, is called by its own tests alone. What a protected place or a right says is no matter of order and stays.
+Nor is this about two machines that come to something else with the same actions: for that there is 4.5h.
 
 ### 9.1 What the user asked for
 

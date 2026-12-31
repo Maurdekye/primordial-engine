@@ -52,7 +52,7 @@ impl Node {
             };
             // One an admin took out: what it did after that has no effect, and of what this member doesn't hold it can't
             // know the time. Were it asked for all the same, a world that has the kick could never be taken.
-            if let Some(first) = gone.filter(|seq| !self.after_a_kick(keys.get(&chain), author, *seq)) {
+            if let Some(first) = gone.filter(|seq| !self.after_a_kick(keys.get(&chain), author, *seq, heads)) {
                 let last = has.iter().filter(|r| r.0 == chain).map(|r| r.2).max().unwrap_or(last);
                 return Some(Lost { chain, author, first, last, theirs: to });
             }
@@ -126,20 +126,25 @@ impl Node {
         self.chain_keys().values().map(|k| (k.chain, 1, self.linked_seq(k))).filter(|r| r.2 > 0).collect()
     }
 
-    /// Whether an admin's kick that is known here, also one from below this node's base, took `author` out before the
+    /// Whether an admin's kick that is known here, also one from below this node's base, or that others report and the world with
+    /// `heads` has ([`pe_seams::Agreement::hear_of_members`]), took `author` out before the
     /// action at `seq`, for all this node can tell, and nobody let it in again since. An action that only the world this node
     /// began with (or took later) names, one from after the kick, can be from just before it: that one is taken for one after it.
-    fn after_a_kick(&self, key: Option<&ChainKey>, author: Option<MemberKey>, seq: u64) -> bool {
+    fn after_a_kick(&self, key: Option<&ChainKey>, author: Option<MemberKey>, seq: u64, heads: &[ChainHead]) -> bool {
         let Some(author) = author else { return false };
-        let table = self.fold.table_at(Frame(u64::MAX));
-        let admin = |k: &MemberKey| table.get(k).is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0);
+        // When they kicked: it counts whatever has become of them since.
+        let admin = |e: &SignedEntry| {
+            let of = self.fold.gov_at(e.entry.stamp).rights(&e.entry.author);
+            of.is_some_and(|r| r & pe_seams::ROLE_ADMIN != 0)
+        };
         let kicks = |e: &SignedEntry| {
             let r = Remove::of(e).flatten();
             r.is_some_and(|r| r.key == author && matches!(r.reason, RemoveReason::Admin | RemoveReason::Split))
         };
         let held = |k: &ChainKey| self.by_seq.get(k).into_iter().flat_map(|m| m.values());
-        let all = || self.by_seq.keys().flat_map(|k| held(k).filter_map(move |id| self.log.get(k, id)));
-        let Some(kick) = all().filter(|e| admin(&e.entry.author) && kicks(e)).map(|e| e.entry.stamp).max() else {
+        let here = || self.by_seq.keys().flat_map(|k| held(k).filter_map(move |id| self.log.get(k, id)));
+        let all = || here().chain(self.heard_of_in(heads));
+        let Some(kick) = all().filter(|e| kicks(e) && admin(e)).map(|e| e.entry.stamp).max() else {
             return false;
         };
         let back = |e: &SignedEntry| pe_seams::lets_in(e) == Some(author) && e.entry.stamp >= kick;
@@ -148,7 +153,13 @@ impl Node {
         let began_after = |k: &ChainKey| seq <= self.base_seq(k) && self.final_heads.at.frame > kick;
         let after = |k: &ChainKey| match self.path_high.get(k).and_then(|m| m.get(&seq)) {
             Some((_, high)) => *high >= kick,
-            None => began_after(k),
+            // It may have left memory: the log on disk says whether it was before the kick.
+            None => {
+                let mut reads = self.past_reads.get();
+                let after = began_after(k) || seq <= self.log.floor(k) && self.none_on_disk(k, seq, kick, &mut reads);
+                self.past_reads.set(reads);
+                after
+            }
         };
         !all().any(back) && key.is_some_and(after)
     }

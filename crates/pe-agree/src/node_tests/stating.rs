@@ -118,6 +118,92 @@ fn whoever_is_too_far_behind_to_state_a_frame_anew_holds_nobody_up() {
     assert_eq!(settled(&mut s), [Some(4); 3]);
 }
 
+/// The third states nothing any more, though all their actions come. The log can tell that from actions that are missing: without the third's statements the others would settle as far as they have stated, and
+/// without anybody else's, or with everybody's, no further. Red with the newest frame that doesn't fit named instead of the oldest, and with nobody left out.
+#[test]
+fn the_log_tells_who_has_stated_nothing_from_whose_actions_are_missing() {
+    let mut s = sim(3, 47);
+    s.run(1_400);
+    all_state(&mut s, &[0, 1, 2], G);
+    for f in 2..=4 {
+        all_state(&mut s, &[0, 1], f * G);
+    }
+    s.run(1_800);
+    assert_eq!(settled(&mut s), [Some(1); 3]);
+    let who = [0, 1, 2].map(|i| s.keys.key(i));
+    let far = s.nodes[0].how_far(Frame(4 * G), &Everywhere).expect("it states");
+    assert_eq!(far.first, Some((Frame(2 * G), vec![(who[2], "unstated")])), "the oldest");
+    let of = |i: usize| *far.of.iter().find(|x| x.0 == who[i]).expect("a member");
+    assert_eq!([0, 1, 2].map(|i| of(i).2), [Some(4), Some(4), Some(1)].map(|f| f.map(|f: u64| Frame(f * G))));
+    assert!([0, 1, 2].iter().all(|i| of(*i).1 >= Frame(4 * G)), "all actions are here: {far:?}");
+    let without = |but: &[usize]| {
+        let but: Vec<MemberKey> = but.iter().map(|i| who[*i]).collect();
+        far.without.iter().find(|x| x.0 == but).map(|x| x.1)
+    };
+    assert_eq!([without(&[]), without(&[0]), without(&[1])], [Some(None); 3], "the third is still waited for");
+    assert_eq!(without(&[2]), Some(Some(Frame(4 * G))));
+    assert_eq!(far.without.len(), 4, "only one is behind: {far:?}");
+}
+
+/// The third still loads the domain and says so each time. The other two settle on meanwhile. Once it is in, the frame below which it states nothing stays, though it stamps ever later ones, and from there on it is waited
+/// for. It states nothing of before, also if asked to. Red with only its actions promised: then its statements are waited for. Red with only these left out: then its actions are.
+#[test]
+fn nobody_waits_for_whoever_still_loads_and_everybody_does_from_then_on() {
+    let mut s = Sim::with(3, 37, |c| (c.state_every, c.parts_only) = (G, true));
+    // Nothing of it is stepped as long as there is no world, so it says of itself only that it stands at the beginning.
+    (s.every_ms[2], s.behind[2]) = (0, 1 << 40);
+    s.run(300);
+    let mut newest = vec![None; 3];
+    let settle = |s: &mut Sim, newest: &mut Vec<Option<u64>>| {
+        settled(s).into_iter().zip(newest.iter_mut()).for_each(|(now, was)| *was = now.or(*was));
+    };
+    let (mut loads, mut stated) = (Frame(0), 0);
+    // The last one is from 3 s: frame 180, which is one to be stated.
+    for ms in (350..=3_050).step_by(50) {
+        loads = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+        Agreement::loads_at(&mut s.nodes[2], loads);
+        while (stated + 1) * G < loads.0 {
+            stated += 1;
+            all_state(&mut s, &[0, 1], stated * G);
+        }
+        s.run(ms);
+        settle(&mut s, &mut newest);
+    }
+    let first = loads.next().0.div_ceil(G);
+    assert!(stated >= 8 && newest[..2].iter().all(|n| n.is_some_and(|n| n + 2 >= first)), "{newest:?} of {first}");
+    assert_eq!(newest[2], None, "it has no world yet");
+    let load = |s: &Sim| [0, 1, 2].map(|i| Agreement::loads(&s.nodes[0], &s.keys.key(i)));
+    assert_eq!(load(&s), [false, false, true]);
+    let early = fine(&s, 2, (first - 1) * G);
+    assert!(!s.nodes[2].states_at(early.frame) && !s.nodes[2].state(early, Heard::default()));
+    // Nor the very frame that it names: a tick later it would name one after it (@chunks-reviewer).
+    assert!(loads.0.is_multiple_of(G), "it tests nothing: {loads:?}");
+    let now = fine(&s, 2, loads.0);
+    assert!(!s.nodes[2].states_at(loads) && !s.nodes[2].state(now, Heard::default()));
+
+    // In now, and it plays.
+    (s.every_ms[2], s.behind[2]) = (50, 0);
+    s.run(4_000);
+    assert_eq!(load(&s), [false; 3], "it is in");
+    let now = s.clock.frame_at(HostTime(s.now)).expect("it runs").0 / G;
+    (stated + 1..now).for_each(|n| all_state(&mut s, &[0, 1], n * G));
+    s.run(4_200);
+    settle(&mut s, &mut newest);
+    assert!(now > first + 1 && newest[..2].iter().all(|n| *n == Some(first - 1)), "it is waited for: {newest:?}");
+    (first..now).for_each(|n| all_state(&mut s, &[2], n * G));
+    s.run(4_600);
+    settle(&mut s, &mut newest);
+    assert_eq!(newest, [Some(now - 1); 3]);
+    let far = s.nodes[2].own_next();
+    let counts = s.nodes[2].own_counts(far);
+    assert!(
+        counts.states == loads.next() && counts.next > loads,
+        "{:?} and {:?} of {loads:?}",
+        counts.states,
+        counts.next
+    );
+}
+
 /// Nobody states a frame it could still stamp something below, and nothing at all where it is off.
 #[test]
 fn a_frame_is_stated_only_once_it_is_past() {

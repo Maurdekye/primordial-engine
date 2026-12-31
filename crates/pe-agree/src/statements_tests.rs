@@ -2558,3 +2558,102 @@ fn whoever_fits_again_is_not_waited_for_alone() {
     state(&mut s, 7, false);
     assert!(others(&s) && !soon(&s));
 }
+
+/// (@chunks-reviewer) A and B are there, and C has loaded the domain and states from the first frame of a round on. B and C guess the same thing. What C states has reached A and not B yet. Whichever round it is
+/// and whoever has a version of it, no two say that theirs counts. Red with C left out for as long as nothing of theirs is here, in place of below the frame that they name: then B decides without them.
+#[test]
+fn whoever_has_not_heard_a_newcomer_yet_ends_no_guess_that_the_newcomer_ends() {
+    let thing = ObjectId::from_u128(7);
+    let versions: [&[(MemberKey, u64)]; 3] = [&[], &[(B, 5), (C, 5)], &[(A, 5), (B, 5), (C, 5)]];
+    let two_end_it = |by_frame: bool| {
+        let (mut twice, mut ends) = (0, 0);
+        for (copies, round) in versions.iter().flat_map(|v| (1..40u64).map(move |r| (*v, r))) {
+            let (first, last) = (2 * round, 2 * round + 1);
+            let says = |m: MemberKey, n: u64| {
+                let copies = copies.iter().filter(|(who, _)| *who == m).map(|(_, f)| (thing, Frame(*f))).collect();
+                Stated { open: (m != A).then_some(thing).into_iter().collect(), copies, ..fine(m, n * G) }
+            };
+            let ours = |me: MemberKey| {
+                let mut s = Statements::new(me, G);
+                if by_frame {
+                    s.states_from(C, Frame(first * G));
+                }
+                for (n, m) in (1..=last).flat_map(|n| ALL.map(|m| (n, m))) {
+                    let is_said = (m != C || n >= first) && (m, me) != (C, B);
+                    match m == me {
+                        _ if !is_said => {}
+                        true => assert!(s.own(says(m, n), Heard::default(), Frame(n * G)).is_some()),
+                        false => assert_eq!(s.take(&said(m, n, says(m, n)), Frame(n * G)), Taken::Kept),
+                    }
+                }
+                let silent = if !by_frame && me == B { [C].into() } else { none() };
+                let (round, now) = (Round::of(Frame(first * G), 2 * G), Frame(last * G));
+                !s.is_ours_to_say(round, now, |_| ALL.to_vec(), &silent, &nobodys).is_empty()
+                    || !s.newest_copies(round, now, |_| ALL.to_vec(), &silent, &nobodys).is_empty()
+            };
+            let who: Vec<_> = ALL.into_iter().filter(|m| ours(*m)).collect();
+            (twice, ends) = (twice + u32::from(who.len() > 1), ends + u32::from(!who.is_empty()));
+        }
+        (twice, ends)
+    };
+    let (by_what_came, by_frame) = (two_end_it(false), two_end_it(true));
+    println!(
+        "two end it, of those in which somebody does: {by_what_came:?} by what has come, {by_frame:?} by the frame"
+    );
+    assert!(by_what_came.0 > 0, "it tests nothing");
+    assert_eq!(by_frame.0, 0);
+    assert!(by_frame.1 > 0, "nobody ever ends it");
+}
+
+/// Nobody waits for a newcomer's statement of a frame before the one from which on they state, and they are waited for from there on. The newcomer settles nothing without their own. What they name never goes back.
+#[test]
+fn a_newcomer_is_waited_for_from_the_frame_they_name() {
+    let of = |me: MemberKey, from: u64| {
+        let mut s = Statements::new(me, G);
+        for (n, m) in (1..=6u64).flat_map(|n| [A, B].map(|m| (n, m))) {
+            match m == me {
+                true => assert!(s.own(fine(m, n * G), Heard::default(), Frame(n * G)).is_some()),
+                false => assert_eq!(s.take(&said(m, n, fine(m, n * G)), Frame(n * G)), Taken::Kept),
+            }
+        }
+        assert_eq!(settle(&mut s, 6 * G), None, "nobody knows yet");
+        s.states_from(C, Frame(from * G));
+        s.states_from(C, Frame(G));
+        s
+    };
+    let mut a = of(A, 4);
+    assert_eq!(settle(&mut a, 6 * G), Some(3 * G));
+    assert_eq!(waits(&a, 4 * G), [Wait::Unstated(C)]);
+    a.states_from(C, Frame(5 * G));
+    assert_eq!(settle(&mut a, 6 * G), Some(4 * G));
+    assert_eq!(a.take(&said(C, 1, fine(C, 5 * G)), Frame(6 * G)), Taken::Kept);
+    assert_eq!(settle(&mut a, 6 * G), Some(5 * G));
+
+    let mut c = of(C, 4);
+    assert_eq!(settle(&mut c, 6 * G), None);
+    let alone = |s: &Statements| s.fits_but_for(&[C].into(), |_| ALL.to_vec(), &Away::default()).is_some();
+    assert!(alone(&c), "from the fourth on the others wait for it");
+    c.states_from(C, Frame(7 * G));
+    assert!(!alone(&c), "nobody waits for it yet");
+}
+
+/// (@chunks-reviewer) Two leave together, and one of them still loaded the domain, so they never stated anything. The other one's part goes on up to where their statements fit. Red with every frame skipped that the one who loaded hasn't stated:
+/// then what the other did in their last seconds is lost.
+#[test]
+fn whoever_leaves_together_with_one_who_loads_keeps_what_they_did() {
+    let mut s = Statements::new(A, G);
+    for n in 1..=6 {
+        assert!(s.own(fine(A, n * G), Heard::default(), Frame(n * G)).is_some());
+        assert_eq!(s.take(&said(B, n, fine(B, n * G)), Frame(n * G)), Taken::Kept);
+    }
+    let fits = |s: &Statements| {
+        let p = s.parted(&B, None, &[C], &none(), &Ends::default(), &Away::default());
+        p.expect("all of mine is stated").fits
+    };
+    assert_eq!(fits(&s), Frame(0), "nobody knows yet that C loads");
+    // From the frame that C names on they count, and there nothing of theirs is here.
+    s.states_from(C, Frame(5 * G));
+    assert_eq!(fits(&s), Frame(4 * G));
+    s.states_from(C, Frame(7 * G));
+    assert_eq!(fits(&s), Frame(6 * G));
+}

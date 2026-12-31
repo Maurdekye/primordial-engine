@@ -747,7 +747,8 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   state, its simulation from E to the present, and its first vote. A plays on its predictions meanwhile; its own
   entries wait for B, and its hand entries pause once pe-agree's backlog holds them (section 3, step 2), as with a
   stalled link [I]. The join fails at A (@design-reviewer's Low 1):
-  - at once when B's link closes before that cut: B gave up and quit, or crashed and its link idled out;
+  - at once when B's link closes before the `Admit`, and after it by B's silence ("Once B is admitted", below): B gave up and quit,
+    or crashed and its link idled out;
   - or when the join takes no step for `T_join` (30 s, a stated setting). Its steps are the `Admit`, `JoinStart`
     sent, `JoinImported` (a pe-app message on the Protocol lane that B sends when pe-diverge reports `Joined`) and
     that first final cut. Each starts the time again, so the fetch and the catch-up each get a whole `T_join`.
@@ -768,6 +769,30 @@ therefore writes the `Admit` only once B has shown it can start (@design-reviewe
   `an_admit_waits_quietly_then_says_whom_for_and_goes_once_nobody_is_awaited`; crate::sim's
   `a_join_into_a_live_session_goes_within_the_grace_and_says_nothing` and
   `a_join_waits_for_a_dark_member_says_so_once_and_goes_once_it_is_back`, three members with real nodes].
+
+  Once B is admitted, B's silence counts only while nobody else is silent (@coordinator-opus's ruling, 2026-12-25). Else A may be
+  cut off itself, alone or with others, and B play on with the rest: A hears the same either way. So:
+  - Somebody else is a member this game heard in the 5 s before the `Admit` came or at any time since. They are silent when
+    they weren't heard for 5 s. Another joiner who hasn't finished counts only if B and they fell silent at the same moment.
+  - The time starts again once whoever was silent is heard or has left.
+  - B's link closing removes B only once B wasn't heard for 10 s, by any path: in a cut B's last word can come a moment before
+    the others', and they have to count as silent first. B has finished joining once a frame signature of
+    B's from after the `Admit` is here, too: `JoinImported` can be lost with the link. With regions nobody signs whole frames,
+    and what B has stated of its part counts instead.
+  - Only B's removal waits for somebody else who is silent. Once B wasn't heard for `T_join`, the join holds back neither script
+    commits nor A's own `Leave`. If B comes back later, it gets those scripts as anybody does who was away.
+  - If A has left or been taken out, any present admin's game removes a joiner it has heard nothing of for 35 s, by the same
+    rule. As long as A is a member, silent or not, B is A's to judge.
+
+  **What stays open:** if A's game crashes and never comes back, a joiner who is stuck stays a member too, until A is let go. Two
+  joiners whose games crash within the same 5 s look like a cut, too: they stay until one of them comes back. With regions nobody
+  waits for them meanwhile: what settles leaves out whoever isn't heard, and a new script version doesn't count who never got in
+  (logic.md 6.2a). They take a place in the session. Without regions, what settles waits for them.
+  And with only A and B there, a B who finished at the very
+  moment of a cut is removed; B was playing alone then.
+  [V, tests: crate::join `who_is_cut_off_removes_no_joiner_alone_or_with_others`, `who_let_a_joiner_in_and_is_cut_off_does_not_remove_them`,
+  `a_joiner_heard_last_a_moment_before_the_others_is_no_quitter`, `a_joiner_who_is_not_heard_holds_up_no_scripts_and_no_leave_for_long`;
+  crate::sim `whoever_plays_has_joined_though_their_word_of_it_was_lost`]
 
   A join that fails after its `Admit` ends with the joiner's removal, which A writes: a kick, or a departure where the
   joiner cancelled. After a kick A's console says "<player> couldn't finish joining and was removed; they can try
@@ -1037,6 +1062,10 @@ with @fable-reviewer's refinements, and):
      - Two machines' logs match by `line`, `height` and `frame`, not by `t`: the self-test checker reads both, and
        at every cut both logged the roots must be equal and `agreed`; it counts the heights only one logged as
        skipped.
+     - **How far settling is** goes in the same file, once a second (`parts`). While it is more than ten seconds behind, a `late` line every five seconds tells the wait for statements from the one for
+       actions: the oldest step that doesn't settle with all it lacks, up to where each player's actions are here, the newest step each has stated, and up to where the others fit without each of
+       them. It is for measuring what settling without the statements of whoever isn't through would bring (the format is in `cutlog.rs`).
+       Every five seconds a `came` line says how old each other player's actions were as they came, those that name a place by themselves: whoever has none of these places gets them only once their author's world has stepped them.
      - **Rollbacks** go in the same file (1.11; @coordinator-opus), so the self-test checker reads
        them beside the cuts: `rollback t=<s> to=<frame> depth=<n> present=<frame> changed=<frame>|- replay=<frame>|-
        at=[<author 8 hex>:<class>:<seq>,...] voided=[<author 8 hex>:<reason>,...]`.
@@ -1723,10 +1752,15 @@ the user's rulings, 11-27; @coordinator-opus).
   domain while it is open. The first press opens the version and says how many things would come back and how many would go. Held until
   it fills, it keeps how the place is now as a version too, and only then the first portion is signed (world-model.md 7.8c). The page
   says how many things are back, and its button stops it between two portions. Whatever ends it halfway, pressing again does the rest. An
-  admin who is too far away from the place reads that at the first press.
+  admin who is too far away from the place reads that at the first press. It waits for no other player: the page says that it is back once the
+  last portion is there, and other versions can be looked at and put back from then on. What the others refuse after that comes once
+  more by itself, and what is missing in the end is a line on the screen.
   [V `a_place_comes_back_in_portions_and_can_go_forward_again`, `what_ends_halfway_goes_on_with_another_press`,
   `what_moves_after_it_came_back_isn_t_brought_again`, `it_can_be_stopped`,
-  `nothing_is_signed_without_keeping_how_it_is`]
+  `nothing_is_signed_without_keeping_how_it_is`, `it_goes_on_while_nothing_settles`, `what_is_refused_after_all_comes_once_more`,
+  `what_is_refused_twice_after_all_is_named`, `all_of_it_is_looked_at_though_somebody_has_crashed`,
+  `what_the_others_world_lacks_is_named_after_going_over`, `what_others_changed_before_it_settled_stays`,
+  `a_later_press_counts_for_what_the_first_one_left_open`]
 - **Where only a part of a domain is loaded,** Keep, Take out and saving as a file work for whatever is here with all its parts
   (world-model.md 2.5). Otherwise the page says "Not all of the House is here. Go closer and try again.", or, of a guess, "The
   House may still change. Try again in a moment." If more can stand loose on it than what came along, or a material isn't here, the

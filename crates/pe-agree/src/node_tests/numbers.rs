@@ -257,6 +257,72 @@ fn an_entry_that_names_a_place_goes_only_to_those_it_is_said_to_concern() {
     assert_eq!([missing(&s, 1, 0), missing(&s, 2, 0)], [0, 0]);
 }
 
+/// The log can tell how old an action was as it came: one that names a place comes once it is said who has it or needs it, here two seconds late, and one that names none at once. Its latest stamp counts though its author hasn't said that
+/// all up to there was sent. Red with the two kinds counted together.
+#[test]
+fn how_old_an_action_is_as_it_comes_is_counted_for_those_that_name_a_place_by_themselves() {
+    let mut s = Sim::with(2, 68, |c| (c.state_every, c.parts_only) = (18, true));
+    s.every_ms = vec![0; 2];
+    s.run(2_000);
+    assert!(s.nodes[1].take_came().is_empty(), "nobody has asked before");
+    let one = s.keys.key(1);
+    let act = |s: &mut Sim, places: Vec<Before>| {
+        let stamp = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+        let e = s.builders[0].next_at(Class::Input, stamp, Bytes::from_static(b"act"), places);
+        let e = s.nodes[0].submit(e).expect("its own").entry;
+        (e.stamp, ActAt { author: e.author, chain: e.chain, seq: e.seq })
+    };
+    // A chain's first goes to everybody, whatever it names.
+    act(&mut s, vec![]);
+    s.run(2_500);
+    s.nodes[1].take_came();
+    let (at, placed) = act(&mut s, vec![Before { place: 3, last: 0 }]);
+    let (none_at, _) = act(&mut s, vec![]);
+    s.run(4_500);
+    // Two seconds later its author's world has come to it.
+    s.nodes[0].send_act(&placed, &[one]);
+    s.run(5_000);
+    let came = s.nodes[1].take_came();
+    let [c] = &came[..] else { panic!("{came:?}") };
+    assert_eq!((c.who, c.placed.newest, c.others.newest), (s.keys.key(0), Some(at), Some(none_at)));
+    let ([late], [soon]) = (&c.placed.ages[..], &c.others.ages[..]) else { panic!("{c:?}") };
+    assert!((118..150).contains(late) && *soon < 30, "{c:?}");
+    let again = s.nodes[1].take_came();
+    assert!(again[0].placed.ages.is_empty() && again[0].placed.newest == Some(at), "{again:?}");
+}
+
+/// The log counts how old an action was only as it comes the first time, also while one from before it is still missing. Red with each counted that comes, and with those not
+/// known for here that came past a missing one.
+#[test]
+fn an_action_that_comes_twice_is_counted_once() {
+    let mut s = Sim::with(2, 69, |c| (c.state_every, c.parts_only) = (18, true));
+    s.every_ms = vec![0; 2];
+    s.run(2_000);
+    let (zero, one) = (s.keys.key(0), s.keys.key(1));
+    let act = |s: &mut Sim| {
+        let stamp = s.clock.frame_at(HostTime(s.now)).expect("it runs");
+        let e = s.builders[0].next_at(Class::Input, stamp, Bytes::from_static(b"act"), vec![]);
+        s.nodes[0].submit(e).expect("its own");
+        let (pair, n, e) = s.nodes[0].last_given(&one);
+        (n, encode(&Wire::Numbered { author: zero, to: one, pair, entries: vec![(n, e)], named: vec![] }))
+    };
+    act(&mut s);
+    s.run(2_300);
+    s.nodes[1].take_came();
+    // From here on nothing gets there but what this test brings.
+    s.loss = Some((1, 1_000));
+    let (before, after) = (act(&mut s), act(&mut s));
+    assert_eq!(after.0, before.0 + 1);
+    s.run(2_400);
+    let at = HostTime(s.now);
+    let mut counted = |bytes: &[u8]| {
+        assert_eq!(s.nodes[1].receive(zero, Lane::Action, bytes, at), Ok(()));
+        s.nodes[1].take_came().iter().map(|c| c.others.ages.len()).sum::<usize>()
+    };
+    let came = [&after, &after, &before, &before, &after].map(|(_, bytes)| counted(bytes));
+    assert_eq!(came, [1, 0, 1, 0, 0]);
+}
+
 /// To whom an entry goes that names a place is said some frames after its own, once that frame is stepped. Until then nobody hears that all from before a later frame was sent
 /// to them: whoever puts two sides together waits for that, and would do it without the last frames. Once it is said, it goes on, also for somebody whom the entry
 /// doesn't concern. Red with the counts going up to the next frame to be stamped.

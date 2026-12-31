@@ -153,6 +153,10 @@ fn a_voter_builds_checks_loads_and_attests_once() {
         let again = b.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
         assert!(again.loaded.is_empty() && again.attest.is_empty() && again.failed.is_empty(), "{again:?}");
         assert_eq!(*told.lock().unwrap(), [false]);
+        // Somebody who came in meanwhile isn't a voter: they have it ready for when it starts, and say nothing of it.
+        let mut late = Attester::new(TestKeys::new(6, 1).key(0));
+        let pass = late.pass(w.pending(), w.modules(), blob_of(&w), &builder, &inbox);
+        assert_eq!((pass.loaded, pass.attest.len(), pass.failures.len()), (vec![(lamp(), v())], 0, 0));
     });
 }
 

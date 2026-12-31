@@ -1627,10 +1627,34 @@ impl World {
         }
     }
 
+    /// Who has to build a new version of a script by `author` (logic.md 6.2a item 1), in key order: every member, but where only
+    /// what is near somebody runs, not who hasn't been anywhere since they were let in ([`Presences::known`]). Such a one may
+    /// never come in, and the others would wait for a build of theirs. Who was here and isn't heard any more counts on, or both
+    /// sides of a cut could start a version of their own.
+    ///
+    /// Of a newcomer who was let in just before a cut, the other side may know that they are here. So only as many are left out
+    /// as still leave no room for a quorum there: as many as answer here, and a quorum of all, are more than there are.
+    ///
+    /// [`Presences::known`]: pe_seams::presence::Presences::known
+    fn script_voters(&self, author: &MemberKey) -> Vec<MemberKey> {
+        let mut voters: Vec<MemberKey> = self.members.keys().copied().collect();
+        if !self.has_ranges() {
+            return voters;
+        }
+        let (all, all_of_them) = (voters.len(), crate::script::quorum(voters.len()));
+        let at = &self.present.at;
+        for k in self.members.keys().filter(|k| *k != author && !at.known(k)) {
+            if crate::script::quorum(voters.len() - 1) + all_of_them > all {
+                voters.retain(|v| v != k);
+            }
+        }
+        voters
+    }
+
     /// `CommitScript` (7.9, logic.md 6.2a): the stamp, the base, the version's components and the re-key's limits,
-    /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, and the
-    /// commit is its author's attestation if the author is one. A local script's version waits for nobody (logic.md 7.5):
-    /// it replaces the current one here, re-key and all, from this frame on.
+    /// then the asset's pending commit, which re-keys nothing yet. The voters are the governance members now, less who hasn't
+    /// been here yet ([`Self::script_voters`]), and the commit is its author's attestation if the author is one. A local script's
+    /// version waits for nobody (logic.md 7.5): it replaces the current one here, re-key and all, from this frame on.
     fn op_commit(
         &mut self,
         cx: &mut Cx,
@@ -1698,7 +1722,7 @@ impl World {
             }
             return Ok(());
         }
-        let voters: Vec<MemberKey> = self.members.keys().copied().collect();
+        let voters = self.script_voters(&cx.author);
         let attested = if voters.contains(&cx.author) { vec![(cx.author, cx.frame)] } else { Vec::new() };
         let deadline = Frame(cx.frame.0.saturating_add(attest_window(new.source.len, self.rate.hz())));
         let pending = PendingCommit {

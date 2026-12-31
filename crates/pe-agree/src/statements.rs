@@ -322,6 +322,8 @@ pub struct Statements {
     ends: Ends,
     /// (Step 4) Who counts again once a statement of theirs fits. The others settle without them, so theirs come too late for that.
     looked_for: BTreeSet<MemberKey>,
+    /// Below which frame each of them states nothing, by their own word ([`Self::states_from`]).
+    from: BTreeMap<MemberKey, Frame>,
     boot: u32,
     signed: u32,
 }
@@ -355,6 +357,7 @@ impl Statements {
             passed_over: Vec::new(),
             ends: Ends::default(),
             looked_for: BTreeSet::new(),
+            from: BTreeMap::new(),
             boot: 0,
             signed: 0,
         }
@@ -512,6 +515,32 @@ impl Statements {
     /// Who doesn't count now and will again once their statement fits.
     pub fn look_for(&mut self, who: BTreeSet<MemberKey>) {
         self.looked_for = who;
+    }
+
+    /// `who` states nothing below `from`: they were still loading the domain then. So nobody waits for their statement of any frame before that, or compares it, and they have no part in whose version of a
+    /// guess counts there. That goes by the frame, not by whose statements are here: else somebody who hasn't got their first one yet would decide without them what they decide with themselves, and each
+    /// would end the guess with their own version (@chunks-reviewer). Whoever doesn't know it yet waits for them. It never goes back.
+    pub fn states_from(&mut self, who: MemberKey, from: Frame) {
+        let was = self.from.entry(who).or_default();
+        if *was < from {
+            self.changed.extend(self.held.range(*was..from).map(|(f, _)| *f));
+            *was = from;
+        }
+    }
+
+    /// The same of this member.
+    pub fn own_from(&self) -> Frame {
+        self.from.get(&self.me).copied().unwrap_or_default()
+    }
+
+    /// Whether nobody waits for what `m` states of `f`. This member's own is always needed.
+    fn leaves_out(&self, m: &MemberKey, f: Frame, silent: &BTreeSet<MemberKey>) -> bool {
+        silent.contains(m) || *m != self.me && self.has_loaded(m, f)
+    }
+
+    /// Whether `m` states nothing at `f`, by their own word: they still loaded the domain then.
+    fn has_loaded(&self, m: &MemberKey, f: Frame) -> bool {
+        self.from.get(m).is_some_and(|from| f < *from)
     }
 
     /// Whether a statement of `signer`'s for `frame`, which is settled, is taken all the same.
@@ -1014,7 +1043,7 @@ impl Statements {
             after.take(FITS_AGAIN).take_while(fits).count() == FITS_AGAIN
         });
         for (e, of) in self.held.range(..f).rev().take_while(|(e, _)| settled.is_none_or(|s| **e > s)) {
-            let then: Vec<MemberKey> = counts(*e).into_iter().filter(|m| !silent.contains(m)).collect();
+            let then: Vec<MemberKey> = counts(*e).into_iter().filter(|m| !self.leaves_out(m, *e, silent)).collect();
             let between =
                 |m: &MemberKey| self.ends.of(m).iter().any(|g| g.last >= *e && g.again.is_some_and(|a| a <= f));
             gone.extend(then.iter().filter(|m| !now.contains(*m) || between(m)).copied());
@@ -1093,7 +1122,7 @@ impl Statements {
         }
         let of = self.held.get(&frame);
         let mut all: Vec<(MemberKey, &Stated)> = Vec::with_capacity(counts.len());
-        for m in counts.iter().filter(|m| !silent.contains(m)) {
+        for m in counts.iter().filter(|m| !self.leaves_out(m, frame, silent)) {
             match of.and_then(|of| of.get(m)) {
                 Some(h) => all.push((*m, &*h.stated)),
                 None => out.push(Wait::Unstated(*m)),
@@ -1125,7 +1154,7 @@ impl Statements {
         let mut out = Vec::new();
         for (f, of) in self.held.range(..=complete) {
             let Some(mine) = of.get(&self.me).map(|h| &*h.stated).filter(|s| !s.open.is_empty()) else { continue };
-            let others = counts(*f).into_iter().filter(|m| *m != self.me && !silent.contains(m));
+            let others = counts(*f).into_iter().filter(|m| *m != self.me && !self.leaves_out(m, *f, silent));
             let Some(others) = others.map(|m| Some((m, &*of.get(&m)?.stated))).collect::<Option<Vec<_>>>() else {
                 continue;
             };
@@ -1204,7 +1233,7 @@ impl Statements {
             return None;
         }
         let is_common = |(f, of): &(&Frame, &BTreeMap<MemberKey, Held>)| {
-            counts(**f).iter().all(|m| silent.contains(m) || of.contains_key(m))
+            counts(**f).iter().all(|m| self.leaves_out(m, **f, silent) || of.contains_key(m))
         };
         let common = self.held.iter().rev().find(is_common).map(|(f, _)| *f);
         let mut out = Undecided { round: round.from, common, ..Undecided::default() };
@@ -1313,7 +1342,7 @@ impl Statements {
         silent: &BTreeSet<MemberKey>,
     ) -> bool {
         let Some(first) = round.from.0.checked_sub(BY_VERSION * round.len) else { return true };
-        let there = counts(round.from).into_iter().filter(|m| !silent.contains(m));
+        let there = counts(round.from).into_iter().filter(|m| !self.leaves_out(m, round.from, silent));
         let of = self.held.get(&round.from);
         there.filter_map(|m| of?.get(&m)).any(|h| h.stated.settled.0 >= first)
     }
@@ -1331,7 +1360,7 @@ impl Statements {
         let step = usize::try_from(self.every).unwrap_or(usize::MAX);
         let frames = (first.next_multiple_of(self.every)..from.0).step_by(step).filter(|f| *f > 0).map(Frame);
         let of = |f: Frame| {
-            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !silent.contains(m)).collect();
+            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
             let of = self.held.get(&f);
             let stated: Vec<&Stated> = there.iter().filter_map(|m| Some(&*of?.get(m)?.stated)).collect();
             let is_all = !there.is_empty() && stated.len() == there.len();
@@ -1386,10 +1415,11 @@ impl Statements {
                 if f.0 == 0 {
                     continue;
                 }
-                stops(f, unstated(counts(f), silent, None));
+                let there = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
+                stops(f, unstated(there, silent, None));
                 break;
             };
-            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !silent.contains(m)).collect();
+            let there: Vec<MemberKey> = counts(f).into_iter().filter(|m| !self.leaves_out(m, f, silent)).collect();
             // With something of a frame still on its way another one may turn out to be the first, also if nobody guesses anything in the rest of it.
             let Some(all) = there.iter().map(|m| Some((*m, &*of.get(m)?.stated))).collect::<Option<Vec<_>>>() else {
                 stops(f, unstated(there, silent, Some(of)));
@@ -1479,7 +1509,9 @@ impl Statements {
         for (&f, of) in self.held.range((Excluded(last), Unbounded)) {
             let there = counts(f);
             since.extend(
-                of.iter().filter(|(m, _)| there.contains(m) && !silent.contains(m)).map(|(m, h)| (*m, &*h.stated)),
+                of.iter()
+                    .filter(|(m, _)| there.contains(m) && !self.leaves_out(m, f, silent))
+                    .map(|(m, h)| (*m, &*h.stated)),
             );
         }
         said.retain(|x, _| since.values().all(|s| s.vouched.binary_search(x).is_err()));
@@ -1501,6 +1533,20 @@ impl Statements {
         open.find_map(|&f| Some((f, self.waits(f, complete, &counts(f), silent, ranges))).filter(|w| !w.1.is_empty()))
     }
 
+    /// The same of the oldest frame.
+    pub fn first_held_up(
+        &self,
+        before: Frame,
+        complete: Frame,
+        counts: impl Fn(Frame) -> Vec<MemberKey>,
+        silent: &BTreeSet<MemberKey>,
+        ranges: &dyn Ranges,
+    ) -> Option<(Frame, Vec<Wait>)> {
+        let open = self.held.keys().skip_while(|f| self.settled.is_some_and(|s| **f <= s));
+        let mut open = open.take_while(|f| **f < before);
+        open.find_map(|&f| Some((f, self.waits(f, complete, &counts(f), silent, ranges))).filter(|w| !w.1.is_empty()))
+    }
+
     /// The newest frame after what has settled at which this member counts and all others who do but `but` have stated the same, and miss nothing: as far as they could settle without those. `None` if there is none. Which actions are here says nothing: they have settled what they need for it themselves.
     pub fn fits_but_for(
         &self,
@@ -1508,7 +1554,9 @@ impl Statements {
         counts: impl Fn(Frame) -> Vec<MemberKey>,
         ranges: &dyn Ranges,
     ) -> Option<Frame> {
-        self.others_fit(but, |f| Some(counts(f)).filter(|all| all.contains(&self.me)).unwrap_or_default(), ranges)
+        // Where this member states nothing nobody waits for it.
+        let waits_for_me = |f: Frame, all: &Vec<MemberKey>| f >= self.own_from() && all.contains(&self.me);
+        self.others_fit(but, |f| Some(counts(f)).filter(|all| waits_for_me(f, all)).unwrap_or_default(), ranges)
     }
 
     /// Whether everything fits again, this member's too, and only has to do so for a while yet: at the newest frame that all who count have stated, and at no more than [`FITS_AGAIN`] in a row, with one for what is still
@@ -1528,7 +1576,8 @@ impl Statements {
         let open = self.held.iter().rev().take_while(|(f, _)| self.settled.is_none_or(|s| **f > s));
         let open = open.map(|(f, of)| (*f, of, counts(*f)));
         // The newest are mostly stated by some alone.
-        let stated = open.skip_while(|(_, of, all)| all.iter().any(|m| !silent.contains(m) && !of.contains_key(m)));
+        let stated =
+            open.skip_while(|(f, of, all)| all.iter().any(|m| !self.leaves_out(m, *f, silent) && !of.contains_key(m)));
         let mut fit = stated
             .take_while(|(f, _, all)| all.contains(&self.me) && self.waits(*f, *f, all, silent, ranges).is_empty())
             .map(|(f, ..)| f);
@@ -1623,7 +1672,9 @@ impl Statements {
             let is_open = |m: &MemberKey, h: &Held| !self.is_final(m, *f, h);
             let both_open = |m: &MemberKey| is_open(gone, theirs) && of.get(m).is_some_and(|h| is_open(m, h));
             let theirs = (*gone, &*theirs.stated);
-            let beside = others.iter().filter(|m| *m != gone && ends.counts(m, *f)).chain([&self.me]);
+            // Whoever still loaded the domain then has stated nothing there, and never will (@chunks-reviewer).
+            let there = |m: &&MemberKey| *m != gone && ends.counts(m, *f) && !self.has_loaded(m, *f);
+            let beside = others.iter().filter(there).chain([&self.me]);
             let beside: Vec<_> = beside.map(|m| Some((*m, &*of.get(m)?.stated))).collect();
             if beside.iter().flatten().any(|b| both_open(&b.0) && differ(*b, theirs)) {
                 break;

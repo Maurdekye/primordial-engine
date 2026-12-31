@@ -30,6 +30,8 @@
 //! ```text
 //! settled t=<s> frame=<n> present=<n>
 //! parts t=<s> frame=<n> present=<n> silent=<n> waits=<16 hex>:<why>,...|-
+//! late t=<s> frame=<n> present=<n> first=<n>|- waits=<16 hex>:<why>,...|- of=<16 hex>:<n>:<n>|-,... without=<16 hex>+...|nobody:<n>|-,... us=<n>
+//! came t=<s> present=<n> of=<16 hex>:<n>|-:<how many>:<ms>:<ms>:<ms>/<n>|-:<how many>:<ms>:<ms>:<ms>,...|-
 //! pair t=<s> peer=<16 hex> state=<InStep|CatchingUp|Desynced|Unknown>
 //! note t=<s> text=<the settling line, or ->
 //! ```
@@ -39,6 +41,13 @@
 //!   `peer` is the other member's key's first 8 bytes in hex.
 //! - `parts` (a world of which everybody has a part, instead of `settled`): once a second, up to where its parts are known to
 //!   fit (agreement.md 3b), how many members the others go on without, and whom it waits for and why, or `-`.
+//! - `late` (the same worlds): every five seconds while settling is more than ten seconds behind, what tells the wait for statements from the one for actions
+//!   ([`pe_seams::statement::HowFar`]). `first` is the oldest step that doesn't settle, with all it lacks. `of` names each player with up to where their actions are here, and the newest step they have
+//!   stated. `without` says up to where the others fit without somebody. So settling without the statements of X would get to the lowest of `without=X` and all in `of`, and what is left from there to the
+//!   present is the wait for actions. An upper bound: an earlier step at which two differ can still hold it up, and so can what the others guess and X might know better. `us` is what the look cost.
+//! - `came` (the same worlds): every five seconds, how old each other player's actions were as they came ([`pe_seams::statement::Came`]): first those that name a place, and after the `/` the others.
+//!   Of each the latest stamp that is really here, how many came, and how old they were in the middle, at nine of ten, and at most. A player whose PC is behind says only as far as their own world has come that
+//!   all up to there was sent (`of` in the `late` line): that `came` names later stamps shows that the actions were here and only the word was missing.
 //! - `note`: the settling line on the status ("Changes aren't settling: waiting on ...", crate::settling) when it
 //!   changes, `-` when it goes away.
 //!
@@ -200,6 +209,55 @@ impl CutLog {
         let waits = if waits.is_empty() { "-".to_string() } else { waits.join(",") };
         let at = format!("frame={} present={}", frame.0, present.0);
         let wrote = writeln!(self.out, "parts t={t:.3} {at} silent={silent} waits={waits}");
+        self.wrote(now, wrote.is_ok());
+    }
+
+    /// How old the others' actions were as they came, at `hz` frames a second.
+    pub fn came(&mut self, now: HostTime, present: pe_seams::Frame, hz: u64, all: &[pe_seams::statement::Came]) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let so = |c: &pe_seams::statement::CameSo| {
+            let newest = c.newest.map_or_else(|| "-".to_string(), |f| f.0.to_string());
+            let last = c.ages.len().saturating_sub(1);
+            let ms = |of_ten: usize| c.ages.get(last * of_ten / 10).map_or(0, |n| n * 1_000 / hz.max(1) as i64);
+            format!("{newest}:{}:{}:{}:{}", c.ages.len(), ms(5), ms(9), ms(10))
+        };
+        let one = |c: &pe_seams::statement::Came| {
+            let who: String = c.who.0[..8].iter().map(|b| format!("{b:02x}")).collect();
+            format!("{who}:{}/{}", so(&c.placed), so(&c.others))
+        };
+        let of = if all.is_empty() { "-".to_string() } else { all.iter().map(one).collect::<Vec<_>>().join(",") };
+        let wrote = writeln!(self.out, "came t={t:.3} present={} of={of}", present.0);
+        self.wrote(now, wrote.is_ok());
+    }
+
+    /// How far actions and statements are, each by itself. `us`: how long it took to find out.
+    pub fn late(
+        &mut self,
+        now: HostTime,
+        [frame, present]: [pe_seams::Frame; 2],
+        far: &pe_seams::statement::HowFar,
+        us: u64,
+    ) {
+        let t = now.0.saturating_sub(self.opened.0) as f64 / 1e9;
+        let hex = |m: &pe_seams::MemberKey| m.0[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let list = |all: Vec<String>| if all.is_empty() { "-".to_string() } else { all.join(",") };
+        let at = |f: Option<pe_seams::Frame>| f.map_or_else(|| "-".to_string(), |f| f.0.to_string());
+        let first = far.first.as_ref();
+        let waits = list(first.into_iter().flat_map(|w| &w.1).map(|(m, why)| format!("{}:{why}", hex(m))).collect());
+        let of =
+            list(far.of.iter().map(|(m, acts, stated)| format!("{}:{}:{}", hex(m), acts.0, at(*stated))).collect());
+        let names = |but: &[pe_seams::MemberKey]| match but {
+            [] => "nobody".to_string(),
+            all => all.iter().map(hex).collect::<Vec<_>>().join("+"),
+        };
+        let without = list(far.without.iter().map(|(but, f)| format!("{}:{}", names(but), at(*f))).collect());
+        let wrote = writeln!(
+            self.out,
+            "late t={t:.3} frame={} present={} first={} waits={waits} of={of} without={without} us={us}",
+            frame.0,
+            present.0,
+            at(first.map(|w| w.0)),
+        );
         self.wrote(now, wrote.is_ok());
     }
 
@@ -402,6 +460,37 @@ mod tests {
             ]
         );
         assert!(parse(&text).is_empty(), "they aren't cut lines");
+    }
+
+    /// What tells the wait for statements from the one for actions, on one line.
+    #[test]
+    fn the_line_on_how_far_all_are_names_each_by_themselves() {
+        let buf = Shared::default();
+        let mut log = CutLog::to_writer(Box::new(buf.clone()), HostTime(0)).expect("a log");
+        let [a, b] = [1, 2].map(|n| pe_seams::MemberKey([n; 32]));
+        let far = pe_seams::statement::HowFar {
+            first: Some((Frame(120), vec![(b, "actions"), (b, "unstated")])),
+            of: vec![(a, Frame(900), Some(Frame(840))), (b, Frame(300), None)],
+            without: vec![(vec![], None), (vec![b], Some(Frame(840))), (vec![a, b], Some(Frame(600)))],
+        };
+        log.late(HostTime(1_500_000_000), [Frame(60), Frame(910)], &far, 70);
+        log.late(HostTime(2_000_000_000), [Frame(60), Frame(940)], &Default::default(), 5);
+        let placed = pe_seams::statement::CameSo { newest: Some(Frame(930)), ages: (-3..=60).collect() };
+        let came = pe_seams::statement::Came { who: b, placed, others: Default::default() };
+        log.came(HostTime(2_500_000_000), Frame(970), 60, &[came]);
+        log.came(HostTime(3_000_000_000), Frame(1_000), 60, &[]);
+        drop(log);
+        let [a, b] = ["0101010101010101", "0202020202020202"];
+        let first = format!(
+            "late t=1.500 frame=60 present=910 first=120 waits={b}:actions,{b}:unstated of={a}:900:840,{b}:300:- \
+             without=nobody:-,{b}:840,{a}+{b}:600 us=70"
+        );
+        let second = "late t=2.000 frame=60 present=940 first=- waits=- of=- without=- us=5";
+        // By itself, or a scan of the sources takes the numbers for an address.
+        let half = 466;
+        let third = format!("came t=2.500 present=970 of={b}:930:64:{half}:883:1000/-:0:0:0:0");
+        let fourth = "came t=3.000 present=1000 of=-";
+        assert_eq!(buf.text().lines().skip(1).collect::<Vec<_>>(), [first.as_str(), second, &third, fourth]);
     }
 
     #[test]

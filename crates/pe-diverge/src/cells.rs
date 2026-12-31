@@ -346,6 +346,8 @@ pub struct Cells {
     asked: Vec<(MemberKey, u32, HostTime)>,
     /// Those of whom a question was let go of without an answer.
     let_go: BTreeSet<MemberKey>,
+    /// ([`Self::who_joins_too`])
+    join_too: BTreeSet<MemberKey>,
     /// As of the last [`Self::tick`].
     now: HostTime,
     /// The next request to these names what is asked about again before what is missing.
@@ -550,6 +552,7 @@ impl Cells {
         if !matches!(cells, [c] if c.cell == EVERYTHING) {
             return;
         }
+        self.join_too.insert(asker);
         for (part, bytes) in pieces(&Bytes::new()) {
             let (at, says) = (Key::new(line, at), vec![Says::NotWhole]);
             self.out.push((asker, Msg::CellsReply { at, root: Hash::ZERO, re, part, says, proof: None, bytes }));
@@ -602,6 +605,11 @@ impl Cells {
 
     pub fn events(&mut self) -> Vec<CellEvent> {
         std::mem::take(&mut self.events)
+    }
+
+    /// Who asked this member how the world begins, while it had no world itself and so knew nobody, since the last call: they join as well, and have none either. They were told that it can't tell.
+    pub fn who_joins_too(&mut self) -> BTreeSet<MemberKey> {
+        std::mem::take(&mut self.join_too)
     }
 
     /// This member's world has been replaced by another one: whatever was asked for the one from before no longer counts, whatever frame it is as of. An answer that is here and hasn't been
