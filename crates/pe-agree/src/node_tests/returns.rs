@@ -231,6 +231,70 @@ fn a_second_return_takes_over_from_the_first_and_an_admit_changes_nothing() {
     assert_eq!(news(&s, 1), vec![returned(second, k2)], "the first game is told that another took over");
 }
 
+/// (Round 176, `a_killed_game_comes_back_into_its_session`) A player's game is killed twice in a few seconds, and the third one gets a world from before the second came back, or was let in by an
+/// `Admit` after that. It takes that earlier return in like everything else, and isn't told of it: it would take it for another game of the player's in its own place, and leave. Red without asking what it came in by.
+#[test]
+fn a_third_game_is_not_told_that_the_second_came_back() {
+    let mut wrong = Vec::new();
+    for by_admit in [false, true] {
+        let mut s = Sim::new(3, 936 + u64::from(by_admit));
+        s.run(1_500);
+        let j = Frame(s.clock.frame_at(HostTime(s.now)).unwrap().0 - 30);
+        let (table, heads) = (Agreement::present_table(&s.nodes[0]), heads_below(&s, &[0, 1, 2], j));
+        let first = closed_and_returned(&mut s);
+        let (k0, k1, k2) = (s.keys.key(0), s.keys.key(1), s.keys.key(2));
+        let at = if by_admit {
+            let _ = protocol(&mut s, 0, Remove { key: k1, reason: RemoveReason::Departed }.encode());
+            run_on(&mut s, 500);
+            s.cut_off = Some(2);
+            let _ = admit(&mut s, 2, 1, pe_seams::ROLE_ADMIN | 1);
+            *s.submitted_at[2].last().unwrap()
+        } else {
+            s.cut_off = Some(2);
+            protocol(&mut s, 2, Return::of_member(k1).encode())
+        };
+        assert!(j < first && first < at, "{j:?}, {first:?}, {at:?}");
+        run_on(&mut s, 500);
+        let mut cfg = s.base.clone();
+        cfg.members = vec![k0, k2];
+        cfg.members.sort();
+        s.nodes[1] = Node::awaiting_base(cfg, Box::new(s.keys.signer(1)), Box::new(s.keys.clone()), HostTime(s.now));
+        s.builders[1] = EntryBuilder::restarted(&s.keys, 1, 1);
+        s.submitted[1].clear();
+        s.submitted_at[1].clear();
+        s.events[1].clear();
+        if by_admit {
+            s.nodes[1].let_in(at);
+        } else {
+            s.nodes[1].came_back(at, k2);
+        }
+        s.nodes[1].rebase(crate::JoinBase { frame: j, table, heads });
+        s.down_from[1] = i64::MAX;
+        s.every_ms[1] = s.every_ms[0];
+        // The earlier return is here for a while before what let this game in, since member 2 is heard only later.
+        run_on(&mut s, 1_000);
+        let opened = |s: &Sim| Agreement::membership_of(&s.nodes[1], k1).and_then(|m| m.opened).map(|o| o.at.0);
+        assert_eq!(opened(&s), Some(first), "by_admit {by_admit}: it tests nothing");
+        s.cut_off = None;
+        run_on(&mut s, 3_000);
+        assert_eq!(opened(&s), Some(at), "by_admit {by_admit}: it has all that let it in");
+        let mut told = news(&s, 1);
+        told.retain(|e| matches!(e, AgreeEvent::Returned { .. }));
+        let own = AgreeEvent::Returned { member: k1, at, by: k2, undone: false };
+        if !told.iter().all(|e| !by_admit && *e == own) {
+            wrong.push(format!("by_admit {by_admit}, the earlier one at {first:?}, its own at {at:?}: {told:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+}
+
 /// (@engine-architect's rows) The new game's announcement overtakes the return, to member 2, an admin, by itself and as a
 /// relayed proof against the old game's last entry. Member 2 ignores both: no fault, no news, no sign of life, its h
 /// unmoved. Once it holds the return, the next announcement counts, and h passes the return. After it, the old

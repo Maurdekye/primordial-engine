@@ -227,7 +227,7 @@ impl World {
     /// an overwrite keeps the version a fresh row has. A refused row is removed, as the full rewrite leaves it absent.
     pub fn write_physics(&mut self, rows: &[(ObjectId, BodyState)], global: Hash) {
         self.put_body_states(rows);
-        self.rows_written();
+        self.rows_written(true);
         self.physics_global = global;
     }
 
@@ -256,7 +256,7 @@ impl World {
         if !self.may_keep() {
             return false;
         }
-        self.rows_written();
+        self.rows_written(true);
         self.store.share_column(&last.store, BodyState::ID);
         for &(id, row) in rows {
             let row = row.filter(|_| self.store.exists(id));
@@ -279,7 +279,7 @@ impl World {
             rows.iter().map(|&(id, row)| (id, BodyState { digest: held(id), ..row })).collect();
         self.put_body_states(&rows);
         self.motion_at = Some(at);
-        self.rows_written();
+        self.rows_written(false);
     }
 
     /// [`World::write_motion`] where only `rows`' objects may have another row than they hold: each gets its row, or loses
@@ -300,7 +300,7 @@ impl World {
             }
         }
         self.motion_at = Some(at);
-        self.rows_written();
+        self.rows_written(false);
     }
 
     /// Whether the `BodyState` rows are those [`World::write_motion`] would write from `rows`, whatever their digests.
@@ -360,7 +360,8 @@ impl World {
         self.brought_back = ids;
     }
 
-    fn rows_written(&mut self) {
+    fn rows_written(&mut self, digests: bool) {
+        self.digests = digests;
         self.rows_of = None;
         if !self.brought_back.is_empty() {
             self.brought_back = Arc::default();

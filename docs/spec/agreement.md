@@ -1373,6 +1373,12 @@ grid.
   equal again still differ in that.
 - **A cell with a guess in it** is a place the member lacks: its hash would be wrong. So the things named as a guess are those in
   no place that is named already, for example what it computes in another's cells.
+- **So is a place that somebody has just come into after somebody else** (`Part::came_second`): the other one has it as it is by now, and they only as it was before, until they are told about two seconds later.
+  Stated as if it were right it would differ at that frame for good, and with 6 below nothing would settle past it for ten seconds; two who run side by side come into the next place before that. It is named only
+  - while the other one is in it in that very state and is heard, and came first, by what both have signed: else nobody might have it whole, and everybody would wait;
+  - for ten seconds after coming in. What is still old then is stated as it is, so a difference shows and is put right, and the log says so;
+  - cell by cell, only cells that hold something here, and only if all of them fit in with the rest: never by larger cubes, and never by saying that more is lacking.
+- **What it has only as a copy outside those cells** it leaves out of what both compute without a word. Once that has come for real the frame is stated anew, though its state is the same (`Passed::left_out`).
 - **The actions both were to have** (`pe-replica/src/replica/acted.rs`) are those that name a cell which both had when their frame
   began (present there or linked to it), and those that name none. It is a chain over the frames for each pair, so whoever comes
   into a cell later needs nothing from before, and gets that cell with all that happened in it. An action that leaves out a

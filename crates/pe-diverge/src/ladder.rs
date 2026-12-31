@@ -1252,6 +1252,11 @@ impl Diverge {
                     self.apart.on_stays(from, kept);
                 }
             }
+            Msg::CantBuild { at, scripts, .. } => {
+                if self.line == Some(at.line) && self.members.contains(&from) {
+                    self.apart.on_cant_build(from, scripts);
+                }
+            }
             Msg::Copies { at, got, copies, .. } => {
                 if self.line == Some(at.line) && self.members.contains(&from) {
                     self.apart.on_copies(from, got, copies);

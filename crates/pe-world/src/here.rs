@@ -338,6 +338,27 @@ impl Here {
     pub fn entries(&self) -> impl Iterator<Item = (CellKey, Known)> + '_ {
         self.0.iter().flat_map(|m| m.cells.iter().map(|(&c, &k)| (c, k)))
     }
+
+    /// Those of [`Self::entries`] of `level` from `lo` to `hi`, both among them. It costs what lies between these, and not what is known anywhere else.
+    pub fn entries_in(&self, level: i32, lo: [i128; 3], hi: [i128; 3]) -> impl Iterator<Item = CellKey> + '_ {
+        let within = move |c: &CellKey| (0..3).all(|i| (lo[i]..=hi[i]).contains(&c.c[i]));
+        self.0.iter().flat_map(move |m| m.rows(level, lo, hi)).filter(within)
+    }
+
+    /// One of these cells of `level`, which is below [`Self::all_from`], of which nothing is known ([`Self::known`]); `None` if there is none. It costs what is known among them at most, and
+    /// not how many they are.
+    pub fn first_unknown(&self, level: i32, lo: [i128; 3], hi: [i128; 3]) -> Option<CellKey> {
+        let m = self.0.as_ref()?;
+        // From the smallest cubes on of which the box meets two along each axis at most.
+        let far = |up: i32| (0..3).any(|i| (hi[i] >> up) - (lo[i] >> up) > 1);
+        let up = (0..m.from - level).find(|up| !far(*up)).unwrap_or(m.from - 1 - level);
+        let along = |i: usize| lo[i] >> up..=hi[i] >> up;
+        let tops = along(0).flat_map(|x| along(1).flat_map(move |y| along(2).map(move |z| [x, y, z])));
+        let mut tops = tops.map(|c| CellKey { level: level + up, c });
+        tops.find_map(
+            |c| if self.known(&c).is_some_and(|k| k.within) { None } else { m.unknown_in(&c, level, &lo, &hi) },
+        )
+    }
 }
 
 /// Whether somebody may lack a part of a domain that has a range, so that no edit can rest on all that hangs below something. Not since every
@@ -560,7 +581,10 @@ impl World {
             self.note_happened(frame, &named, entry, matches!(done.0, Outcome::Applied { .. }));
         }
         if traced.is_some() && is_edit {
-            self.note_edit(&before, &missed, &named, &done.1);
+            // What moves along with it, and how large and where a thing is, goes by all of it.
+            let mut whole = done.1.changed();
+            whole.extend(by.iter().flat_map(|(_, t)| t.all()));
+            self.note_edit(&before, &missed, &named, &done.1, whole);
         }
         if !known || guessed {
             // What it named and what it did, where that was before it, and what it made or brought back where that is.
@@ -595,6 +619,9 @@ impl World {
             // Nobody says of a mark by itself that it is right.
             let leans_on = leans_on.filter(|_| known && near_enough && marks.is_empty());
             self.open_cells(marks, frame);
+            if traced.is_some() && is_edit {
+                self.note_marked(changed.clone(), leans_on.as_ref());
+            }
             let changed = before.with_below(changed);
             self.mark_open_in(changed.clone(), frame, &before.places());
             let made: Vec<ObjectId> = done.1.created.iter().copied().filter(|x| self.find(*x) == Found::Here).collect();
@@ -1148,6 +1175,33 @@ impl Map {
         own.or_else(|| self.outer(cell).map(|(_, k)| k).filter(|k| k.within)).map(|k| k.state)
     }
 
+    /// The entries of `level` between these two, and some beside them.
+    fn rows(&self, level: i32, lo: [i128; 3], hi: [i128; 3]) -> impl Iterator<Item = CellKey> + '_ {
+        // Row by row along x. Of very many rows all between the first and the last.
+        let each = hi[0].saturating_sub(lo[0]) < 64;
+        let last = if each { hi[0] } else { lo[0] };
+        (lo[0]..=last).flat_map(move |x| {
+            let to = CellKey { level, c: [if each { x } else { hi[0] }, hi[1], hi[2]] };
+            self.cells.range(CellKey { level, c: [x, lo[1], lo[2]] }..=to).map(|(c, _)| *c)
+        })
+    }
+
+    /// A cell of `level` in `cube` and from `lo` to `hi` of which nothing is known. No larger cube stands for `cube`.
+    fn unknown_in(&self, cube: &CellKey, level: i32, lo: &[i128; 3], hi: &[i128; 3]) -> Option<CellKey> {
+        let up = cube.level - level;
+        if (0..3).any(|i| cube.c[i] < lo[i] >> up || cube.c[i] > hi[i] >> up) {
+            return None;
+        }
+        let known = self.at(cube);
+        if up == 0 {
+            return known.is_none().then_some(*cube);
+        }
+        match known.is_some_and(|k| k.within) {
+            true => None,
+            false => children(cube).find_map(|c| self.unknown_in(&c, level, lo, hi)),
+        }
+    }
+
     /// The entries of smaller cells in `cube`. It looks at those between its two sides along x alone, level by level, not at the
     /// whole map.
     fn inside(&self, cube: &CellKey) -> impl Iterator<Item = (CellKey, Known)> + '_ {
@@ -1290,6 +1344,54 @@ mod tests {
     use super::*;
 
     const SINCE: CellState = CellState::Whole { since: Frame(7) };
+
+    /// What is known in a box, and one cell of it of which nothing is, are what looking at each of its cells finds. Of thousands of others elsewhere on that level it looks at none. Red with a
+    /// larger cube that stands for all in it not counted, and with the slab along x taken whole.
+    #[test]
+    fn a_box_names_what_is_known_in_it_and_one_that_is_not() {
+        let mut seed = 11u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            ((seed >> 33) % below) as i128
+        };
+        let (mut none, mut some) = (0, 0);
+        for n in 0..400 {
+            let mut here = Here::only_from(4);
+            let lo: [i128; 3] = std::array::from_fn(|_| random(12) - 6);
+            let hi = lo.map(|x| x + random(6));
+            let all = || {
+                (lo[0]..=hi[0]).flat_map(|x| (lo[1]..=hi[1]).flat_map(move |y| (lo[2]..=hi[2]).map(move |z| [x, y, z])))
+            };
+            // Nearly all of it is known in every other world.
+            for c in all().filter(|_| n % 2 == 0).collect::<Vec<_>>() {
+                if random(40) > 0 {
+                    here.set(CellKey { level: 0, c }, Known { state: SINCE, within: false });
+                }
+            }
+            for _ in 0..8 {
+                let level = random(4) as i32;
+                let c = std::array::from_fn(|_| (random(16) - 8) >> level);
+                here.set(CellKey { level, c }, Known { state: SINCE, within: random(2) == 0 });
+            }
+            for i in 0..40 {
+                here.set(CellKey { level: 0, c: [lo[0], 1_000 + i, 0] }, Known { state: SINCE, within: false });
+            }
+            let is = |c: &CellKey| c.level == 0 && (0..3).all(|i| (lo[i]..=hi[i]).contains(&c.c[i]));
+            let known: Vec<CellKey> = here.entries().map(|(c, _)| c).filter(is).collect();
+            assert_eq!(here.entries_in(0, lo, hi).collect::<Vec<_>>(), known);
+            let rows = here.0.as_ref().expect("a part").rows(0, lo, hi).count();
+            // Of the few beside it some lie in its rows; of the 40 farther along none does.
+            assert!(rows <= known.len() + 8, "it looked at {rows} for {}", known.len());
+            let unknown = |c: &CellKey| here.known(c).is_none();
+            let any = all().map(|c| CellKey { level: 0, c }).any(|c| unknown(&c));
+            match here.first_unknown(0, lo, hi) {
+                Some(c) => assert!(is(&c) && unknown(&c), "{c:?}"),
+                None => assert!(!any, "there is one from {lo:?} to {hi:?}"),
+            }
+            if any { some += 1 } else { none += 1 }
+        }
+        assert!(none > 20 && some > 20, "it tests little: {none}, {some}");
+    }
 
     fn cell(level: i32, c: [i128; 3]) -> CellKey {
         CellKey { level, c }

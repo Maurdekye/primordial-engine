@@ -222,6 +222,10 @@ pub struct World {
     /// The cut whose bodies' speeds the `BodyState` rows hold without that cut's digests ([`World::write_motion`]). Not
     /// state: no root, save or import takes it. A clone carries it, so a save restored later knows what its rows hold.
     pub(crate) motion_at: Option<Frame>,
+    /// Whether the `BodyState` rows were last written with the digests of their bodies ([`World::write_physics`]), and not by the running
+    /// game ([`World::write_motion`]), which leaves those of the last root in them, or none: which of the kept trees this world is like
+    /// ([`crate::tree::LastTree`]). Not state, and carried by a clone.
+    pub(crate) digests: bool,
     /// (Regions, step 2) Something of the world this one came from isn't here ([`World::import_part`]), so nothing says what
     /// all of it is, or all of what hangs under something: [`World::is_part`]. Not state, and carried by a clone.
     pub(crate) part: bool,
@@ -376,6 +380,7 @@ impl World {
             physics_global: Hash::ZERO,
             bodies: Default::default(),
             motion_at: None,
+            digests: false,
             part: false,
             rows_of: None,
             brought_back: Arc::default(),

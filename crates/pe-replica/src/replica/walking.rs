@@ -232,6 +232,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
         // Of the whole domain the state says it itself, by each player's own word, and by that this machine names what has changed. The least word of anybody would let one who says nothing
         // more hold up what all others did (@chunks-reviewer).
         let by_itself = to_store && world.holds_all().is_some();
+        // Whatever a script did that isn't built here is missing in all of it.
+        let without = self.without_a_script_from().filter(|from| *from < w.at);
         let sure = &|c: &CellKey, since: Frame| match by_itself {
             true => sure(c, world.right_up_to(c)) && !part.is_old(c) || shared(c) || own(c),
             false => sure(c, since.max(least)) || shared(c) || own(c),
@@ -254,7 +256,8 @@ impl<W: WorldModel> ReplicaImpl<W> {
             };
             let hash = part.asked(ask, w.zone);
             if ask.have == Some(hash) {
-                says.push(Says::Same);
+                // Theirs isn't right as of now because it is as it is here.
+                says.push(if without.is_some() { Says::NotWhole } else { Says::Same });
                 continue;
             }
             // What touches goes together, wherever it lies: a pile over several cells is in the answer once, and counts once.
@@ -293,9 +296,10 @@ impl<W: WorldModel> ReplicaImpl<W> {
             // As of when it is right says whose counts. What lies in a place with a guess in it this player has only as a copy if they aren't there, so it's as right as that (@chunks-reviewer).
             let is_there = |c: &CellKey| me.is_none_or(|me| there.present(&me, c).is_some());
             let is_copy = |c: &CellKey| is_shared || own(c) || guessed.contains(&ask.cell) && !is_there(c);
-            let right = |c: &CellKey| if is_copy(c) { world.right_up_to(c).min(w.at) } else { w.at };
+            let up_to = without.unwrap_or(w.at);
+            let right = |c: &CellKey| if is_copy(c) { world.right_up_to(c).min(up_to) } else { up_to };
             cells.extend(all.into_iter().map(|(c, k)| (c, as_of(k, right(&c)))));
-            says.push(match is_shared || guessed.contains(&ask.cell) {
+            says.push(match is_shared || guessed.contains(&ask.cell) || without.is_some() {
                 true => Says::Guess(hash),
                 false => Says::Here(hash),
             });
@@ -815,6 +819,9 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
         let (Some(have), Some(part), true) = (ask.have, part, self.given_frames().any(|f| f == at)) else {
             return false;
         };
+        if self.without_a_script_from().is_some_and(|from| from < at) {
+            return false;
+        }
         // The hash first: it is cheaper, and mostly they aren't.
         part.asked(ask, zone) == have
             && !self.is_anew(at, ask, zone)
@@ -1008,6 +1015,16 @@ impl<W: WorldModel> Walks for ReplicaImpl<W> {
 
     fn left_out(&self) -> u64 {
         self.cell_counts.left_out
+    }
+
+    fn loses_what_came(&mut self, really: bool) -> usize {
+        self.lose_what_came(really)
+    }
+
+    fn stay_as_they_are(&mut self, cells: &BTreeSet<CellKey>) {
+        if let Some(w) = self.world.part_world_mut() {
+            w.are_as_said(|c, _| cells.contains(c));
+        }
     }
 
     fn take_ties(&mut self) -> Vec<pe_seams::far::Tie> {

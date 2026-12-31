@@ -15,6 +15,8 @@
 //! - **It stands until it is taken back:** just before something would settle here after all. It is signed again if what it names has changed.
 //! - **"Not yet"** says whoever could sign but for a return of their own, for [`NOT_YET`] at most. After that they sign all the same. Said more than
 //!   [`crate::clocks::OUT`] after they were heard again it means that their return is going in, and then the others wait for them for longer.
+//! - **"I'm at it"** says whoever still has to build a script that runs, once a minute, for as long as that takes ([`Stands::Busy`]). Nothing settles because of them, and it will: so nobody signs meanwhile, and the time counts anew
+//!   once they are through. Else a build of four minutes had everybody begin anew after three, and what the script had done was gone for all.
 //! - **It goes on without somebody** whose game hangs: connected, but it has said neither for [`HANGS`] since this player signed
 //!   ([`pe_world::World::hangs_from`]), and what it states as settled stands as long. Else somebody who settles, and does nothing just then, would be
 //!   left out.
@@ -31,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use pe_seams::{CellKey, Frame, HostTime, MemberKey};
-use pe_world::stands::{HANGS_S, JOINS_S, LastAct, NOT_YET_S, Stands};
+use pe_world::stands::{HANGS_S, JOINS_S, LastAct, NOT_YET_S, Stands, Why};
 
 use crate::clocks::{LAST, OUT, OUT_GOING_IN};
 
@@ -64,6 +66,10 @@ pub const BEGINS: Duration = Duration::from_secs(300);
 pub const COMES_IN: Duration = Duration::from_secs(60);
 /// How long an entry may take to show in the world before it is signed once more.
 const SHOWS: Duration = Duration::from_secs(2);
+/// How long somebody's word that they are at it counts after they said it last.
+pub const BUSY: Duration = Duration::from_secs(150);
+/// How long a script has to be missing before anybody says that they are at it: most are built sooner.
+const BUILDS: Duration = Duration::from_secs(10);
 
 /// What the player reads at F.
 pub const LINE: &str = "The game has put your worlds together again. Things may jump.";
@@ -94,6 +100,8 @@ pub struct Other {
     pub joins: Option<Duration>,
     /// Their "nothing settles here" stands.
     pub signed: bool,
+    /// They have said lately that they are at something that nothing settles without ([`BUSY`]).
+    pub busy: bool,
     /// By what is signed, this player may name them as somebody whose game hangs, with their last action.
     pub hangs: Option<LastAct>,
     /// What their newest statement calls settled.
@@ -140,6 +148,8 @@ pub struct Seen<'a> {
     pub heard: Option<Frame>,
     /// This player is still coming in.
     pub comes_in: bool,
+    /// From which frame on this machine lacks what a script did that it still has to build.
+    pub builds: Option<Frame>,
 }
 
 /// What everybody has signed for a new beginning by the log, whatever this player's world has come to.
@@ -249,6 +259,8 @@ pub struct Standstill {
     signed: Option<(Stands, HostTime, Frame)>,
     /// The first "not yet" since the settled frame moved.
     not_yet: Option<HostTime>,
+    /// Since when a script has been missing here.
+    builds: Option<HostTime>,
     /// How far behind the present the settled frame was each time it moved in the last minute, and at least the last time.
     behind: std::collections::VecDeque<(HostTime, u64)>,
     /// Whether a return of this player's that went in, or a signature taken back, has counted since then.
@@ -282,7 +294,7 @@ impl Standstill {
         if let Some(what) = &to_do.sign {
             match what {
                 Stands::NotYet => _ = self.not_yet.get_or_insert(now),
-                Stands::Still { .. } => {}
+                Stands::Still { .. } | Stands::Busy { .. } => {}
                 // It isn't to be signed again in the next moment.
                 Stands::TakenBack if !self.anew_for.1 => (self.since, self.anew_for.1) = (Some(now), true),
                 Stands::TakenBack => {}
@@ -346,6 +358,11 @@ impl Standstill {
         if seen.returns {
             self.returned = Some(now);
         }
+        self.builds = seen.builds.map(|_| self.builds.unwrap_or(now));
+        if seen.builds.is_some() || seen.others.iter().any(|o| o.busy) {
+            // What waits for them alone isn't stuck.
+            self.since = Some(now);
+        }
         if seen.went_in != self.went_in && !self.anew_for.0 {
             (self.since, self.anew_for.0) = (Some(now), true);
         }
@@ -380,7 +397,9 @@ impl Standstill {
     /// Whether this player's word that nothing settles stands. One that their world hasn't come to yet counts already: a machine that is minutes behind would sign it again every two seconds.
     fn is_signed(&self, seen: &Seen<'_>) -> bool {
         match &self.signed {
-            Some((what, _, stamp)) if seen.at < *stamp && *what != Stands::NotYet => *what != Stands::TakenBack,
+            Some((what @ (Stands::Still { .. } | Stands::TakenBack), _, stamp)) if seen.at < *stamp => {
+                *what != Stands::TakenBack
+            }
             _ => seen.signed,
         }
     }
@@ -404,6 +423,13 @@ impl Standstill {
         // All have signed. Nothing can be changed about that until F, and just after it the last signature may still be seen.
         if seen.begins > self.begun || self.begun_at.is_some_and(|at| now < at.plus(LOOKS)) {
             return None;
+        }
+        if let Some(from) = seen.builds.filter(|f| *f <= seen.stamp) {
+            // Also if this player had signed before: that word is over with this one.
+            let long = self.builds.is_some_and(|since| now >= since.plus(BUILDS));
+            let said = self.signed.as_ref().is_some_and(|(what, ..)| matches!(what, Stands::Busy { .. }));
+            let is_there = !seen.goes_over && !seen.others.is_empty();
+            return (is_there && long && !(said && lately(SAYS))).then_some(Stands::Busy { from, why: Why::Script });
         }
         let without = self.hang(seen, now);
         let still =
@@ -492,6 +518,9 @@ mod tests {
         since: Option<u64>,
         without: Vec<MemberKey>,
         not_yet: Option<u64>,
+        /// Their machine builds a script that runs, and when they said so last.
+        builds: bool,
+        busy: Option<u64>,
         did: Vec<(u64, &'static str)>,
     }
 
@@ -527,6 +556,7 @@ mod tests {
                     ended: o.goes_over,
                     joins: None,
                     signed: o.signed.is_some(),
+                    busy: o.busy.is_some_and(|at| self.now < at + BUSY.as_secs()),
                     hangs: self.hangs(me, k).then_some((Frame(0), 1, pe_seams::EntryRef(pe_seams::Hash([0; 32])))),
                     settled: Some(Frame(o.settled)),
                 })
@@ -537,7 +567,7 @@ mod tests {
 
         /// Ten minutes since `by` signed and `who` said something ([`pe_world::World::hangs_from`]).
         fn hangs(&self, by: &MemberKey, who: &MemberKey) -> bool {
-            let said = self.of[who].not_yet.unwrap_or(0);
+            let said = self.of[who].not_yet.max(self.of[who].busy).unwrap_or(0);
             self.of[by].since.is_some_and(|s| self.now >= s.max(said) + HANGS_S)
         }
 
@@ -573,6 +603,7 @@ mod tests {
                         begins: begins.map(Frame),
                         heard: None,
                         comes_in: false,
+                        builds: o.builds.then_some(Frame(1)),
                     };
                     let to_do = o.still.next(&seen, at(now));
                     match to_do.sign {
@@ -588,6 +619,10 @@ mod tests {
                         Some(Stands::NotYet) => {
                             o.did.push((now, "not yet"));
                             o.not_yet = Some(now);
+                        }
+                        Some(Stands::Busy { .. }) => {
+                            o.did.push((now, "at it"));
+                            (o.busy, o.signed) = (Some(now), None);
                         }
                         None => {}
                     }
@@ -1063,8 +1098,43 @@ mod tests {
                 begins: begins.map(Frame),
                 heard: heard.map(Frame),
                 comes_in,
+                builds: None,
             };
             still.next(&seen, at(now)).goes
+        }
+    }
+
+    /// One of three takes 40 minutes to build a script, and nothing settles meanwhile. They say so once a minute, nobody signs that nothing settles, and nobody begins anew, not at once after it either. If their game hangs in the middle
+    /// of it, the two others go on without it as without any other. Red without that word: after three minutes all began anew.
+    #[test]
+    fn nobody_begins_anew_while_somebody_builds_a_script() {
+        for hangs in [false, true] {
+            let mut g = Game::new(&[A, B, C]);
+            g.run(2_400, |g| {
+                let now = g.now;
+                let c = g.one(C);
+                (c.builds, c.hangs) = (now > 10, hangs && now > 600);
+            });
+            let said = g.did(C, "at it");
+            assert_eq!(said[..3], [21, 81, 141], "{said:?}");
+            if hangs {
+                let signs = g.did(A, "signs")[0];
+                assert!((600 + 150..600 + 150 + 200).contains(&signs), "{signs}");
+                // The first time: C hangs on, so it stands again after that.
+                let begins = g.did(A, "begins");
+                assert!(begins.first().is_some_and(|f| (signs + HANGS_S..1_800).contains(f)), "{begins:?}");
+                continue;
+            }
+            assert_eq!((g.begins, g.did(A, "signs"), g.did(B, "signs")), (None, vec![], vec![]));
+            // It is built, and settles after a minute.
+            g.one(C).builds = false;
+            g.run(2_460, |_| {});
+            g.of.values_mut().for_each(|o| o.settled = 2_460);
+            g.run(2_600, |g| {
+                let now = g.now;
+                g.of.values_mut().for_each(|o| o.settled = now);
+            });
+            assert_eq!(g.begins, None);
         }
     }
 
@@ -1137,6 +1207,7 @@ mod tests {
                 begins: begins.map(Frame),
                 heard: None,
                 comes_in: false,
+                builds: None,
             };
             let d = still.next(&seen, at(now));
             (d.save, d.begins.map(|f| f.0), d.says)

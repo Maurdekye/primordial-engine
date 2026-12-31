@@ -28,9 +28,6 @@ const KEPT: u64 = 60 * 60 * 10;
 /// Up to so many cells of one level are looked at one by one. Of more only those that somebody else was in since their last word, or next door to: the others are right.
 const FEW: i128 = 64;
 
-/// The same while everything is only right as of a frame from before this machine began: then all of them may be old, wherever anybody was.
-const MOST: i128 = 4_096;
-
 /// Somebody was in these cells from the step of `from` on, up to that of `to`.
 #[derive(Clone, Debug)]
 struct Stay {
@@ -532,8 +529,8 @@ impl AsItWas {
         what(old.entry(*cell).or_insert_with(|| self.find_age(cell)))
     }
 
-    /// The places within `radius` metres of `centre` of which `is` holds. While everything is from before this machine began, only those of which anything is known here, of a level
-    /// with more than [`MOST`] of them.
+    /// The places within `radius` metres of `centre` of which `is` holds. While everything is from before this machine began, of those of a level of which nothing is known and where nobody
+    /// was only a few, if they are more than [`FEW`]: these stand for the others.
     fn around_which(&self, centre: Pos, radius: f32, is: impl Fn(&Age) -> bool) -> Vec<CellKey> {
         let mut out = BTreeSet::new();
         let _ = self.look_around(centre, radius, &is, &mut |c| {
@@ -549,6 +546,16 @@ impl AsItWas {
             let from = |who: &MemberKey| self.words.get(who).copied().unwrap_or_default();
             self.near.stays.owed(&self.me.0, &from, self.f, |w, during| w.was_anywhere(during))
         })
+    }
+
+    /// The smallest level that anybody's own cells here are on.
+    fn least(&self, from: i32) -> i32 {
+        // Whoever is everywhere takes part in the smallest level there is. Of those on which nothing is known here the next larger ones say as much.
+        let least = |r: &Range| match r.is_everywhere() {
+            true => self.here.entries().next().map_or(from, |(c, _)| c.level).min(from - 1),
+            false => r.floor(),
+        };
+        self.near.present.range(&self.me.0).map_or(from, least)
     }
 
     /// Goes through the places within `radius` metres of `centre` of which `is` holds, until `found` has enough. **It costs the places in which others were since their last word,**
@@ -575,35 +582,31 @@ impl AsItWas {
             }
         }
         let mut see = |c: CellKey| if self.asks(&c, is) { found(c) } else { ControlFlow::Continue(()) };
-        // Whoever is everywhere takes part in the smallest level there is. Of those on which nothing is known here the next larger ones say as much.
-        let least = |r: &Range| match r.is_everywhere() {
-            true => self.here.entries().next().map_or(from, |(c, _)| c.level).min(from - 1),
-            false => r.floor(),
-        };
-        for level in own.map_or(from, least)..from {
+        for level in self.least(from)..from {
             let (Some(a), Some(b)) = (lo.cell(level), hi.cell(level)) else { continue };
             let within = (a.c, b.c);
             let at = |c| CellKey { level, c };
-            let is_in = |c: &CellKey| c.level == level && in_both(&within, &(c.c, c.c)).is_some();
-            if many(&within) <= FEW || from_before && many(&within) <= MOST {
+            let known = || self.here.entries_in(level, within.0, within.1);
+            if many(&within) <= FEW {
                 cells_of(within).map(at).try_for_each(&mut see)?;
                 continue;
             }
+            // All of which nothing is known are from before this machine began, wherever anybody was. So one of them says that there are any, and what is spread over the box how soon they are
+            // right: each step names them anew, and thousands of them took five times as long as a frame lasts (@engine-architect).
             if from_before {
-                // One that nothing is known of is among the first ones, if there is any at all.
-                cells_of(within).take(MOST as usize).map(at).try_for_each(&mut see)?;
-                self.here.entries().map(|(c, _)| c).filter(is_in).try_for_each(&mut see)?;
-                continue;
+                self.here.first_unknown(level, within.0, within.1).into_iter().try_for_each(&mut see)?;
+                spread(within).map(at).try_for_each(&mut see)?;
+                known().try_for_each(&mut see)?;
             }
             // Of a machine that lets go of places: of what is from before anybody remembers who was where, nobody can say.
             if self.begun.is_none() && self.near.stays.known_from > Frame(0) {
-                self.here.entries().map(|(c, _)| c).filter(is_in).try_for_each(&mut see)?;
+                known().try_for_each(&mut see)?;
             }
             // Until somebody signs where they are, they are everywhere: over 4 million cells of 12 cm are within 10 m, and as long as this player is everywhere too, there are far smaller ones. All are as
             // old as each other then but for those near this player, which lie in one box: so a few spread over them and what is known here say as much.
-            if *self.wide.get_or_init(|| self.near.stays.was_everywhere(&self.me.0, &words, self.f)) {
+            if !from_before && *self.wide.get_or_init(|| self.near.stays.was_everywhere(&self.me.0, &words, self.f)) {
                 spread(within).map(at).try_for_each(&mut see)?;
-                self.here.entries().map(|(c, _)| c).filter(is_in).try_for_each(&mut see)?;
+                known().try_for_each(&mut see)?;
             }
             self.near.stays.cells_of_others((level, &within), &self.me.0, &words, self.f, &mut |c| {
                 // Where this player has been since before that, they are told.
@@ -616,15 +619,20 @@ impl AsItWas {
 
     /// All that is old within `radius` metres of `centre`, if each of these places is right as of `since` or later.
     fn late_since(&self, since: Frame, centre: Pos, radius: f32) -> Vec<CellKey> {
-        let old = self.around_which(centre, radius, |age| *age == Age::Old);
         let itself = |c: &CellKey| match self.here.known(c).map(|k| k.state) {
             Some(CellState::Whole { since } | CellState::Started { since }) => since,
             _ => Frame(0),
         };
-        match old.iter().all(|c| self.right(c, itself(c), self.all_right, &self.words) >= since) {
-            true => old,
-            false => Vec::new(),
-        }
+        let mut old = BTreeSet::new();
+        // The first one that isn't settles it: while everything is from before this machine began that is nearly the first of all.
+        let all = self.look_around(centre, radius, &|age| *age == Age::Old, &mut |c| {
+            if self.right(&c, itself(&c), self.all_right, &self.words) < since {
+                return ControlFlow::Break(());
+            }
+            old.insert(c);
+            ControlFlow::Continue(())
+        });
+        if all.is_break() { Vec::new() } else { old.into_iter().collect() }
     }
 
     /// All the others who are anywhere.
@@ -1365,6 +1373,138 @@ mod tests {
             assert!(each.contains(&[-7; 3]) && each.contains(&wide.map(|x| x - 7)));
         }
         assert_eq!(many(&([0; 3], [1 << 64; 3])), i128::MAX, "more than fit");
+    }
+
+    /// Every place around the door that is old, of all there are, as it was done while everything was from before this machine began.
+    fn each_old_one(is: &AsItWas, door: Pos, radius: f64) -> Vec<CellKey> {
+        let to = |d: f64| door.checked_add(Offset([d; 3])).expect("in range");
+        let from = is.here.all_from().expect("a part");
+        let of = |level: i32| {
+            let [lo, hi] = [-radius, radius].map(|d| to(d).cell(level).expect("a cell").c);
+            cells_of((lo, hi)).map(move |c| CellKey { level, c })
+        };
+        (is.least(from)..from).flat_map(of).filter(|c| is.is_old(c)).collect()
+    }
+
+    /// (@engine-architect) While everything is from before this machine began, only a few places of each level are named that nothing is known of. Whether anything around the door is old comes out as
+    /// with every place looked at, also where all but one are known, and once the others' words are in the named ones are right as soon as all are. So a guess doesn't end sooner. What was told last
+    /// says the same too. Red without the first one of which nothing is known, and without those where others were.
+    #[test]
+    fn what_is_from_before_is_as_old_as_with_every_place_looked_at() {
+        use pe_world::stage_part::Others as _;
+        let (mut seed, mut old, mut right, mut waits) = (3u64, 0, 0, 0);
+        let door = Pos::ORIGIN.checked_add(Offset([0.0, 0.1, 0.1])).expect("in range");
+        for n in 0..600 {
+            let mut d = Door::with_all_there();
+            // The second one is somewhere around the door, or far away, and goes elsewhere later.
+            for f in [600, 1_200] {
+                let x = [0.4, 1.0, 1.5, 3.0, 300.0][random(&mut seed, 5) as usize];
+                d.stands(B, x, f);
+            }
+            if random(&mut seed, 2) == 0 {
+                d.stands(ME, -300.0, 700);
+            }
+            // Not up to the edge of a cell.
+            let radius = [0.625, 0.8125, 1.0625][random(&mut seed, 3) as usize];
+            let mut here = Here::only_from(ORDINARY + 4);
+            let known =
+                |since| pe_world::here::Known { state: CellState::Whole { since: Frame(since) }, within: false };
+            let all = |level: i32| {
+                let [lo, hi] = [-radius, radius].map(|d| {
+                    let at = door.checked_add(Offset([d; 3])).expect("in range");
+                    at.cell(level).expect("a cell").c
+                });
+                cells_of((lo, hi)).map(move |c| CellKey { level, c })
+            };
+            // Of every third all are known, of the next one all but one, and of the last one some.
+            let cells: Vec<CellKey> = (SMALLEST..ORDINARY + 4).flat_map(all).collect();
+            let hole = random(&mut seed, 500.min(cells.len() as u64)) as usize;
+            for (i, c) in cells.iter().enumerate() {
+                if match n % 3 {
+                    0 => true,
+                    1 => i != hole,
+                    _ => random(&mut seed, 4) == 0,
+                } {
+                    here.set(*c, known(1_000 + random(&mut seed, 60)));
+                }
+            }
+            // In every other world some larger cubes are known with all in them, from before or after this machine began, as whoever comes in has them.
+            for _ in 0..if n % 2 == 0 { 0 } else { 1 + random(&mut seed, 4) } {
+                let up = 1 + random(&mut seed, 6) as u32;
+                let [x, y, z] = cells[random(&mut seed, 500.min(cells.len() as u64)) as usize].c;
+                let cube = CellKey { level: SMALLEST + up as i32, c: [x >> up, y >> up, z >> up] };
+                let since = Frame([100, 1_000 + random(&mut seed, 60)][random(&mut seed, 2) as usize]);
+                here.set(cube, pe_world::here::Known { state: CellState::Whole { since }, within: true });
+            }
+            let at = |f: u64, b: u64, carl: u64| {
+                let mut d = Door { now: d.now.clone(), stays: d.stays.clone(), words: BTreeMap::new() };
+                d.words = [(B, Frame(b)), (CARL, Frame(carl))].into();
+                AsItWas { begun: Some(Frame(950)), here: here.clone(), ..d.at(f) }
+            };
+            let is = at(1_300, 900, 900);
+            let (each, named) = (each_old_one(&is, door, radius), is.old_around(door, radius as f32));
+            assert!(named.iter().all(|c| each.contains(c)), "{n}: it names one that isn't old");
+            assert_eq!(is.around(door, radius as f32), !each.is_empty(), "{n}");
+            assert_eq!(named.is_empty(), each.is_empty(), "{n}");
+            let later = is.late_since(Frame(950), door, radius as f32).is_empty();
+            let least = |c: &CellKey| is.right_as_of(c).is_some();
+            assert_eq!(later, each.is_empty() || !each.iter().all(least), "{n}: what was told last");
+            if each.is_empty() {
+                right += 1;
+                continue;
+            }
+            old += 1;
+            for (b, carl) in [(1_000, 900), (900, 1_000), (960, 960), (1_100, 1_000), (1_250, 1_000), (1_300, 1_300)] {
+                let then = at(1_320, b, carl);
+                let waits_for = |all: &[CellKey]| all.iter().any(|c| then.is_old(c));
+                assert_eq!(waits_for(&named), waits_for(&each), "{n}: with words up to {b} and {carl}");
+                waits += usize::from(waits_for(&each));
+            }
+        }
+        assert!(old > 100 && right > 20 && waits > 100, "it tests little: {old}, {right}, {waits}");
+    }
+
+    /// While all is from before this machine began, each place where somebody really was and this player wasn't is named too, as later on. Red with only a few of each level named: mostly a larger place around it says
+    /// as much, but not of a look so wide that it goes over more than those few of the largest places too.
+    #[test]
+    fn where_somebody_was_is_named_while_all_is_from_before() {
+        use pe_world::stage_part::Others as _;
+        let door = Pos::ORIGIN.checked_add(Offset([298.0, 0.1, 0.1])).expect("in range");
+        let mut d = Door::with_all_there();
+        d.stands(B, 300.0, 600);
+        let words = [(B, Frame(900)), (CARL, Frame(900))].into();
+        let d = Door { words, ..d };
+        let is = AsItWas { begun: Some(Frame(950)), ..d.at(1_000) };
+        for radius in [10.0, 700.0] {
+            let named: BTreeSet<CellKey> = is.old_around(door, radius).into_iter().collect();
+            for level in SMALLEST..ORDINARY + 4 {
+                let at = d.now.range(&B).and_then(|r| r.centre(level)).expect("they are in one");
+                // Of a larger one this player is told themselves.
+                let is_told = d.now.present(&ME, &at).is_some();
+                assert!(is_told || named.contains(&at), "{at:?} isn't named, with {radius} m");
+                assert!(!is_told || level > ORDINARY, "it tests nothing: {at:?}");
+            }
+        }
+    }
+
+    /// How many places a door looks at that looks 10 m around itself while all is from before this machine began. Red with thousands of each level, which took 80 ms in each step. It's the same with
+    /// 4,000 places known far away.
+    #[test]
+    fn a_door_looks_at_few_places_while_all_is_from_before() {
+        use pe_world::stage_part::Others as _;
+        let door = Pos::ORIGIN.checked_add(Offset([0.0, 0.1, 0.1])).expect("in range");
+        let looked = |far: i128| {
+            let mut here = Here::only_from(ORDINARY + 4);
+            for n in 0..far {
+                let known = pe_world::here::Known { state: CellState::Whole { since: Frame(7) }, within: false };
+                here.set(CellKey { level: SMALLEST, c: [n % 40, 10_000 + n / 40, 0] }, known);
+            }
+            let is = AsItWas { begun: Some(Frame(950)), here, ..Door::new().at(1_000) };
+            assert!(is.around(door, 10.0) && !is.old_around(door, 10.0).is_empty());
+            is.old.into_inner().expect("one thread").len()
+        };
+        assert!(looked(0) <= 65 * 11, "{} places", looked(0));
+        assert_eq!(looked(0), looked(4_000));
     }
 
     /// (@chunks-reviewer) Where somebody really was is named one by one also while their time everywhere still counts: a script that goes on with what was told late rests on that. Red with only a few

@@ -482,6 +482,17 @@ pub trait Walks {
     fn left_out(&self) -> u64 {
         0
     }
+    /// Whatever others sent of far places is gone, but for what they only said, and the frames since are stepped again without it. How many answers that were. With `really` false they stay, and the
+    /// frames are only stepped again. For tests alone.
+    #[doc(hidden)]
+    fn loses_what_came(&mut self, really: bool) -> usize {
+        let _ = really;
+        0
+    }
+    /// Nobody gives these places, which aren't as somebody's "the same" had them: they stay as they are here, and aren't asked for any more.
+    fn stay_as_they_are(&mut self, cells: &BTreeSet<CellKey>) {
+        let _ = cells;
+    }
     /// What came since the last call and differs from what is here without anything saying which counts.
     fn take_ties(&mut self) -> Vec<crate::far::Tie> {
         Vec::new()

@@ -108,6 +108,8 @@ pub struct WayOut {
     rests: Option<HostTime>,
     /// To whom this player goes though nobody is apart from them ([`Self::is_to_go`]).
     sent: Option<(MemberKey, Frame)>,
+    /// They want to leave and join again, by this one, though nobody of the others is heard ([`Self::joins_again`]).
+    joins_again: Option<MemberKey>,
     over: bool,
 }
 
@@ -171,6 +173,7 @@ impl WayOut {
                 (a.most, a.grew) = (count, Some(now));
             }
         }
+        self.joins_again = self.joins_again.filter(member);
         // Something settles after all, or they are gone.
         self.sent = self.sent.filter(|(to, at)| seen.settled <= *at && member(to));
         if seen.works || self.since.is_empty() {
@@ -200,6 +203,10 @@ impl WayOut {
 
     /// To whom this player is to go now.
     fn due(&self, seen: &Seen<'_>, now: HostTime) -> Option<MemberKey> {
+        // Whoever plays on in their own version has no link that counts.
+        if self.joins_again.is_some() {
+            return self.joins_again;
+        }
         if seen.linked.is_empty() {
             return None;
         }
@@ -275,6 +282,16 @@ impl WayOut {
         self.sent = Some((to, settled));
     }
 
+    /// This machine couldn't build a script and plays on in its own version ([`crate::own_version`]), so nobody is heard. The player wants to leave and join again by `to`: theirs is saved first.
+    pub fn joins_again(&mut self, to: MemberKey) {
+        self.joins_again = Some(to);
+    }
+
+    /// Whether they do.
+    pub fn is_to_join_again(&self) -> bool {
+        self.joins_again.is_some()
+    }
+
     /// What they were to go for is over.
     pub fn stays_after_all(&mut self) {
         self.sent = None;
@@ -282,7 +299,7 @@ impl WayOut {
 
     /// Nobody is apart from this player, and nothing is being written.
     pub fn is_idle(&self) -> bool {
-        self.since.is_empty() && self.saving.is_none() && self.sent.is_none()
+        self.since.is_empty() && self.saving.is_none() && self.sent.is_none() && self.joins_again.is_none()
     }
 
     /// The version is being written, and this is where it is told how that went.
@@ -311,6 +328,12 @@ pub fn behind_line(all_there: bool, saved: bool) -> String {
         (false, true) => "Something in your version may differ from theirs, so it's saved under Domains.",
         (false, false) => "Something in your version may differ from theirs.",
     };
+    what.to_string()
+}
+
+/// The same if they chose to ([`WayOut::joins_again`]). `saved`: as in [`line`].
+pub fn chosen_line(saved: bool) -> String {
+    let what = if saved { "Your own version is saved under Domains." } else { "You left your own version." };
     what.to_string()
 }
 
@@ -864,5 +887,29 @@ mod tests {
         assert_eq!(b.see(&one, 1), Do::Nothing);
         b.table.set_rights(A, 1, Frame(200));
         assert_eq!(b.see(&one, 2), Do::Nothing);
+    }
+
+    /// B can't build a script and hears nobody any more. Nothing happens by itself, however long that lasts. Then B wants to join again: theirs is saved, and only then B goes, once. Not if A has left by then. Red if somebody who isn't
+    /// heard is nobody to go to.
+    #[test]
+    fn whoever_has_fallen_silent_can_join_again() {
+        for there in [true, false] {
+            let mut b = One::new(B, table(Some(A)));
+            let silent = Sees { held: vec![apart(A, None)], ..Sees::default() };
+            assert!((0..1_000).all(|s| b.see(&silent, s) == Do::Nothing));
+            b.way.joins_again(A);
+            if !there {
+                b.table.set_rights(A, 0, Frame(0));
+                assert_eq!(b.see(&silent, 1_000), Do::Nothing);
+                continue;
+            }
+            assert_eq!(b.see(&silent, 1_000), Do::Save);
+            let (tx, rx) = channel();
+            b.way.saves(rx);
+            assert_eq!(b.see(&silent, 1_001), Do::Nothing, "it isn't saved yet");
+            tx.send(Ok(())).expect("heard");
+            assert_eq!((b.see(&silent, 1_002), b.way.is_to_join_again()), (Do::Go(A), true));
+            assert_eq!(b.see(&silent, 1_003), Do::Nothing, "once");
+        }
     }
 }

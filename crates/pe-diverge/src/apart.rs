@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use pe_seams::holding::Holds;
-use pe_seams::returning::{Kept, Reached};
+use pe_seams::returning::{Kept, Reached, Scripts};
 use pe_seams::{CellKey, Frame, Hash, Hasher, HostTime, LineId, MemberKey};
 
 use crate::cells::{ANSWER_PIECE, FLIGHTS, MAX_ANSWER, SILENT, pieces};
 use crate::ladder::Diverge;
-use crate::msg::{Key, MAX_ITEMS, MAX_WENT, Msg, Part};
+use crate::msg::{Key, MAX_ITEMS, MAX_SCRIPT_NAME, MAX_WENT, Msg, Part};
 
 /// The most cubes in one request. Whoever answers goes through all of their kept states and notes for each, however few it names: after two minutes apart two others asked for 10,000 places each, 512 at a
 /// time, and that took a minute in which nothing else could begin (case 4). At 50 bytes each it is a message of 200 KB.
@@ -149,6 +149,8 @@ pub enum ApartEvent {
     /// `by` offers the real states of these cells ([`Offered`]), or says that they have `got` those that
     /// this member offered.
     Copies { by: MemberKey, got: bool, copies: Vec<Offered> },
+    /// `by`'s machine couldn't build these scripts that run, and plays on in its own version.
+    CantBuild { by: MemberKey, scripts: Scripts },
 }
 
 /// The real state of a cell that somebody has.
@@ -245,6 +247,20 @@ impl ApartPlayers {
             let kept = Kept { cells: some.iter().copied().collect(), ..kept.clone() };
             self.out.push((to, Msg::Stays { at: Key::new(line, kept.of), root: Hash::ZERO, kept }));
         }
+    }
+
+    /// Tells `to` that this machine couldn't build these.
+    pub fn cant_build(&mut self, line: LineId, to: MemberKey, scripts: &Scripts) {
+        let bounded = |(script, name): (&[u8; 32], &String)| {
+            let end = (0..=name.len().min(MAX_SCRIPT_NAME)).rev().find(|i| name.is_char_boundary(*i));
+            (*script, name[..end.unwrap_or_default()].to_owned())
+        };
+        let scripts = scripts.iter().take(MAX_ITEMS).map(bounded).collect();
+        self.out.push((to, Msg::CantBuild { at: Key::new(line, Frame(0)), root: Hash::ZERO, scripts }));
+    }
+
+    pub(crate) fn on_cant_build(&mut self, by: MemberKey, scripts: Scripts) {
+        self.events.push(ApartEvent::CantBuild { by, scripts });
     }
 
     pub(crate) fn on_stays(&mut self, by: MemberKey, kept: Kept) {

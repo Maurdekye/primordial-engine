@@ -107,6 +107,7 @@ mod own_fall;
 pub mod own_looks;
 mod own_presence;
 pub mod own_values;
+pub mod own_version;
 pub mod part_start;
 pub mod people_page;
 pub mod phases;

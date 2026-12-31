@@ -2704,6 +2704,138 @@ fn a_group_without_a_place_gets_one_when_it_is_let_go() {
     assert!([group, far].iter().all(|&x| p.same_object(&w, x)));
 }
 
+/// A house without a shape of its own, a wall far out, a shelf, and a box on that which moves by itself, in a world of which everybody has everything. [`house_of`]
+struct House {
+    w: World,
+    a: EntryBuilder,
+    house: ObjectId,
+    wall: ObjectId,
+    shelf: ObjectId,
+    box_: ObjectId,
+}
+
+fn house_of(keys: &TestKeys) -> House {
+    let (mut w, mut a) = (world(1, &[keys.key(0)]), EntryBuilder::new(keys, 0));
+    let solid = |size| row(Collider { kind: shape_kind::BOX, size, ..Collider::default() });
+    let body = |kind| row(RigidBody { kind, ..RigidBody::default() });
+    let ops = vec![
+        makes(0, Target::Root, at(405.0, 405.0), vec![body(body_kind::STATIC)]),
+        makes(1, Target::New(0), Transform::local([40.0, 0.0, 0.0]), vec![solid([0.1, 2.0, 5.0])]),
+        makes(2, Target::New(0), Transform::local([1.0, 0.0, 0.0]), vec![solid([0.5; 3])]),
+        makes(3, Target::New(2), Transform::local([0.0, 1.0, 0.0]), vec![body(body_kind::DYNAMIC), solid([0.1; 3])]),
+    ];
+    let made = done(&mut w, &mut a, ops);
+    let [house, wall, shelf, box_] = made[..] else { panic!("{made:?}") };
+    w.hold_all(Frame(0));
+    House { w, a, house, wall, shelf, box_ }
+}
+
+fn deletes(x: ObjectId) -> Op {
+    Op::Delete { id: Target::Existing(x) }
+}
+
+/// The wall of a house was deleted here, or taken off it, and somebody who still has it there says how the house lies. Nothing of it is missing here: it is as large as what is here of it, and lies in the
+/// same place as for everybody who has that. Red with whatever the other one has besides taken for missing: then it was as large as with its wall, and lay in another place.
+#[test]
+fn what_was_taken_off_a_house_here_isn_t_missing() {
+    let keys = TestKeys::new(1, 1);
+    let House { w, mut a, house, wall, shelf, .. } = house_of(&keys);
+    let mut came = w.clone();
+    came.insert(house, at(405.0, 415.0)).expect("moved");
+    let off = Op::Reparent { id: Target::Existing(wall), parent: Target::Root, index: None, keep_world: true };
+    for op in [deletes(wall), off] {
+        let mut m = w.clone();
+        done(&mut m, &mut a, vec![op]);
+        let real = m.places().cell(house);
+        assert_ne!(real, w.places().cell(house), "it tests nothing");
+        let mut same = m.clone();
+        same.insert(house, at(405.0, 415.0)).expect("moved");
+        m.put_in(&came, &[house].into()).expect("the same registry");
+        assert!(m.alone().is_empty(), "{:?}", m.alone());
+        for x in [house, shelf] {
+            assert_eq!(m.places().cell(x), same.places().cell(x));
+        }
+    }
+}
+
+/// An edit made the wall here, and judged again it makes none: whoever says so has the house without its wall's place, as large as with the wall, and among what they tell is that there is no wall. Nobody has
+/// one then, so the house is as large as without. Red where only the parts are counted: then it stayed as large as whoever told it said.
+#[test]
+fn a_wall_that_was_never_made_isn_t_missing() {
+    let keys = TestKeys::new(1, 1);
+    let House { w, house, wall, box_, .. } = house_of(&keys);
+    let from = w.part([box_]).expect("a part");
+    assert!(from.is_alone(house) && !from.store().exists(wall));
+    let mut never = w.clone();
+    never.unload([wall, house]).expect("taken");
+    never.set_alone(Default::default());
+    let mut m = w.clone();
+    let mut ids = w.units([box_]);
+    ids.insert(wall);
+    m.put_in(&from, &ids).expect("the same registry");
+    assert!(!m.store().exists(wall) && m.store().exists(house));
+    assert!(m.alone().is_empty(), "{:?}", m.alone());
+    assert_ne!(m.places().cell(house), w.places().cell(house), "it tests nothing");
+    assert_eq!(m.places().cell(house), never.places().cell(house));
+    // Without a word of the wall it stays, and so does the size.
+    let mut m = w.clone();
+    m.put_in(&from, &w.units([box_])).expect("the same registry");
+    assert!(m.store().exists(wall) && m.alone().is_empty());
+    assert_eq!(m.places().cell(house), w.places().cell(house));
+}
+
+/// Whoever gives a box away in such a world gives the house it lies in without its walls, and says how large that is. Red if nothing can be missing from anything in a world of which everybody has everything:
+/// what is given away is made as one that has nothing yet.
+#[test]
+fn a_part_of_a_world_that_holds_everything_says_what_it_lacks() {
+    let keys = TestKeys::new(1, 1);
+    let House { w, house, wall, shelf, box_, .. } = house_of(&keys);
+    let p = w.part([box_]).expect("a part");
+    let third = p.part([box_]).expect("a part");
+    for m in [&p, &third] {
+        assert!(!m.store().exists(wall) && m.is_alone(house));
+        for x in [house, shelf, box_] {
+            assert_eq!(m.places().cell(x), w.places().cell(x));
+        }
+    }
+}
+
+/// The house's place is taken out and is on its way again, and a box in another place stays with the shelf under it: the shelf lies where it does for everybody all the while. Once the place is back
+/// nothing is missing. If its wall was deleted since, the house is as large as without it then, whether whoever gives the place has that already or it is done here again. Red with nothing missing in
+/// a world of which everybody has everything, and with what was missing once missing for good.
+#[test]
+fn a_house_keeps_its_size_until_its_place_is_back() {
+    let keys = TestKeys::new(1, 1);
+    let House { w, mut a, house, wall, shelf, box_ } = house_of(&keys);
+    let mut q = w.clone();
+    let went = q.unload([house]).expect("taken");
+    assert!(went.contains(&wall) && !went.contains(&house) && !went.contains(&shelf));
+    assert!(q.is_alone(house));
+    for x in [house, shelf, box_] {
+        assert_eq!(q.places().cell(x), w.places().cell(x));
+    }
+    let same = |m: &World, w: &World, what: &str| {
+        assert!(m.alone().is_empty(), "{what}: {:?}", m.alone());
+        assert_eq!(m.places().cell(house), w.places().cell(house), "{what}");
+        assert_eq!(m.root_hash_anew(pe_seams::DomainId(0)), w.root_hash_anew(pe_seams::DomainId(0)), "{what}");
+    };
+    let mut back = q.clone();
+    back.put_in(&w, &w.units([house])).expect("the same registry");
+    same(&back, &w, "as it was");
+    let mut later = w.clone();
+    let e = edit(&mut a, &tx(vec![deletes(wall)]));
+    assert!(matches!(apply(&mut later, &e), Outcome::Applied { .. }));
+    let mut back = q.clone();
+    let mut ids = later.units([house]);
+    ids.insert(wall);
+    back.put_in(&later, &ids).expect("the same registry");
+    same(&back, &later, "without its wall");
+    let mut back = q;
+    back.put_in(&w, &w.units([house])).expect("the same registry");
+    assert!(matches!(apply(&mut back, &e), Outcome::Applied { .. }));
+    same(&back, &later, "its wall deleted again");
+}
+
 /// A box lies on the largest part of a house, a wall far out, and whoever has just the box doesn't have the house's shelf. A part
 /// larger still is hung on the house: they know which cell the house lies in then. The wall is deleted: they have the same
 /// answer as everybody at once, and the box is as sure as before. How large the house is without its wall, they can't tell, so

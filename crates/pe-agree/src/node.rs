@@ -4556,12 +4556,15 @@ impl Node {
         let mut raised = Vec::new();
         for k in now.iter().filter(|k| old.contains(k)) {
             let (before, after) = (was.get(k).copied(), self.openings.get(k).copied());
+            // What an earlier game of this player's came back by, in a world from before it, says nothing of this one: "came back" would tell it that another game took its place, and it would leave.
+            let earlier = |o: &pe_seams::Opening| *k == self.me && o.at.0 < self.came_in;
             if after > before {
-                let new = |o: &pe_seams::Opening| o.by_return || self.let_in_again(k, before, o.at.0);
+                let new = |o: &pe_seams::Opening| !earlier(o) && (o.by_return || self.let_in_again(k, before, o.at.0));
                 if let Some(o) = after.filter(|o| o.at.0 >= was_base && new(o)) {
                     raised.push((*k, o.at, false));
                 }
-            } else if let Some(o) = before.filter(|o| before != after && o.by_return && o.at.0 >= base)
+            } else if let Some(o) =
+                before.filter(|o| before != after && o.by_return && o.at.0 >= base && !earlier(o))
                 // This game's own return is told below.
                 && !(*k == self.me && own.is_some_and(|(q, _)| q == o.at))
             {

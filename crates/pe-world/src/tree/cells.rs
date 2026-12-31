@@ -552,7 +552,7 @@ impl Cells {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::{Active, Collider, Folder, Protection, RigidBody, body_kind, shape_kind};
+    use crate::components::{Active, BodyState, Collider, Folder, Protection, RigidBody, body_kind, shape_kind};
     use crate::{BlobStore, GENESIS};
     use pe_core::coords::{Offset, Pos};
     use pe_core::{Frame, MemberKey};
@@ -783,10 +783,13 @@ mod tests {
             let clean = w.take_kept_check();
             assert!(clean.compared > 200 && clean.wrong == 0, "{clean:?}");
 
-            let last = w.last_tree.get().last.expect("kept");
+            let last = w.last_tree.get(w.digests).last.expect("kept");
             let mut tries = last.tries.clone();
             spoil(tries.cells.as_mut().expect("by cell"));
-            w.last_tree.keep(crate::tree::KeptTrie { store: last.store.clone(), tables: KeptTables::of(&w), tries });
+            w.last_tree.keep(
+                w.digests,
+                crate::tree::KeptTrie { store: last.store.clone(), tables: KeptTables::of(&w), tries },
+            );
             let found = (0..100).find(|_| {
                 let root = w.root_hash(D);
                 let found = w.take_kept_check().wrong > 0;
@@ -794,8 +797,12 @@ mod tests {
                 found
             });
             assert!(found.is_some(), "{what}: not found");
-            assert!(w.last_tree.get().last.is_none() && !w.may_keep(), "{what}: no longer kept");
-            assert_eq!((w.root_hash(D), w.last_tree.get().last.is_none()), (right, true), "{what}: nor after the next");
+            assert!(w.last_tree.get(w.digests).last.is_none() && !w.may_keep(), "{what}: no longer kept");
+            assert_eq!(
+                (w.root_hash(D), w.last_tree.get(w.digests).last.is_none()),
+                (right, true),
+                "{what}: nor after the next"
+            );
         }
     }
 
@@ -825,6 +832,71 @@ mod tests {
         assert_ne!(before.places.cell(oid(2)), after.places.cell(oid(2)));
         let parts = |c: &Cells| c.things.get(&oid(2)).and_then(|t| t.parts.clone()).expect("parts");
         assert!(Arc::ptr_eq(&parts(&before), &parts(&after)), "its parts came along as they were");
+    }
+
+    /// (Isolation Invariance) The copy a root is taken of has a digest in every body's row and the running world doesn't, so the two differ in all bodies, resting
+    /// ones too. Each starts from the last tree of its own kind: with one thing moved, both cost about the same however many bodies rest elsewhere.
+    /// Red with one kept tree for both.
+    #[test]
+    fn a_root_and_the_running_world_dont_go_over_each_others_rows() {
+        const D: DomainId = DomainId(0);
+        let hashed = |n: u128| {
+            let row = |digest: u8| BodyState { digest: [digest; 32], ..BodyState::default() };
+            let rows = |digest: u8| (1..=n).map(|x| (oid(x), row(digest))).collect::<Vec<_>>();
+            let after = |at: Option<ObjectId>, most: usize| -> Vec<ObjectId> {
+                (1..=n).map(oid).filter(|x| at.is_none_or(|a| *x > a)).take(most).collect()
+            };
+            let mut w = world(n);
+            w.write_motion(&rows(0), Frame(1));
+            let mut signed = w.clone();
+            signed.write_physics(&rows(7), Hash([1; 32]));
+            // Each once, to have something to start from.
+            signed.root_hash(D);
+            w.cubes();
+
+            let counts = || pe_seams::trie::nodes_hashed() + pe_seams::cubes::cubes_hashed();
+            let before = counts();
+            for step in 0..3 {
+                w.insert(oid(3), at(30.0 + f64::from(step), 0.0)).expect("moved");
+                let mut next = w.clone();
+                assert!(next.write_physics_since(&signed, &[], Hash([1; 32]), &after, &|_| Some(row(7))));
+                next.root_hash(D);
+                w.cubes();
+                signed = next;
+            }
+            let count = counts() - before;
+            assert_eq!(signed.root_hash(D), signed.root_hash_anew(D));
+            assert_eq!(w.root_hash(D), w.root_hash_anew(D));
+            assert_eq!(w.take_kept_check().wrong, 0);
+            count
+        };
+        let (few, many) = (hashed(200), hashed(2000));
+        assert!(many < 2 * few, "{few} nodes beside 200 bodies, {many} beside 2,000");
+    }
+
+    /// (Isolation Invariance) Whoever joins gets rows with digests, and their running game leaves those in: its first question begins from the tree made of them, and
+    /// costs about the same however many bodies rest. Red where it begins from nothing.
+    #[test]
+    fn the_running_game_goes_on_from_the_tree_it_joined_with() {
+        const D: DomainId = DomainId(0);
+        let hashed = |n: u128| {
+            let row = |digest: u8| BodyState { digest: [digest; 32], ..BodyState::default() };
+            let rows = |digest: u8| (1..=n).map(|x| (oid(x), row(digest))).collect::<Vec<_>>();
+            let mut w = world(n);
+            w.write_physics(&rows(7), Hash([1; 32]));
+            w.cubes();
+            w.write_motion(&rows(0), Frame(1));
+            w.insert(oid(3), at(30.0, 0.0)).expect("moved");
+            let counts = || pe_seams::trie::nodes_hashed() + pe_seams::cubes::cubes_hashed();
+            let before = counts();
+            w.cubes();
+            let count = counts() - before;
+            assert_eq!(w.root_hash(D), w.root_hash_anew(D));
+            assert_eq!(w.take_kept_check().wrong, 0);
+            count
+        };
+        let (few, many) = (hashed(200), hashed(2000));
+        assert!(many < 2 * few, "joined: {few} nodes beside 200 bodies, {many} beside 2,000");
     }
 
     /// Two groups become one and part again while no object's row changes: the hash goes from one's leaf to the other's and

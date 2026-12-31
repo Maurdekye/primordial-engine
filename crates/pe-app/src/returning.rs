@@ -751,6 +751,7 @@ pub struct Returning {
     began: Option<Frame>,
     counts: ReturnCounts,
     said: Vec<String>,
+    cant_build: Vec<(MemberKey, pe_seams::returning::Scripts)>,
     /// Actions that a return can't be planned without ([`Returning::take_lacking`]).
     lacking: Vec<Lacking>,
     news: Option<told::News>,
@@ -1039,6 +1040,11 @@ impl Returning {
     /// Actions that somebody names and that aren't here, to be asked for ([`Course::take_lacking`]).
     pub fn take_lacking(&mut self) -> Vec<Lacking> {
         std::mem::take(&mut self.lacking)
+    }
+
+    /// Whose machine couldn't build which scripts that run, heard since the last call ([`crate::own_version`]).
+    pub fn take_cant_build(&mut self) -> Vec<(MemberKey, pe_seams::returning::Scripts)> {
+        std::mem::take(&mut self.cant_build)
     }
 
     /// Lines for the console.
@@ -2739,6 +2745,7 @@ impl Returning {
                 let beside = self.inline.is_none();
                 self.course.get_or_insert_with(|| new_course(cfg, beside)).heard_kept(by, kept);
             }
+            ApartEvent::CantBuild { by, scripts } => self.cant_build.push((by, scripts)),
             ApartEvent::TooMany { what, .. } => self.fewer(&what, s.now),
             ApartEvent::DidntCome { by, what, later } => match what.ask {
                 ApartAsk::Noted { .. } => {

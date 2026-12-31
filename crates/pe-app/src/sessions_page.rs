@@ -114,6 +114,9 @@ const NO_SCRIPTS: u32 = BASE + 30;
 const START_SCRIPTS: u32 = BASE + 31;
 /// (Regions) How far things are there, in [`Distance::ALL`]'s order.
 const RANGE: u32 = BASE + 34;
+/// (Regions) Leave one's own version and join the others again ([`crate::own_version`]).
+/// Not 35 to 38: the buttons of [`RANGE`] go on there.
+const JOIN_AGAIN: u32 = BASE + 41;
 /// Who joins as what, and the domain's roles (crate::roles_page).
 pub(crate) const JOINS_AS: u32 = BASE + 33;
 /// What this player, who is no admin, may do here.
@@ -245,6 +248,8 @@ pub struct Ctx<'a> {
     /// player is still on its way.
     pub ranges: bool,
     pub coming: bool,
+    /// (Regions) What stands on top as long as a script that somebody couldn't build keeps them apart ([`crate::own_version`]).
+    pub own_version: Option<crate::own_version::Shown>,
     /// This session is the player's home (the Browsable row says it is their inventory).
     pub home: bool,
     /// The temporary courtyard of a safe-mode run, where entering home would just start it over.
@@ -333,6 +338,8 @@ pub enum Action {
     WithoutScripts,
     /// Start the present domain's scripts, which are held back (an admin's edit).
     StartScripts,
+    /// (Regions) Leave one's own version, which is saved first, and join the others again.
+    JoinAgain,
     /// Leave this domain for a world that comes with the game.
     Open(Shipped),
     /// Leave this domain for a saved version of one, which opens as a session of its own.
@@ -962,6 +969,16 @@ impl SessionsPage {
             let (cards, says) = self.join_cards(ctx);
             spec.sections.splice(0..0, cards);
             spec.lines.splice(0..0, says);
+            if let Some(shown) = &ctx.own_version {
+                // By name first: a player's key isn't found any more once it is cut in two.
+                let pieces = wrapped(&crate::player_name::dress(&shown.line), LINE_CHARS);
+                let mut rows: Vec<Row> = pieces.into_iter().map(|text| Row { text, ..Default::default() }).collect();
+                if shown.joins_again {
+                    let again = Button::new(JOIN_AGAIN, "Leave and join again");
+                    rows.push(Row { buttons: vec![again], ..Default::default() });
+                }
+                spec.sections.insert(0, Section { rows, ..Default::default() });
+            }
         }
         spec.fill = self.fill;
         let ready = |s: &crate::put_back::Step| matches!(s, crate::put_back::Step::Ready { .. });
@@ -1534,6 +1551,7 @@ impl SessionsPage {
                 None
             }
             START_SCRIPTS => Some(Action::StartScripts),
+            JOIN_AGAIN => Some(Action::JoinAgain),
             i if navigation(i) => {
                 if matches!(i, PREVIOUS | NEXT) {
                     self.pager.turn(i == NEXT);
@@ -1881,6 +1899,7 @@ mod tests {
             access_status: Default::default(),
             ranges: false,
             coming: false,
+            own_version: None,
             home: false,
             in_safe: false,
             own_reach: None,
@@ -2528,6 +2547,7 @@ mod tests {
         assert_eq!(said.len(), 5, "all of it from the start, and all of it from the next opening on, differ");
         let to = [Distance::Near, Distance::Far, Distance::Everything];
         assert_eq!([0, 1, 2].map(|k| p.press(RANGE + k, 1_000)), to.map(|d| Some(Action::SetRange(d))));
+        assert_eq!(p.press(JOIN_AGAIN, 1_000), Some(Action::JoinAgain), "a number of its own");
         // What is under way, and why it wasn't taken.
         let far = Ctx { access: Some(with(Some(4))), ranges: true, coming: true, ..ctx(&l) };
         assert_eq!(section(&p.spec(&far)).unwrap().rows[1].text, COMING_SAYS);

@@ -75,6 +75,8 @@ pub struct DriveReport {
     pub stood_there: Vec<pe_seams::told::StoodThere>,
     /// How many guesses that may end weren't named in this member's newest statement since it names no more, with its frame. For the log.
     pub unnamed: Option<(Frame, usize)>,
+    /// Places that this member came into a good while before that frame, and that are still old here though somebody who was there first is in them ([`pe_seams::Part::stays_old`]). For the log.
+    pub stays_old: Option<(Frame, Vec<CellKey>)>,
     /// (Regions, step R) What this member has to sign of things that were looked for.
     pub looked: Vec<pe_seams::told::Looked>,
     /// (Regions, step 3) What was to be told and never went out, every few seconds at most. For the log.
@@ -124,10 +126,15 @@ const WHY_AT_ONCE: usize = 8;
 /// The most frames stated in one tick: each takes a hash over what is shared with every other member.
 const STATED_AT_ONCE: usize = 2;
 
+/// At every how many-th stated frame it is looked for places that stay old ([`DriveReport::stays_old`]): about every 10 s.
+const STAYS_OLD: u64 = 5;
+
 /// (Regions, step 3d) What this member has stated of its part, by frame: the root of the state it was said of.
 #[derive(Clone, Debug, Default)]
 struct Says {
     of: BTreeMap<Frame, Hash>,
+    /// Of these, the ones that left out something it had only as a copy, or do so now, with what that was ([`Passed::left_out`](pe_seams::statement::Passed::left_out)). The root says nothing of that.
+    left_out: BTreeMap<Frame, Vec<ObjectId>>,
     /// The frames above what is settled that it has stated: the others have that, whether this machine still keeps the frame or not.
     said: BTreeSet<Frame>,
     /// Of these, the ones that don't hold as they were stated and weren't stated anew yet.
@@ -146,6 +153,8 @@ struct Says {
     guessed: Vec<(Frame, MemberKey, Vec<ObjectId>)>,
     /// [`DriveReport::unnamed`].
     unnamed: Option<(Frame, usize)>,
+    /// [`DriveReport::stays_old`].
+    stays_old: Option<(Frame, Vec<CellKey>)>,
     /// From when on it is looked again for guesses that end by an older round.
     next_look: Frame,
     /// When it is looked again why guesses don't end.
@@ -321,7 +330,14 @@ impl Says {
             self.last.or(newest).unwrap_or(Frame(0))
         });
         let last = self.last;
-        let due = now.iter().filter(|(f, _)| !self.of.contains_key(f) || self.again.contains(f));
+        // And one that left out what is no copy any more, or the other way round. That one alone.
+        self.left_out.retain(|f, _| self.of.contains_key(f));
+        let turned: BTreeSet<Frame> = (self.of.keys().copied())
+            .filter(|f| now.contains_key(f) && !is_settled(f) && !passed.forgot(*f))
+            .filter(|f| passed.left_out(*f) != self.left_out.get(f).map_or(&[][..], |had| had))
+            .collect();
+        let due =
+            (now.iter()).filter(|(f, _)| !self.of.contains_key(f) || self.again.contains(f) || turned.contains(f));
         // A frame this machine was too far behind to state in time is left out: the later ones say as much.
         // Nor is anything before the frame named above stated any more: it might have to be put right once more, and nobody could tell. But every [`THIN`]th can always be put right until it is settled. Without
         // those, whoever steps for long again and again never has a frame in common with the others.
@@ -360,8 +376,16 @@ impl Says {
                 let left = part.leaning().iter().filter(|x| stated.open.binary_search(x).is_err()).count();
                 self.unnamed = Some((frame, left)).filter(|(_, n)| *n > 0);
             }
+            // It costs all that lies around them, so not with each statement.
+            if frame.0.is_multiple_of(stating.every().saturating_mul(STAYS_OLD)) && !self.of.contains_key(&frame) {
+                self.stays_old = Some((frame, part.stays_old(&me))).filter(|(_, cells)| !cells.is_empty());
+            }
             let guessed = heard.open.iter().chain(&heard.copies).map(|(m, things)| (frame, *m, knows(things)));
             let guessed: Vec<_> = guessed.filter(|(.., things)| !things.is_empty()).collect();
+            match passed.left_out(frame) {
+                none if none.is_empty() => drop(self.left_out.remove(&frame)),
+                left => drop(self.left_out.insert(frame, left)),
+            }
             if stating.state(stated, heard) {
                 self.guessed.extend(guessed);
                 self.again.remove(&frame);
@@ -973,6 +997,7 @@ impl Driver {
                     report.ended_alone = tells.ended_alone();
                     report.answers_back = tells.answers_taken_back();
                     report.unnamed = self.says.unnamed.take();
+                    report.stays_old = self.says.stays_old.take();
                     report.jumped = tells.jumped();
                     report.stood_there = tells.stood_there();
                 }
